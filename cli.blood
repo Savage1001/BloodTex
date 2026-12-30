@@ -4391,7 +4391,7 @@ priv fn cli_jobname(tex: str, output_path: str) -> str {
     out.into_str_lossy()
 }
 
-priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
+priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let input_path = opts.input_path.clone()
     let output_path = opts.output_path
     if !has_tex_extension(input_path) {
@@ -4436,7 +4436,13 @@ priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Fs, std.sy
     let pdf_bytes = result.pdf.len()
     let token_count = result.token_count
     let block_count = result.block_count
-    if !opts.draft { write_output_pdf(output_path, result.pdf)? }
+    if !opts.draft {
+        if std.sys.Env.var_non_empty("REFRACT_PDF_STDOUT") is .Some("1") {
+            try { std.sys.Stdio.write_out(result.pdf)? } catch {
+                std.sys.IoError { .. } => fail CliError { kind: CLI_ERR_IO, message: "error: could not stream PDF" },
+            }
+        } else { write_output_pdf(output_path, result.pdf)? }
+    }
     let job = CliAuxWriteArgs {
         input_path: input_path.clone(), output_path: output_path.clone(), warns: warnings.clone(),
         pdf_bytes, token_count, block_count,
@@ -4486,6 +4492,9 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
             let summary = compile_file(parsed)?
             if !parsed.quiet {
                 if !summary.warnings.is_empty() { std.sys.Stdio.write_err_bytes(summary.warnings)? }
+                if std.sys.Env.var_non_empty("REFRACT_PDF_STDOUT") is .Some("1") {
+                    return 0
+                }
                 if parsed.draft {
                     std.sys.Stdio.write_out("Draft mode, no PDF written (${summary.block_count} blocks, ${summary.token_count} tokens)\n")?
                 } else {
@@ -5035,7 +5044,7 @@ test "undefined control word diagnostic includes name and location" {
 }
 
 test "compile_file compiles .tex to PDF with MemFs" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
         std.sys.write_text("paper.tex", "\\section{Intro}\nHello from BloodTex.")?
         let summary = compile_file(parse_args(["paper.tex"])?)?
         assert summary.input_path == "paper.tex"
@@ -5048,6 +5057,8 @@ test "compile_file compiles .tex to PDF with MemFs" {
         assert written.len() == summary.pdf_bytes
         assert std.bytes.starts_with(view, std.bytes.of_str("%PDF-1.4\n").view_of())
         assert std.bytes.ends_with(view, std.bytes.of_str("%%EOF\n").view_of())
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
 

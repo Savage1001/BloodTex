@@ -20,7 +20,7 @@ The build directory must already exist. Treat the process exit status as authori
 
 ## Packaging the compiler
 
-The Windows editor adapter in `native/src/tex/bloodtex.rs` uses `include_bytes!("../../../resources/bloodtex.exe")`. That integration requires a Refract revision containing the adapter and its engine registration. Select the editor bundle below as the resource when building that revision. A previously built app still contains its original bytes. No compiler download, shared TeX installation, or external engine is needed at document build time.
+For Refract's streaming integration, place the editor bundle at `resources/bloodtex/bloodtex-refract.exe` and update the expected version and SHA-256 in `native/src/tex.rs`. The Windows installer puts the compiler beside Refract. Run `cargo test --locked --manifest-path native/Cargo.toml --lib bloodtex` in the host checkout to verify the bundle, PDF bytes, SyncTeX and failure handling.
 
 From the BloodTex checkout, with the pinned [Blood toolchain](TOOLCHAIN.md) and an original [CTAN AMSFonts archive](https://mirrors.ctan.org/fonts/amsfonts.zip) available locally, build both variants into a fresh directory.
 
@@ -44,6 +44,7 @@ Times New Roman is resolved on the target machine. The bundle contains no propri
 
 - The editor bundle defaults to compressed source maps. `-synctex=1` writes `main.synctex.gz`, `-synctex=-1` writes `main.synctex` and `-synctex=0` disables generation. An explicit flag overrides either bundle's default.
 - Auxiliary files use the PDF stem. A job can create `.aux`, `.log`, `.toc`, `.lof`, `.lot`, a source map and, with `-recorder`, `.fls`. Keep these files outside watched source paths. Only use the source map for the most recent successful compile and the requested mode.
+- Setting `REFRACT_PDF_STDOUT=1` streams raw PDF bytes directly to stdout on a normal compile and suppresses the stdout completion or draft summary line. Diagnostics and warnings remain on stderr (unless suppressed by `-interaction=batchmode`). `-o`, `-jobname`, and `-output-directory` still name the stem and directory for auxiliary files, `.fls`, and SyncTeX output (`.synctex` / `.synctex.gz`). With `-draftmode`, no PDF is written or streamed and stdout remains empty while sidecars are still written. Hosts should drain stdout and stderr concurrently and accept streamed bytes only on exit status 0. When unset, empty, or set to any value other than `1`, the CLI retains its normal file-output behavior.
 - Sources and graphic assets are resolved relative to the project and root document. Nested paths, spaces, UTF-8 names, `\graphicspath`, and repeated placements are covered by the integration tests. Avoid custom path rewrites before invoking the compiler.
 - A diagnostic such as `shared/intro.tex:3:8: error: undefined control sequence` is suitable for source navigation. Locations are one-based. The error message may include the original source line and a caret. Read both output streams. `-interaction=batchmode` suppresses terminal output.
 - Native PDF text, embedded fonts, links and named destinations are available to the retained preview. An imported PDF figure contributes static page content. Page annotations and navigation from the original PDF are omitted.
@@ -51,7 +52,7 @@ Times New Roman is resolved on the target machine. The bundle contains no propri
 
 ## Test an integration without editing the host
 
-Use a Refract checkout that already includes the BloodTex adapter. `verify_refract.py` reads the checkout and makes a temporary copy of the relevant files. It inserts a test binary and additional Rust tests into that copy. It never replaces the source checkout's resource. Cargo uses the existing offline dependency cache. Both the temporary directory and Cargo target directory must be outside the checkout.
+The legacy `verify_refract.py` harness requires a checkout containing the older `native/src/tex/bloodtex.rs` adapter. For current streaming builds, use the host tests above. `verify_refract.py` reads the checkout and makes a temporary copy of the relevant files. It inserts a test binary and additional Rust tests into that copy. It never replaces the source checkout's resource. Cargo uses the existing offline dependency cache. Both the temporary directory and Cargo target directory must be outside the checkout.
 
 ```powershell
 python tests/verify_project.py --bloodtex "$artifacts\editor\bloodtex.exe" --portable

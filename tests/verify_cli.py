@@ -1,6 +1,7 @@
 """Exercise the built CLI in a clean job directory, including output safety."""
 
 import argparse
+import gzip
 import os
 from pathlib import Path
 import subprocess
@@ -106,6 +107,100 @@ def verify(exe, root):
     assert b"Updated" in source.with_suffix(".toc").read_bytes()
     assert b"Updated" in source.with_suffix(".aux").read_bytes()
     assert b"Heading" not in source.with_suffix(".toc").read_bytes()
+
+    # REFRACT_PDF_STDOUT=1 streams raw PDF bytes to stdout while preserving
+    # stderr diagnostics, auxiliary files, and SyncTeX output.
+    def run_split(*args, env_override=None, fail=False):
+        nonlocal count
+        env = os.environ.copy()
+        if env_override is not None:
+            env.update(env_override)
+        else:
+            env.pop("REFRACT_PDF_STDOUT", None)
+        proc = subprocess.run([str(exe), *map(str, args)], cwd=root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              stdin=subprocess.DEVNULL, timeout=15)
+        if fail == (proc.returncode == 0):
+            raise RuntimeError(
+                f"{args} exited {proc.returncode}\n"
+                f"stdout={proc.stdout[:200]!r}\nstderr={proc.stderr.decode('utf-8', errors='replace')}"
+            )
+        count += 1
+        return proc.stdout, proc.stderr
+
+    stream_dir = root / "stream-out"
+    stream_dir.mkdir()
+    stream_src = root / "stream.tex"
+    stream_src.write_text(
+        r"\documentclass{article}\begin{document}\section{Stream}"
+        r"Binary stdout check.\ref{missing:stream}\end{document}",
+        encoding="utf-8",
+    )
+    # Non-"1" values keep normal CLI behavior (file written, summary on stdout).
+    for value in ("0", ""):
+        out_name = f"normal-{value or 'empty'}"
+        out_bytes, err_bytes = run_split(
+            "-synctex=1", "-output-directory", str(stream_dir),
+            "-jobname", out_name, stream_src.name,
+            env_override={"REFRACT_PDF_STDOUT": value},
+        )
+        assert (stream_dir / f"{out_name}.pdf").is_file(), value
+        assert out_bytes.startswith(b"wrote "), out_bytes
+        assert b"missing:stream" in err_bytes, err_bytes
+
+    file_pdf = (stream_dir / "normal-0.pdf").read_bytes()
+    stream_pdf_path = stream_dir / "streamed-gz.pdf"
+    stream_stdout, stream_stderr = run_split(
+        "-synctex=1", "-recorder", "-o", str(stream_pdf_path), stream_src.name,
+        env_override={"REFRACT_PDF_STDOUT": "1"},
+    )
+    assert not stream_pdf_path.exists(), "REFRACT_PDF_STDOUT=1 must not write target PDF"
+    assert stream_stdout.startswith(b"%PDF-1.4\n"), stream_stdout[:32]
+    assert stream_stdout.endswith(b"%%EOF\n"), stream_stdout[-32:]
+    assert stream_stdout == file_pdf, (len(stream_stdout), len(file_pdf))
+    assert b"wrote " not in stream_stdout and b"missing:stream" not in stream_stdout
+    assert b"missing:stream" in stream_stderr, stream_stderr
+    with mu.open(stream=stream_stdout, filetype="pdf") as doc:
+        streamed_text = " ".join(doc[0].get_text().split())
+        assert "Stream" in streamed_text and "Binary stdout check." in streamed_text, streamed_text
+    for suffix in (".aux", ".log", ".fls", ".synctex.gz"):
+        assert (stream_dir / f"streamed-gz{suffix}").is_file(), suffix
+    synctex_gz = gzip.decompress((stream_dir / "streamed-gz.synctex.gz").read_bytes()).decode("utf-8", errors="replace")
+    assert "SyncTeX Version" in synctex_gz, synctex_gz[:120]
+
+    # Plain SyncTeX (-synctex=-1) also stays on disk while PDF streams to stdout.
+    plain_pdf_path = stream_dir / "streamed-plain.pdf"
+    plain_stdout, plain_stderr = run_split(
+        "-synctex=-1", "-o", str(plain_pdf_path), stream_src.name,
+        env_override={"REFRACT_PDF_STDOUT": "1"},
+    )
+    assert not plain_pdf_path.exists()
+    assert plain_stdout == file_pdf
+    assert b"missing:stream" in plain_stderr
+    assert "SyncTeX Version" in (stream_dir / "streamed-plain.synctex").read_text(encoding="utf-8", errors="replace")
+
+    # Draft mode with REFRACT_PDF_STDOUT=1 suppresses stdout summary and writes sidecars.
+    draft_pdf_path = stream_dir / "streamed-draft.pdf"
+    draft_stdout, draft_stderr = run_split(
+        "-draftmode", "-o", str(draft_pdf_path), stream_src.name,
+        env_override={"REFRACT_PDF_STDOUT": "1"},
+    )
+    assert draft_stdout == b"", draft_stdout
+    assert b"missing:stream" in draft_stderr
+    assert not draft_pdf_path.exists()
+    assert (stream_dir / "streamed-draft.aux").is_file()
+
+    # Errors keep stdout empty and report diagnostics on stderr.
+    bad_src = root / "bad-stream.tex"
+    bad_src.write_text(r"\documentclass{article}\begin{document}\unclosed{oops", encoding="utf-8")
+    err_stdout, err_stderr = run_split(
+        "-o", str(stream_dir / "bad.pdf"), bad_src.name,
+        env_override={"REFRACT_PDF_STDOUT": "1"},
+        fail=True,
+    )
+    assert err_stdout == b"", err_stdout
+    assert b"error:" in err_stderr, err_stderr
+
     print(f"CLI passed={count} failed=0")
 
 
