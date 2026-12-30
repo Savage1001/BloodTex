@@ -163,8 +163,12 @@ priv fn cli_filename(path: str) -> str {
 
 priv fn cli_job_stem(path: str) -> str {
     let name = cli_filename(path)
-    if name.len() >= 4 && cli_ascii_lower(name[name.len() - 4..name.len()]) == ".pdf" {
-        return name[0..name.len() - 4].clone()
+    let n = name.len()
+    if n >= 4 && name.byte(n - 4) == '.'
+        && is_ascii_eq_ci(name.byte(n - 3), 'p')
+        && is_ascii_eq_ci(name.byte(n - 2), 'd')
+        && is_ascii_eq_ci(name.byte(n - 1), 'f') {
+        return name[0..n - 4].clone()
     }
     name
 }
@@ -884,7 +888,7 @@ priv fn cli_protect_inline_verbs(tex: str) -> str {
         while i < tex.len() && cli_is_cmd_char(tex.byte(i)) { i += 1 }
         if tex[at + 1..i] != "verb" { continue }
         let (ok, body, after) = cli_read_verb(tex, i)
-        if !ok { break } // environment validation reports the original line
+        if !ok { continue } // environment validation reports the original line
         out.push_str(tex[begin..at])
         out.push_str("\\texttt{")
         out.push_str(body)
@@ -984,7 +988,12 @@ priv fn cli_title_field(raw: str, separate: bool, today: str, mut notes: Vec<str
                 else if escaped == '}' { out.push_str(uni_encode_codepoint(0xE003)) }
                 else if escaped == '&' { out.push_str(uni_encode_codepoint(0xE005)) }
                 else if escaped == '#' || escaped == '_' { out.push_byte(escaped) }
-                else { out.push_str(raw[i..i + 2]) }
+                else {
+                    let step = 1 + uni_utf8_len(raw, i + 1)
+                    out.push_str(raw[i..i + step])
+                    i += step
+                    continue
+                }
                 i += 2
                 continue
             }
@@ -1220,17 +1229,35 @@ priv fn cli_expand_bibliography_record(base_dir: str, tex: str, mut files: Vec<s
     if !tex.contains("\\bibliography") && !tex.contains("\\bibliographystyle") {
         return tex.clone()
     }
+    let envs = try { env_match(tex)? } catch { EnvError { .. } => [], }
+    let raw_index: u64 = 0
     let out = std.bytes.Bytes.new()
     let n = tex.len()
     let i: u64 = 0
     let changed = false
     while i < n {
+        let raw_end = env_skip_raw(envs, mut raw_index, i)
+        if raw_end > i {
+            out.push_str(tex[i..raw_end])
+            i = raw_end
+            continue
+        }
         let b = tex.byte(i)
         if b == '%' {
             while i < n && tex.byte(i) != '\n' && tex.byte(i) != '\r' {
                 out.push_byte(tex.byte(i))
                 i += 1
             }
+            continue
+        }
+        if b == '\\' && i + 1 < n && !cli_is_cmd_char(tex.byte(i + 1)) {
+            let step = 1 + uni_utf8_len(tex, i + 1)
+            let k: u64 = 0
+            while k < step && i + k < n {
+                out.push_byte(tex.byte(i + k))
+                k += 1
+            }
+            i += step
             continue
         }
         if b == '\\' && i + 1 < n && cli_is_cmd_char(tex.byte(i + 1)) {
@@ -1330,7 +1357,7 @@ priv fn cli_parse_aux_labels(aux_text: str) -> Vec<CliLabelValue> {
     let n = aux_text.len()
     let i: u64 = 0
     while i + 9 < n {
-        if aux_text.byte(i) == '\\' && aux_text[i..i + 9] == "\\newlabel" {
+        if span_matches(aux_text, i, 9, "\\newlabel") {
             let (ok_k, key, a1) = cli_read_braced(aux_text, i + 9)
             if ok_k {
                 let (ok_pair, pair, a2) = cli_read_braced(aux_text, a1)
@@ -1365,7 +1392,9 @@ priv fn cli_parse_decimal_u64(s: str) -> u64 {
     let v: u64 = 0
     let i: u64 = 0
     while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' {
-        v = v * 10 + (t.byte(i) - '0').to_u64()
+        let d = (t.byte(i) - '0').to_u64()
+        if v > (18446744073709551615 - d) / 10 { return 18446744073709551615 }
+        v = v * 10 + d
         i += 1
     }
     v
@@ -2381,7 +2410,7 @@ priv fn cli_expand_inputs_rec(
     // A nonblank final input line contributes a space, even if saved
     // without a newline. Do not join its endline to the parent endline
     // as a blank paragraph. Keep real blank lines and comments intact.
-    let final_space = search.stack.len() > 1 && tail == n
+    let final_space = search.stack.len() > 1 && n > 0 && tail == n
     if final_space && tex.ends_with("\n") {
         let pos = n - 1
         while pos > begin && (src[pos - 1] == ' ' || src[pos - 1] == '\t') { pos -= 1 }
@@ -2572,6 +2601,7 @@ priv fn cli_parse_pt_x100(raw: str) -> (bool, u64) {
     let int_part: u64 = 0
     let has_digit = false
     while i < n && raw.byte(i) >= '0' && raw.byte(i) <= '9' {
+        if int_part > 1000000 { return (false, 0) }
         int_part = int_part * 10 + (raw.byte(i) - '0').to_u64()
         has_digit = true
         i += 1
@@ -3828,7 +3858,7 @@ priv fn read_input_text(input_path: str) -> str needs { std.sys.Fs } fails { Cli
 
 priv fn write_output_pdf(output_path: str, pdf: Vec<u8>) needs { std.sys.Fs } fails { CliError } {
     try {
-        std.sys.Fs.write(output_path, pdf)?
+        std.sys.Fs.write_atomic(output_path, pdf.view_of())?
     } catch {
         std.sys.IoError { .. } => fail CliError {
             kind: CLI_ERR_IO,
@@ -4251,6 +4281,7 @@ priv struct CliAuxWriteArgs {
     block_count: u64,
     sidecars: CliSidecars,
     aux_unchanged: bool = false,
+    pdf_written: bool = true,
 }
 
 // Preserve stable sidecars on edits, so file watchers do not invalidate
@@ -4267,7 +4298,7 @@ priv fn cli_write_optional_sidecar(output_path: str, ext: str, content: str) -> 
     let bytes = std.bytes.of_str(content)
     if cli_matches_sidecar(path, bytes.view_of()) { return true }
     try {
-        std.sys.Fs.write(path, bytes)?
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -4278,7 +4309,7 @@ priv fn cli_write_aux_and_log(args: CliAuxWriteArgs) -> bool needs { std.sys.Fs 
     let aux_path = cli_replace_pdf_ext(args.output_path, ".aux")
     let aux_ok = if args.aux_unchanged { true } else {
         try {
-            std.sys.Fs.write(aux_path, std.bytes.of_str(args.sidecars.aux))?
+            std.sys.Fs.write_atomic(aux_path, std.bytes.of_str(args.sidecars.aux).view_of())?
             true
         } catch {
             std.sys.IoError { .. } => false,
@@ -4306,7 +4337,7 @@ priv fn cli_write_aux_and_log(args: CliAuxWriteArgs) -> bool needs { std.sys.Fs 
     }
     let log_vec = std.bytes.Bytes.into_vec(move log_buf)
     let log_ok = try {
-        std.sys.Fs.write(log_path, log_vec)?
+        std.sys.Fs.write_atomic(log_path, log_vec.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -4358,7 +4389,7 @@ priv fn cli_fls(inputs: Vec<str>, args: CliAuxWriteArgs, read_aux: bool, sync_pa
     if read_aux { buf.push_str("INPUT $aux\n") }
     buf.push_str("OUTPUT $aux\n")
     if !sync_path.is_empty() { buf.push_str("OUTPUT $sync_path\n") }
-    if args.pdf_bytes > 0 { buf.push_str("OUTPUT ${args.output_path}\n") }
+    if args.pdf_written && args.pdf_bytes > 0 { buf.push_str("OUTPUT ${args.output_path}\n") }
     if !args.sidecars.toc.is_empty() { buf.push_str("OUTPUT ${cli_replace_pdf_ext(args.output_path, ".toc")}\n") }
     if !args.sidecars.lof.is_empty() { buf.push_str("OUTPUT ${cli_replace_pdf_ext(args.output_path, ".lof")}\n") }
     if !args.sidecars.lot.is_empty() { buf.push_str("OUTPUT ${cli_replace_pdf_ext(args.output_path, ".lot")}\n") }
@@ -4436,17 +4467,15 @@ priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std
     let pdf_bytes = result.pdf.len()
     let token_count = result.token_count
     let block_count = result.block_count
-    if !opts.draft {
-        if std.sys.Env.var_non_empty("REFRACT_PDF_STDOUT") is .Some("1") {
-            try { std.sys.Stdio.write_out(result.pdf)? } catch {
-                std.sys.IoError { .. } => fail CliError { kind: CLI_ERR_IO, message: "error: could not stream PDF" },
-            }
-        } else { write_output_pdf(output_path, result.pdf)? }
+    let stream_pdf = !opts.draft && std.sys.Env.var_non_empty("REFRACT_PDF_STDOUT") is .Some("1")
+    if !opts.draft && !stream_pdf {
+        write_output_pdf(output_path, result.pdf)?
     }
     let job = CliAuxWriteArgs {
         input_path: input_path.clone(), output_path: output_path.clone(), warns: warnings.clone(),
         pdf_bytes, token_count, block_count,
         aux_unchanged: aux_st == 0 && aux_raw == result.aux_content,
+        pdf_written: !opts.draft && !stream_pdf,
         sidecars: CliSidecars {
             aux: result.aux_content, toc: result.toc_content, lof: result.lof_content, lot: result.lot_content,
         },
@@ -4465,6 +4494,11 @@ priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std
         let record = cli_fls(inputs, job, aux_st == 0, sync_path)
         if !cli_write_optional_sidecar(output_path, ".fls", record) {
             fail CliError { kind: CLI_ERR_IO, message: "$output_path: error: could not write file list" }
+        }
+    }
+    if stream_pdf {
+        try { std.sys.Stdio.write_out(result.pdf)? } catch {
+            std.sys.IoError { .. } => fail CliError { kind: CLI_ERR_IO, message: "error: could not stream PDF" },
         }
     }
     CompileSummary { input_path, output_path: output_path.clone(), token_count, block_count, pdf_bytes, warnings }
@@ -5506,4 +5540,34 @@ test "direct category codes leave punctuation next to a real group boundary inta
     assert cli_mask_direct_catcode_braces(prose) == prose
     let text = "\\let\\cc=\\catcode \\cc`{=12 \\the\\cc`}. {\\sffamily ?`}"
     assert cli_mask_direct_catcode_braces(text) == "\\let\\cc=\\catcode \\cc` =12 \\the\\cc` . {\\sffamily ?`}"
+}
+
+test "cli handles UTF-8 boundaries, escaped bibliography, empty inputs and huge numbers" {
+    assert cli_job_stem("café.ps") == "café.ps"
+    assert cli_job_stem("café.PDF") == "café"
+    let labels = cli_parse_aux_labels("\\relax \\né\n\\newlabel{aé}{{1}{99999999999999999999}}")
+    assert labels.len() == 1 && labels[0].key == "aé" && labels[0].page > 0
+    assert cli_parse_decimal_u64("99999999999999999999") == 18446744073709551615
+    let (bad_pt, _) = cli_parse_pt_x100("99999999999999999999pt")
+    assert !bad_pt
+    let notes: Vec<str> = []
+    assert cli_title_field("\\é\\thanks{n}", false, "Today", mut notes).contains("\\é")
+    assert notes.len() == 1
+    let verb_src = "\\verb\n\\verb|\\section{raw}|"
+    assert cli_protect_inline_verbs(verb_src).contains("\\texttt{${cli_mask_verb_body("\\section{raw}", false)}}")
+    let valid = provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed } {
+        std.sys.write_text("empty.tex", "")?
+        let bib_in = "\\begin{verbatim}\n\\bibliography{missing}\n\\end{verbatim}\nLine\\\\bibliographystyle{plain}"
+        let bib_out = cli_expand_bibliography("", bib_in)
+        let catalog = FontCatalog {}
+        let trace = SourceTrace {}
+        let inputs: Vec<str> = []
+        let joined = try {
+            cli_expand_inputs_record("main.tex", "", "a\\input{empty.tex}b", [], mut inputs, mut trace, mut catalog)?
+        } catch {
+            CliError { .. } => "ERR",
+        }
+        joined == "ab" && bib_out == bib_in
+    }
+    assert valid
 }

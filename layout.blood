@@ -3077,6 +3077,7 @@ pub fn layout_parse_length_pt(raw: str, em_pt: u64) -> (bool, u64) {
     let int_part: u64 = 0
     let has_digit = false
     while i < n && t.byte(i) >= '0' && t.byte(i) <= '9' {
+        if int_part > 1000000 { return (false, 0) }
         int_part = int_part * 10 + (t.byte(i) - '0').to_u64()
         has_digit = true
         i += 1
@@ -4155,6 +4156,7 @@ priv fn layout_parse_float_x100(raw: str) -> u64 {
     let i: u64 = 0
     let int_p: u64 = 0
     while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' {
+        if int_p > 1000000 { return 1000000 * 100 }
         int_p = int_p * 10 + (t.byte(i) - '0').to_u64()
         i += 1
     }
@@ -6056,7 +6058,7 @@ priv fn layout_tikz_explicit_width_sp(opts: str) -> (bool, i64) {
     let t = layout_trim_str(raw)
     let n = t.len()
     if n < 3 { return (false, 0) }
-    if t[n - 2..n] != "pt" { return tikz_length_sp(t) }
+    if !t.ends_with("pt") { return tikz_length_sp(t) }
     let number = layout_trim_str(t[0..n - 2])
     if number.is_empty() { return (false, 0) }
     let cur: u64 = 0
@@ -6877,6 +6879,7 @@ priv fn layout_parse_minipage_width(raw: str, usable_width: u64) -> u64 {
         let frac_scale: u64 = 1
         let seen_digit = false
         while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' {
+            if int_part > 1000000 { return usable_width }
             int_part = int_part * 10 + (t.byte(i) - '0').to_u64()
             seen_digit = true
             i += 1
@@ -6939,6 +6942,7 @@ priv fn layout_parse_length_x100(raw: str, em_pt: u64) -> (bool, u64) {
     let int_part: u64 = 0
     let has_digit = false
     while i < n && t.byte(i) >= '0' && t.byte(i) <= '9' {
+        if int_part > 1000000 { return (false, 0) }
         int_part = int_part * 10 + (t.byte(i) - '0').to_u64()
         has_digit = true
         i += 1
@@ -7182,6 +7186,7 @@ pub fn layout_parse_signed_int(raw: str) -> (bool, i64) {
     let val: i64 = 0
     let any = false
     while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' {
+        if val > 100000000 { return (false, 0) }
         val = val * 10 + (t.byte(i) - '0').to_i64()
         any = true
         i += 1
@@ -10503,4 +10508,17 @@ test "paragraph badness handles unavailable glue, full stretch and saturation" {
     assert paragraph_badness(50, 100) == 12
     assert paragraph_badness(100, 100) == 100
     assert paragraph_badness(600, 100) == 10000
+}
+
+test "layout guards UTF-8 width suffix and extreme numeric lengths" {
+    let (ok_w, _) = layout_tikz_explicit_width_sp("line width=1€")
+    assert !ok_w
+    let (ok_len, _) = layout_parse_length_pt("99999999999999999999pt", 10)
+    assert !ok_len
+    let (ok_x100, _) = layout_parse_length_x100("99999999999999999999pt", 10)
+    assert !ok_x100
+    let (ok_int, _) = layout_parse_signed_int("99999999999999999999")
+    assert !ok_int
+    assert layout_parse_minipage_width("9999999999999999\\textwidth", 400) == 400
+    assert layout_parse_float_x100("99999999999999999999") == 100000000
 }

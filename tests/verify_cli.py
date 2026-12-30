@@ -165,6 +165,9 @@ def verify(exe, root):
         assert "Stream" in streamed_text and "Binary stdout check." in streamed_text, streamed_text
     for suffix in (".aux", ".log", ".fls", ".synctex.gz"):
         assert (stream_dir / f"streamed-gz{suffix}").is_file(), suffix
+    fls_text = (stream_dir / "streamed-gz.fls").read_text(encoding="utf-8")
+    assert f"OUTPUT {stream_pdf_path}" not in fls_text, fls_text
+    assert "OUTPUT " not in fls_text or "streamed-gz.pdf" not in fls_text, fls_text
     synctex_gz = gzip.decompress((stream_dir / "streamed-gz.synctex.gz").read_bytes()).decode("utf-8", errors="replace")
     assert "SyncTeX Version" in synctex_gz, synctex_gz[:120]
 

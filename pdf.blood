@@ -708,7 +708,7 @@ priv fn pdf_line_needs_ascii_fallback(type1_fonts: Vec<PdfType1Font>, font_id: u
 priv fn pdf_collect_ascii_fallback_fonts(doc: DocumentLayout, type1_fonts: Vec<PdfType1Font>) -> Vec<u64> {
     let out = Vec.new<u64>()
     for line in doc.lines {
-        if !pdf_line_has_non_ascii(line.text) && pdf_line_needs_ascii_fallback(type1_fonts, line.font_id, line.text) {
+        if !pdf_uses_math_font(line, type1_fonts) && !pdf_line_has_non_ascii(line.text) && pdf_line_needs_ascii_fallback(type1_fonts, line.font_id, line.text) {
             let found = for e in out {
                 if e == line.font_id {
                     break true
@@ -1594,6 +1594,10 @@ priv fn push_page_stream(
         let saved_b = cur_b
         if line.transform is .Some(tr) {
             has_tf = true
+            if actual_remaining > 0 {
+                stream.push_str("EMC\n")
+                actual_remaining = 0
+            }
             if started {
                 stream.push_str("ET\n")
                 started = false
@@ -1633,7 +1637,7 @@ priv fn push_page_stream(
         let face_idx = pdf_text_slot(doc.text_faces, line.font_id)
         let main_face = face_idx < doc.text_faces.len()
         let use_unicode = main_face || (!use_math && unicode_codes.len() > 0 && pdf_line_has_non_ascii(line.text))
-        let fb_slot = if !use_unicode && pdf_line_needs_ascii_fallback(type1_fonts, line.font_id, line.text) {
+        let fb_slot = if !use_unicode && !use_math && pdf_line_needs_ascii_fallback(type1_fonts, line.font_id, line.text) {
             pdf_ascii_fallback_slot(ascii_fallback_fonts, line.font_id)
         } else {
             ascii_fallback_fonts.len()
@@ -1727,7 +1731,7 @@ priv fn push_page_stream(
             }
             stream.push_str(" Tw\n")
         }
-        if actual_remaining == 0 && line.actual_lines > 0 && !line.actual_text.is_empty() {
+        if !has_tf && actual_remaining == 0 && line.actual_lines > 0 && !line.actual_text.is_empty() {
             pdf_begin_actual_text(mut stream, line.actual_text)
             actual_remaining = line.actual_lines
         }
@@ -1781,6 +1785,7 @@ priv fn push_page_stream(
             prev_shift_active = false
         }
     }
+    if actual_remaining > 0 { stream.push_str("EMC\n") }
     if started { stream.push_str("ET\n") }
 }
 
@@ -3560,5 +3565,23 @@ test "pdf font and leading reuse respects transforms and color restoration" {
     assert contains_ascii(view, "/F1 11 Tf\n1 0 0 1 72 700 Tm\n(Word) Tj\n0 -15 TD\n(Word) Tj\nT*\n(Word) Tj\nET\n")
     assert contains_ascii(view, "72 655 cm\nBT\n0.00 0.00 0.00 rg\n/F1 11 Tf\n1 0 0 1 0 0 Tm\n")
     assert contains_ascii(view, "Q\nEMC\nBT\n0.00 0.00 0.00 rg\n/F1 11 Tf\n1 0 0 1 72 640 Tm\n")
+    assert_valid_xref_and_offsets(view, 6)
+}
+
+test "pdf closes ActualText BDC before transform and at stream end" {
+    let lines = Vec.new<PositionedLine>()
+    lines.push(PositionedLine { page: 0, x: 72, y: 700, font_id: FONT_BODY, font_size: 11, text: "A", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0, actual_text: "A", actual_lines: 3 })
+    lines.push(PositionedLine { page: 0, x: 72, y: 685, font_id: FONT_BODY, font_size: 11, text: "B", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0, actual_text: "B", actual_lines: 2 })
+    lines[1].transform = .Some(PageTextTransform { a_x1000: 1000, b_x1000: 0, c_x1000: 0, d_x1000: 1000 })
+    let doc = DocumentLayout { page_width: PAGE_WIDTH, page_height: PAGE_HEIGHT, page_count: 1, lines, rules: [], vectors: [], links: [], outlines: [], images: [], doc_title: "", doc_author: "" }
+    let pdf = write_pdf(doc)
+    let view = pdf.view_of()
+    let bdc_count: u64 = 0
+    let emc_count: u64 = 0
+    for i in 0..view.len() {
+        if i + 4 <= view.len() && view[i] == 'B' && view[i + 1] == 'D' && view[i + 2] == 'C' && view[i + 3] == '\n' { bdc_count += 1 }
+        if i + 4 <= view.len() && view[i] == 'E' && view[i + 1] == 'M' && view[i + 2] == 'C' && view[i + 3] == '\n' { emc_count += 1 }
+    }
+    assert bdc_count == 2 && emc_count == 2
     assert_valid_xref_and_offsets(view, 6)
 }

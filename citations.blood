@@ -59,8 +59,13 @@ pub fn scan_citations(tex: str, envs: Vec<EnvMatch>) -> Citations {
             i += 1
             continue
         }
-        if !cli_is_cmd_char(tex.byte(i + 1)) || (env_skip_raw(envs, mut raw_index, i) > i) {
-            i += 2
+        let raw_end = env_skip_raw(envs, mut raw_index, i)
+        if raw_end > i {
+            i = raw_end
+            continue
+        }
+        if !cli_is_cmd_char(tex.byte(i + 1)) {
+            i += 1 + uni_utf8_len(tex, i + 1)
             continue
         }
         i += 1

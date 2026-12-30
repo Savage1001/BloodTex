@@ -667,7 +667,18 @@ priv fn tex_command(mut m: TexMachine, src: str, at: u64, after: u64, name: str,
                     return TexStep { next: step.next, text: joined, expand: true }
                 }
                 if first == "relax" { return TexStep { next: step.next, text: inserted.clone(), expand: true } }
-                return TexStep { next: step.next, text: "\\${first} ${inserted}" }
+                if tex_condition(m.store, first) || first == "unless" {
+                    let tail = src[step.next..src.len()]
+                    return TexStep { next: src.len(), text: "\\${first} ${inserted}${tail}", expand: true }
+                }
+                let expandable_first = first.starts_with("the")
+                    || first == "expandafter" || first == "csname"
+                    || first == "number" || first == "romannumeral" || first == "string"
+                    || first == "unexpanded" || first == "detokenize" || first == "noexpand"
+                    || first == "arabic" || first == "roman" || first == "Roman"
+                    || first == "alph" || first == "Alph" || first == "value"
+                    || first == "numexpr" || first == "dimexpr" || first == "space"
+                return TexStep { next: step.next, text: "\\${first} ${inserted}", expand: expandable_first }
             }
         }
         return TexStep { next: end }
@@ -774,7 +785,9 @@ priv fn tex_expand_run(mut m: TexMachine, src: str, depth: u64, expand_only: boo
         let _ = tex_error(mut m, "TeX capacity exceeded (macro expansion depth)")
         return ""
     }
-    let verbatim: Vec<EnvMatch> = if src.contains("verbatim") || src.contains("lstlisting") || src.contains("minted") {
+    let verbatim: Vec<EnvMatch> = if src.contains("verbatim") || src.contains("Verbatim")
+        || src.contains("lstlisting") || src.contains("minted")
+        || src.contains("comment") || src.contains("filecontents") {
         try { env_match(src)? } catch { EnvError { .. } => [], }
     } else { [] }
     let out = std.bytes.Bytes.new()
@@ -866,9 +879,12 @@ pub fn tex_needs_expansion(src: str) -> bool {
         || src.contains("\\multiply") || src.contains("\\divide") || src.contains("\\stepcounter")
         || src.contains("\\refstepcounter") || src.contains("\\count") || src.contains("\\dimen")
         || src.contains("\\toks") || src.contains("\\skip") || src.contains("\\chardef")
-        || src.contains("\\the\\") || src.contains("\\number") || src.contains("\\romannumeral")
+        || src.contains("\\the") || src.contains("\\number") || src.contains("\\romannumeral")
         || src.contains("\\dimexpr") || src.contains("\\numexpr") || src.contains("\\makeatletter")
         || src.contains("\\begingroup") || src.contains("\\detokenize")
+        || src.contains("\\newcounter") || src.contains("\\setcounter") || src.contains("\\addtocounter")
+        || src.contains("\\unexpanded") || src.contains("\\noexpand") || src.contains("\\string")
+        || src.contains("\\space") || src.contains("\\bgroup") || src.contains("\\egroup")
 }
 
 pub fn tex_expand_source(tex: str) -> TexExpansion {
@@ -879,4 +895,13 @@ pub fn tex_expand_source(tex: str) -> TexExpansion {
     if options.base_size == 12 { m.store.em = 770040; m.store.ex = 338603 }
     let text = tex_expand_run(mut m, tex, 0, false)
     TexExpansion { text, offset: m.offset, message: m.message }
+}
+
+test "expandafter expands primitives, comment stays raw and counters trigger expansion" {
+    let r1 = tex_expand_source("\\def\\yes{1=1}\\expandafter\\ifnum\\yes ok\\else no\\fi")
+    assert r1.message.is_empty() && r1.text.contains("ok") && !r1.text.contains("no")
+    let comment_in = "\\begin{comment}\n\\def\\x{bad}\n\\end{comment}\n\\x"
+    let r2 = tex_expand_source(comment_in)
+    assert r2.message.is_empty() && r2.text == comment_in
+    assert tex_needs_expansion("\\newcounter{ex}\\setcounter{ex}{3}\\arabic{ex}")
 }

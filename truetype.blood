@@ -400,8 +400,10 @@ priv fn ttf_pdf_descriptor(head: [u8], hhea: [u8], os2: [u8], post: [u8]) -> str
     let ascent = ttf_pdf_metric(hhea, 4, units)
     let descent = ttf_pdf_metric(hhea, 6, units)
     let cap = if os2.len() >= 90 { ttf_pdf_metric(os2, 88, units) } else { ascent }
-    let angle = ttf_pdf_metric(post, 4, 1000)
-    let flags: u64 = if angle == 0 { 32 } else { 96 }
+    let raw_angle = pdf_read_u32_be(post, 4)
+    let angle_i = if raw_angle >= 0x80000000 { raw_angle.to_i64() - 4294967296 } else { raw_angle.to_i64() }
+    let angle = if angle_i < 0 { (angle_i - 32768) / 65536 } else { (angle_i + 32768) / 65536 }
+    let flags: u64 = if raw_angle == 0 { 32 } else { 96 }
     " /Flags $flags /FontBBox [$x0 $y0 $x1 $y1] /ItalicAngle $angle /Ascent $ascent /Descent $descent /CapHeight $cap /StemV 80"
 }
 

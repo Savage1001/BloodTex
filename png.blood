@@ -236,6 +236,7 @@ pub fn img_parse_png(src: [u8]) -> (bool, PdfImage) {
     let i: u64 = 33
     let end = false
     let after_data = false
+    let seen_idat = false
     while i + 12 <= n {
         let len = std.bytes.load_u32_be(src, i).to_u64()
         let tag = std.bytes.load_u32_be(src, i + 4)
@@ -244,9 +245,10 @@ pub fn img_parse_png(src: [u8]) -> (bool, PdfImage) {
         if next + 4 > n { return (false, image) }
         if tag == 0x49444154 { // IDAT
             if after_data { return (false, image) }
+            seen_idat = true
             idat.push_bytes(src[at..next])
         } else {
-            if !idat.is_empty() { after_data = true }
+            if seen_idat { after_data = true }
             if tag == 0x49454e44 { // IEND
                 if len != 0 || std.bytes.load_u32_be(src, next) != 0xae426082 { return (false, image) }
                 end = true
