@@ -1,0 +1,23 @@
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{bloodtexdemo}[2026/12/24 Local BloodTex test package]
+
+\RequirePackage{xcolor}
+
+\newif\ifbloodtex@draft
+\bloodtex@draftfalse
+\DeclareOption{draft}{\bloodtex@drafttrue}
+\ProcessOptions\relax
+
+\newcommand{\badge}[1]{%
+  \ifbloodtex@draft
+    \fcolorbox{orange}{yellow!20}{\textbf{DRAFT: #1}}%
+  \else
+    \fcolorbox{blue}{blue!10}{\textbf{#1}}%
+  \fi
+}
+
+\newenvironment{notebox}{%
+  \par\medskip\noindent\begin{minipage}{0.92\textwidth}\rule{\linewidth}{0.4pt}\par\smallskip
+}{%
+  \par\smallskip\rule{\linewidth}{0.4pt}\end{minipage}\par\medskip
+}

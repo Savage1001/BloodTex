@@ -1,0 +1,36 @@
+\documentclass[11pt]{article}
+
+\newenvironment{callout}[1]{%
+  \par\medskip\noindent\begin{minipage}{0.9\textwidth}\rule{\linewidth}{0.4pt}\par\smallskip\textbf{#1}\par
+}{%
+  \par\smallskip\rule{\linewidth}{0.4pt}\end{minipage}\par\medskip
+}
+
+\begin{document}
+
+\begin{titlepage}
+  \centering
+  {\Large Custom Title Page\par}
+  \vfill
+  BloodTex Environment Corpus
+\end{titlepage}
+
+\noindent
+\begin{minipage}[t]{0.45\textwidth}
+  Left minipage column with multiple words for wrapping.
+\end{minipage}\hfill
+\begin{minipage}[t]{0.45\textwidth}
+  Right minipage column beside the left column.
+\end{minipage}
+
+\begin{callout}{Important Callout}
+Custom environment wrapping a ruled minipage.
+\end{callout}
+
+Cited work~\cite{knuth1984}.
+
+\begin{thebibliography}{9}
+  \bibitem{knuth1984} Donald E. Knuth. \textit{The \TeX book}. Addison-Wesley, 1984.
+\end{thebibliography}
+
+\end{document}

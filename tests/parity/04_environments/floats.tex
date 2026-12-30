@@ -1,0 +1,31 @@
+\documentclass[11pt]{article}
+
+\begin{document}
+
+\listoffigures
+\listoftables
+
+See Figure~\ref{fig:box} and Table~\ref{tab:summary}.
+
+\begin{figure}[htbp]
+  \centering
+  \fbox{\rule{4cm}{0pt}\rule{0pt}{1.5cm}Placeholder Box}
+  \caption[Short Figure Caption]{Full Figure Caption with Detail}
+  \label{fig:box}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \begin{tabular}{lr}
+    \hline
+    Key & Value \\
+    \hline
+    Pages & 2 \\
+    Cases & 42 \\
+    \hline
+  \end{tabular}
+  \caption[Short Table Caption]{Full Table Caption Summary}
+  \label{tab:summary}
+\end{table}
+
+\end{document}

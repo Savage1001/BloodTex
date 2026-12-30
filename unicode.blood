@@ -1,0 +1,1146 @@
+namespace bloodtex
+
+pub const UNI_REPLACEMENT_CHAR: u64 = 0xFFFD
+pub const UNI_BOM: u64 = 0xFEFF
+pub const UNI_NBSP: u64 = 0x00A0
+pub const UNI_MAX_SCALAR: u64 = 0x10FFFF
+pub const UNI_SURROGATE_MIN: u64 = 0xD800
+pub const UNI_SURROGATE_MAX: u64 = 0xDFFF
+
+pub const UNI_WIDTH_ZERO: u64 = 0
+pub const UNI_WIDTH_NARROW: u64 = 1
+pub const UNI_WIDTH_WIDE: u64 = 2
+
+pub const UNI_DIR_LTR: u64 = 0
+pub const UNI_DIR_RTL: u64 = 1
+pub const UNI_DIR_NEUTRAL: u64 = 2
+
+pub const UNI_SCRIPT_COMMON: u64 = 0
+pub const UNI_SCRIPT_LATIN: u64 = 1
+pub const UNI_SCRIPT_GREEK: u64 = 2
+pub const UNI_SCRIPT_CYRILLIC: u64 = 3
+pub const UNI_SCRIPT_HEBREW: u64 = 4
+pub const UNI_SCRIPT_ARABIC: u64 = 5
+pub const UNI_SCRIPT_DEVANAGARI: u64 = 6
+pub const UNI_SCRIPT_CJK: u64 = 7
+pub const UNI_SCRIPT_HANGUL: u64 = 8
+pub const UNI_SCRIPT_OTHER: u64 = 9
+
+@derive(Copy, Eq)
+pub struct UniDecoded {
+    pub codepoint: u64,
+    pub byte_len: u64,
+    pub valid: bool,
+}
+
+@derive(Copy, Eq)
+pub struct UniPosition {
+    pub offset: u64,
+    pub line: u64,
+    pub column: u64,
+    pub display_column: u64,
+}
+
+@derive(Copy, Eq)
+pub struct UniSpan {
+    pub start: u64,
+    pub end: u64,
+    pub line: u64,
+    pub column: u64,
+}
+
+priv fn uni_u64_to_u8(v: u64) -> u8 {
+    let r: u8 = 0
+    if (v & 1) != 0 { r = r + 1 }
+    if (v & 2) != 0 { r = r + 2 }
+    if (v & 4) != 0 { r = r + 4 }
+    if (v & 8) != 0 { r = r + 8 }
+    if (v & 16) != 0 { r = r + 16 }
+    if (v & 32) != 0 { r = r + 32 }
+    if (v & 64) != 0 { r = r + 64 }
+    if (v & 128) != 0 { r = r + 128 }
+    r
+}
+
+priv fn uni_decode_quad(rem: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> UniDecoded {
+    if rem == 0 {
+        return UniDecoded { codepoint: 0, byte_len: 0, valid: false }
+    }
+    if b0 < 0x80 {
+        return UniDecoded { codepoint: b0.to_u64(), byte_len: 1, valid: true }
+    }
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if rem >= 2 && (b1 & 0xC0) == 0x80 {
+            let cp = ((b0.to_u64() & 0x1F) * 64) + (b1.to_u64() & 0x3F)
+            return UniDecoded { codepoint: cp, byte_len: 2, valid: true }
+        }
+        return UniDecoded { codepoint: UNI_REPLACEMENT_CHAR, byte_len: 1, valid: false }
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if rem >= 3 && (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+            // Reject overlong 3-byte sequences (E0 80..9F) and UTF-16 surrogates (ED A0..BF).
+            if b0 == 0xE0 && b1 < 0xA0 {
+                return UniDecoded { codepoint: UNI_REPLACEMENT_CHAR, byte_len: 1, valid: false }
+            }
+            if b0 == 0xED && b1 >= 0xA0 {
+                return UniDecoded { codepoint: UNI_REPLACEMENT_CHAR, byte_len: 1, valid: false }
+            }
+            let cp = ((b0.to_u64() & 0x0F) * 4096)
+                + ((b1.to_u64() & 0x3F) * 64)
+                + (b2.to_u64() & 0x3F)
+            return UniDecoded { codepoint: cp, byte_len: 3, valid: true }
+        }
+        return UniDecoded { codepoint: UNI_REPLACEMENT_CHAR, byte_len: 1, valid: false }
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if rem >= 4 && (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+            // Reject overlong 4-byte sequences (F0 80..8F) and values > U+10FFFF (F4 90..BF).
+            if b0 == 0xF0 && b1 < 0x90 {
+                return UniDecoded { codepoint: UNI_REPLACEMENT_CHAR, byte_len: 1, valid: false }
+            }
+            if b0 == 0xF4 && b1 >= 0x90 {
+                return UniDecoded { codepoint: UNI_REPLACEMENT_CHAR, byte_len: 1, valid: false }
+            }
+            let cp = ((b0.to_u64() & 0x07) * 262144)
+                + ((b1.to_u64() & 0x3F) * 4096)
+                + ((b2.to_u64() & 0x3F) * 64)
+                + (b3.to_u64() & 0x3F)
+            return UniDecoded { codepoint: cp, byte_len: 4, valid: true }
+        }
+        return UniDecoded { codepoint: UNI_REPLACEMENT_CHAR, byte_len: 1, valid: false }
+    }
+    UniDecoded { codepoint: UNI_REPLACEMENT_CHAR, byte_len: 1, valid: false }
+}
+
+/// Return true when `b` is a UTF-8 continuation byte (0b10xxxxxx).
+pub fn uni_is_cont_byte(b: u8) -> bool {
+    (b & 0xC0) == 0x80
+}
+
+/// Return true when `b` is an ASCII whitespace byte.
+pub fn uni_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Return true when `cp` is a valid Unicode scalar value (excluding surrogates and > U+10FFFF).
+pub fn uni_is_valid_scalar(cp: u64) -> bool {
+    cp <= UNI_MAX_SCALAR && !(cp >= UNI_SURROGATE_MIN && cp <= UNI_SURROGATE_MAX)
+}
+
+/// Decode one UTF-8 scalar from `src` starting at byte offset `i` (strict RFC 3629 validation).
+pub fn uni_decode_at_bytes(src: [u8], i: u64) -> UniDecoded {
+    let n = src.len()
+    if i >= n {
+        return UniDecoded { codepoint: 0, byte_len: 0, valid: false }
+    }
+    let b0 = src[i]
+    if b0 < 0x80 {
+        return UniDecoded { codepoint: b0.to_u64(), byte_len: 1, valid: true }
+    }
+    let rem = n - i
+    let b1: u8 = if rem >= 2 { src[i + 1] } else { 0 }
+    let b2: u8 = if rem >= 3 { src[i + 2] } else { 0 }
+    let b3: u8 = if rem >= 4 { src[i + 3] } else { 0 }
+    uni_decode_quad(rem, b0, b1, b2, b3)
+}
+
+/// Decode one UTF-8 scalar from `s` starting at byte offset `i` (strict RFC 3629 validation).
+pub fn uni_decode_at(s: str, i: u64) -> UniDecoded {
+    let n = s.len()
+    if i >= n {
+        return UniDecoded { codepoint: 0, byte_len: 0, valid: false }
+    }
+    let b0 = s.byte(i)
+    if b0 < 0x80 {
+        return UniDecoded { codepoint: b0.to_u64(), byte_len: 1, valid: true }
+    }
+    let rem = n - i
+    let b1: u8 = if rem >= 2 { s.byte(i + 1) } else { 0 }
+    let b2: u8 = if rem >= 3 { s.byte(i + 2) } else { 0 }
+    let b3: u8 = if rem >= 4 { s.byte(i + 3) } else { 0 }
+    uni_decode_quad(rem, b0, b1, b2, b3)
+}
+
+/// Return the byte length of the UTF-8 scalar at `i` in `src`, or 1 for invalid bytes.
+pub fn uni_utf8_len_bytes(src: [u8], i: u64) -> u64 {
+    if i >= src.len() {
+        return 0
+    }
+    if src[i] < 0x80 {
+        return 1
+    }
+    uni_decode_at_bytes(src, i).byte_len
+}
+
+/// Return the byte length of the UTF-8 scalar at `i` in `s`, or 1 for invalid bytes.
+pub fn uni_utf8_len(s: str, i: u64) -> u64 {
+    if i >= s.len() {
+        return 0
+    }
+    if s.byte(i) < 0x80 {
+        return 1
+    }
+    uni_decode_at(s, i).byte_len
+}
+
+/// Return true when every byte in `src` forms valid RFC 3629 UTF-8.
+pub fn uni_is_valid_utf8(src: [u8]) -> bool {
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        if src[i] < 0x80 {
+            i += 1
+            while i + 32 <= n {
+                let v = std.simd.u8x32.load_slice(src, i)
+                if std.simd.boolx32.bitmask(!std.simd.u8x32.in_range(v, 0, 127)) != 0 {
+                    break
+                }
+                i += 32
+            }
+        } else {
+            let d = uni_decode_at_bytes(src, i)
+            if !d.valid || d.byte_len == 0 {
+                return false
+            }
+            i += d.byte_len
+        }
+    }
+    true
+}
+
+/// Append the UTF-8 encoding of `cp` to `out`. Returns false without writing if `cp` is invalid.
+pub fn uni_push_codepoint(mut out: std.bytes.Bytes, cp: u64) -> bool {
+    if !uni_is_valid_scalar(cp) {
+        return false
+    }
+    if cp < 0x80 {
+        out.push_byte(uni_u64_to_u8(cp))
+    } else if cp < 0x800 {
+        out.push_byte(uni_u64_to_u8(0xC0 + (cp / 64)))
+        out.push_byte(uni_u64_to_u8(0x80 + (cp & 0x3F)))
+    } else if cp < 0x10000 {
+        out.push_byte(uni_u64_to_u8(0xE0 + (cp / 4096)))
+        out.push_byte(uni_u64_to_u8(0x80 + ((cp / 64) & 0x3F)))
+        out.push_byte(uni_u64_to_u8(0x80 + (cp & 0x3F)))
+    } else {
+        out.push_byte(uni_u64_to_u8(0xF0 + (cp / 262144)))
+        out.push_byte(uni_u64_to_u8(0x80 + ((cp / 4096) & 0x3F)))
+        out.push_byte(uni_u64_to_u8(0x80 + ((cp / 64) & 0x3F)))
+        out.push_byte(uni_u64_to_u8(0x80 + (cp & 0x3F)))
+    }
+    true
+}
+
+/// Encode `cp` as a UTF-8 string, substituting U+FFFD when `cp` is not a valid scalar.
+pub fn uni_encode_codepoint(cp: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if !uni_push_codepoint(mut out, cp) {
+        let _ = uni_push_codepoint(mut out, UNI_REPLACEMENT_CHAR)
+    }
+    out.into_str_lossy()
+}
+
+/// Return 3 when `src` starts with a UTF-8 BOM (EF BB BF), otherwise 0.
+pub fn uni_strip_bom_offset(src: [u8]) -> u64 {
+    if src.len() >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+        3
+    } else {
+        0
+    }
+}
+
+/// Return `s` without a leading UTF-8 BOM if present.
+pub fn uni_strip_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 0xEF && s.byte(1) == 0xBB && s.byte(2) == 0xBF {
+        s[3..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+/// Return true when `idx` lies on a UTF-8 scalar boundary of `s`.
+pub fn uni_is_char_boundary(s: str, idx: u64) -> bool {
+    let n = s.len()
+    if idx == 0 || idx == n {
+        return true
+    }
+    if idx > n {
+        return false
+    }
+    !uni_is_cont_byte(s.byte(idx))
+}
+
+/// Move `idx` downward to the nearest UTF-8 scalar boundary (clamped to `s.len()`).
+pub fn uni_floor_char_boundary(s: str, idx: u64) -> u64 {
+    let n = s.len()
+    let pos = if idx > n { n } else { idx }
+    while pos > 0 && pos < n && uni_is_cont_byte(s.byte(pos)) {
+        pos -= 1
+    }
+    pos
+}
+
+/// Move `idx` upward to the nearest UTF-8 scalar boundary (clamped to `s.len()`).
+pub fn uni_ceil_char_boundary(s: str, idx: u64) -> u64 {
+    let n = s.len()
+    let pos = if idx > n { n } else { idx }
+    while pos < n && uni_is_cont_byte(s.byte(pos)) {
+        pos += 1
+    }
+    pos
+}
+
+/// Slice `s` safely on UTF-8 scalar boundaries (expanding to avoid splitting multi-byte scalars).
+pub fn uni_safe_slice(s: str, start: u64, end: u64) -> str {
+    let lo = uni_floor_char_boundary(s, start)
+    let hi = uni_ceil_char_boundary(s, end)
+    if lo >= hi {
+        return ""
+    }
+    s[lo..hi].clone()
+}
+
+/// Count UTF-8 scalars in the byte range `[start, end)` of `s`.
+pub fn uni_scalar_count_range(s: str, start: u64, end: u64) -> u64 {
+    let src: [u8] = s
+    let n = src.len()
+    let lo = if start > n { n } else { start }
+    let hi = if end > n { n } else { end }
+    let i = lo
+    let count: u64 = 0
+    while i < hi {
+        if src[i] < 0x80 {
+            let run_start = i
+            i += 1
+            while i + 32 <= hi {
+                let v = std.simd.u8x32.load_slice(src, i)
+                if std.simd.boolx32.bitmask(!std.simd.u8x32.in_range(v, 0, 127)) != 0 {
+                    break
+                }
+                i += 32
+            }
+            while i < hi && src[i] < 0x80 {
+                i += 1
+            }
+            count += i - run_start
+        } else {
+            let step = utf8_char_len_bytes(src, i, n)
+            if step == 0 { break }
+            if i + step > hi {
+                count += 1
+                break
+            }
+            i += step
+            count += 1
+        }
+    }
+    count
+}
+
+/// Count all UTF-8 scalars in `s`.
+pub fn uni_scalar_count(s: str) -> u64 {
+    uni_scalar_count_range(s, 0, s.len())
+}
+
+/// Return true when `cp` is a control character (C0, DEL, or C1).
+pub fn uni_is_control_cp(cp: u64) -> bool {
+    cp < 0x20 || (cp >= 0x7F && cp <= 0x9F)
+}
+
+/// Return true when `cp` is a non-breaking space (U+00A0 or U+202F).
+pub fn uni_is_nbsp_cp(cp: u64) -> bool {
+    cp == UNI_NBSP || cp == 0x202F
+}
+
+/// Return true when `cp` is Unicode whitespace relevant to LaTeX layout.
+pub fn uni_is_ws_cp(cp: u64) -> bool {
+    cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D
+        || cp == UNI_NBSP
+        || (cp >= 0x2000 && cp <= 0x200A)
+        || cp == 0x202F
+        || cp == 0x205F
+        || cp == 0x3000
+}
+
+/// Return true when `cp` is a zero-width combining mark or format codepoint.
+pub fn uni_is_combining_cp(cp: u64) -> bool {
+    if cp >= 0x0300 && cp <= 0x036F { return true }
+    if cp >= 0x1AB0 && cp <= 0x1AFF { return true }
+    if cp >= 0x1DC0 && cp <= 0x1DFF { return true }
+    if cp >= 0x20D0 && cp <= 0x20FF { return true }
+    if cp >= 0xFE20 && cp <= 0xFE2F { return true }
+    // Hebrew niqqud and cantillation marks.
+    if cp >= 0x0591 && cp <= 0x05BD { return true }
+    if cp == 0x05BF || cp == 0x05C1 || cp == 0x05C2 || cp == 0x05C4 || cp == 0x05C5 || cp == 0x05C7 { return true }
+    // Arabic harakat / tashkeel.
+    if cp >= 0x0610 && cp <= 0x061A { return true }
+    if cp >= 0x064B && cp <= 0x065F { return true }
+    if cp == 0x0670 { return true }
+    // Devanagari combining vowel signs and virama.
+    if cp >= 0x0900 && cp <= 0x0902 { return true }
+    if cp == 0x093A || cp == 0x093C || cp == 0x094D { return true }
+    if cp >= 0x0941 && cp <= 0x0948 { return true }
+    if cp >= 0x0951 && cp <= 0x0957 { return true }
+    if cp == 0x0962 || cp == 0x0963 { return true }
+    // Zero-width format controls and variation selectors.
+    if cp >= 0x200B && cp <= 0x200F { return true }
+    if cp >= 0x202A && cp <= 0x202E { return true }
+    if cp >= 0x2060 && cp <= 0x206F { return true }
+    if cp >= 0xFE00 && cp <= 0xFE0F { return true }
+    if cp == UNI_BOM { return true }
+    false
+}
+
+/// Return the terminal/layout column width (0, 1, or 2) of a Unicode scalar value.
+pub fn uni_display_width_cp(cp: u64) -> u64 {
+    if uni_is_control_cp(cp) || uni_is_combining_cp(cp) {
+        return UNI_WIDTH_ZERO
+    }
+    if cp >= 0x1100 && cp <= 0x115F { return UNI_WIDTH_WIDE }
+    if cp >= 0x2E80 && cp <= 0x303E { return UNI_WIDTH_WIDE }
+    if cp >= 0x3041 && cp <= 0x33FF { return UNI_WIDTH_WIDE }
+    if cp >= 0x3400 && cp <= 0x4DBF { return UNI_WIDTH_WIDE }
+    if cp >= 0x4E00 && cp <= 0x9FFF { return UNI_WIDTH_WIDE }
+    if cp >= 0xA000 && cp <= 0xA4CF { return UNI_WIDTH_WIDE }
+    if cp >= 0xAC00 && cp <= 0xD7A3 { return UNI_WIDTH_WIDE }
+    if cp >= 0xF900 && cp <= 0xFAFF { return UNI_WIDTH_WIDE }
+    if cp >= 0xFE10 && cp <= 0xFE19 { return UNI_WIDTH_WIDE }
+    if cp >= 0xFE30 && cp <= 0xFE6F { return UNI_WIDTH_WIDE }
+    if cp >= 0xFF01 && cp <= 0xFF60 { return UNI_WIDTH_WIDE }
+    if cp >= 0xFFE0 && cp <= 0xFFE6 { return UNI_WIDTH_WIDE }
+    if cp >= 0x20000 && cp <= 0x2FFFD { return UNI_WIDTH_WIDE }
+    if cp >= 0x30000 && cp <= 0x3FFFD { return UNI_WIDTH_WIDE }
+    UNI_WIDTH_NARROW
+}
+
+/// Compute the total visual column width of the byte range `[start, end)` in `s`.
+pub fn uni_display_width_range(s: str, start: u64, end: u64) -> u64 {
+    let src: [u8] = s
+    let n = src.len()
+    let lo = if start > n { n } else { start }
+    let hi = if end > n { n } else { end }
+    let i = lo
+    let width: u64 = 0
+    while i < hi {
+        let b = src[i]
+        if b < 0x80 {
+            if b >= 0x20 && b < 0x7F {
+                let run_start = i
+                i += 1
+                while i + 32 <= hi {
+                    let v = std.simd.u8x32.load_slice(src, i)
+                    if std.simd.boolx32.bitmask(!std.simd.u8x32.in_range(v, 32, 126)) != 0 {
+                        break
+                    }
+                    i += 32
+                }
+                while i < hi {
+                    let nb = src[i]
+                    if nb < 32 || nb > 126 { break }
+                    i += 1
+                }
+                width += i - run_start
+            } else {
+                i += 1
+            }
+        } else {
+            let d = uni_decode_at_bytes(src, i)
+            if d.byte_len == 0 { break }
+            if i + d.byte_len > hi {
+                width += UNI_WIDTH_NARROW
+                break
+            }
+            width += uni_display_width_cp(d.codepoint)
+            i += d.byte_len
+        }
+    }
+    width
+}
+
+/// Compute the total visual column width of `s`.
+pub fn uni_display_width(s: str) -> u64 {
+    uni_display_width_range(s, 0, s.len())
+}
+
+/// Map a 1-based Unicode scalar column inside `[start, end)` to its byte offset.
+pub fn uni_byte_offset_for_column(s: str, start: u64, end: u64, col_1based: u64) -> u64 {
+    let n = s.len()
+    let lo = if start > n { n } else { start }
+    let hi = if end > n { n } else { end }
+    if col_1based <= 1 {
+        return lo
+    }
+    let i = lo
+    let col: u64 = 1
+    while i < hi && col < col_1based {
+        let step = uni_utf8_len(s, i)
+        if step == 0 { break }
+        if i + step > hi { return hi }
+        i += step
+        col += 1
+    }
+    i
+}
+
+/// Map a byte offset on a line starting at `start` to its 1-based Unicode scalar column.
+pub fn uni_column_for_byte_offset(s: str, start: u64, target_offset: u64) -> u64 {
+    let n = s.len()
+    let lo = if start > n { n } else { start }
+    let hi = if target_offset > n { n } else { target_offset }
+    if hi <= lo {
+        return 1
+    }
+    1 + uni_scalar_count_range(s, lo, hi)
+}
+
+/// Advance `pos` through `s` up to `target_offset`, tracking LF/CRLF/CR and scalar/display columns.
+pub fn uni_advance_pos(pos: UniPosition, s: str, target_offset: u64) -> UniPosition {
+    let n = s.len()
+    let limit = if target_offset > n { n } else { target_offset }
+    let cur = pos
+    while cur.offset < limit {
+        let b = s.byte(cur.offset)
+        if b < 0x80 {
+            if b == '\r' {
+                let step: u64 = if cur.offset + 1 < n && s.byte(cur.offset + 1) == '\n' { 2 } else { 1 }
+                // Avoid splitting a CRLF pair if target_offset points at its LF.
+                if cur.offset + step > limit {
+                    break
+                }
+                cur.offset += step
+                cur.line += 1
+                cur.column = 1
+                cur.display_column = 1
+            } else if b == '\n' {
+                cur.offset += 1
+                cur.line += 1
+                cur.column = 1
+                cur.display_column = 1
+            } else {
+                cur.offset += 1
+                cur.column += 1
+                if b >= 0x20 && b < 0x7F {
+                    cur.display_column += 1
+                }
+            }
+        } else {
+            let d = uni_decode_at(s, cur.offset)
+            if d.byte_len == 0 { break }
+            if cur.offset + d.byte_len > limit {
+                break
+            }
+            cur.offset += d.byte_len
+            cur.column += 1
+            cur.display_column += uni_display_width_cp(d.codepoint)
+        }
+    }
+    cur
+}
+
+/// Compute the 1-based line, scalar column, and display column at byte offset `target_offset` in `s`.
+pub fn uni_pos_at(s: str, target_offset: u64) -> UniPosition {
+    let start = UniPosition { offset: 0, line: 1, column: 1, display_column: 1 }
+    uni_advance_pos(start, s, target_offset)
+}
+
+/// Return the byte span `[start, end)` of 1-indexed `target_line`, excluding CR/LF terminators.
+pub fn uni_line_span(s: str, target_line: u64) -> UniSpan {
+    if target_line == 0 {
+        return UniSpan { start: 0, end: 0, line: 0, column: 1 }
+    }
+    let src: [u8] = s
+    let n = src.len()
+    let line: u64 = 1
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n && line < target_line {
+        let b = src[i]
+        if b == '\r' {
+            let step: u64 = if i + 1 < n && src[i + 1] == '\n' { 2 } else { 1 }
+            line += 1
+            i += step
+            start = i
+        } else if b == '\n' {
+            line += 1
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if line != target_line {
+        return UniSpan { start: n, end: n, line: target_line, column: 1 }
+    }
+    let end = start
+    while end < n {
+        let b = src[end]
+        if b == '\n' || b == '\r' { break }
+        end += 1
+    }
+    UniSpan { start, end, line: target_line, column: 1 }
+}
+
+/// Return the text of 1-indexed `target_line` without trailing CR or LF.
+pub fn uni_line_text(s: str, target_line: u64) -> str {
+    let sp = uni_line_span(s, target_line)
+    if sp.start >= sp.end {
+        return ""
+    }
+    s[sp.start..sp.end].clone()
+}
+
+/// Build a diagnostic caret line aligned to visual display columns for UTF-8 source text.
+pub fn uni_caret_for_column(s: str, line_start: u64, line_end: u64, col_1based: u64) -> str {
+    let col = if col_1based == 0 { 1 } else { col_1based }
+    let byte_pos = uni_byte_offset_for_column(s, line_start, line_end, col)
+    let visual_pad = uni_display_width_range(s, line_start, byte_pos)
+    if visual_pad > 256 {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("  ")
+    let i: u64 = 0
+    while i < visual_pad {
+        out.push_byte(' ')
+        i += 1
+    }
+    out.push_byte('^')
+    out.into_str_lossy()
+}
+
+/// Find a safe UTF-8 wrap end offset starting at `start` (capped at `limit`) within `max_cols`.
+pub fn uni_wrap_line_end(s: str, start: u64, limit: u64, max_cols: u64) -> u64 {
+    let n = s.len()
+    let lo = if start > n { n } else { start }
+    let hi = if limit > n { n } else { limit }
+    if lo >= hi {
+        return lo
+    }
+    let cap = if max_cols == 0 { 1 } else { max_cols }
+    let pos = lo
+    let used: u64 = 0
+    let moved = false
+    while pos < hi {
+        let d = uni_decode_at(s, pos)
+        if d.byte_len == 0 { break }
+        if pos + d.byte_len > hi {
+            if !moved { pos = hi }
+            break
+        }
+        let w = uni_display_width_cp(d.codepoint)
+        if moved && w > 0 && used + w > cap {
+            break
+        }
+        used += w
+        pos += d.byte_len
+        moved = true
+    }
+    // Keep any trailing zero-width combining marks attached to the preceding base character.
+    while pos < hi {
+        let d = uni_decode_at(s, pos)
+        if d.byte_len == 0 || pos + d.byte_len > hi { break }
+        if !uni_is_combining_cp(d.codepoint) { break }
+        pos += d.byte_len
+    }
+    pos
+}
+
+/// Normalize CRLF and lone CR line endings in `s` to LF while preserving UTF-8 bytes verbatim.
+pub fn uni_normalize_line_endings(s: str) -> str {
+    let src: [u8] = s
+    let n = src.len()
+    let first_cr = std.bytes.find_byte(src, 0, n, '\r')
+    if first_cr >= n {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    if first_cr > 0 {
+        out.push_bytes(src[0..first_cr])
+    }
+    let i = first_cr
+    while i < n {
+        out.push_byte('\n')
+        if i + 1 < n && src[i + 1] == '\n' {
+            i += 2
+        } else {
+            i += 1
+        }
+        if i >= n { break }
+        let next_cr = std.bytes.find_byte(src, i, n, '\r')
+        if next_cr > i {
+            out.push_bytes(src[i..next_cr])
+        }
+        i = next_cr
+    }
+    out.into_str_lossy()
+}
+
+/// Classify the primary Unicode script of `cp`.
+pub fn uni_script_of(cp: u64) -> u64 {
+    if (cp >= 0x0041 && cp <= 0x005A) || (cp >= 0x0061 && cp <= 0x007A)
+        || (cp >= 0x00C0 && cp <= 0x024F) || (cp >= 0x1E00 && cp <= 0x1EFF) {
+        return UNI_SCRIPT_LATIN
+    }
+    if (cp >= 0x0370 && cp <= 0x03FF) || (cp >= 0x1F00 && cp <= 0x1FFF) {
+        return UNI_SCRIPT_GREEK
+    }
+    if cp >= 0x0400 && cp <= 0x052F {
+        return UNI_SCRIPT_CYRILLIC
+    }
+    if cp >= 0x0590 && cp <= 0x05FF {
+        return UNI_SCRIPT_HEBREW
+    }
+    if (cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F)
+        || (cp >= 0x08A0 && cp <= 0x08FF) || (cp >= 0xFB50 && cp <= 0xFDFF) {
+        return UNI_SCRIPT_ARABIC
+    }
+    if cp >= 0x0900 && cp <= 0x097F {
+        return UNI_SCRIPT_DEVANAGARI
+    }
+    if (cp >= 0x1100 && cp <= 0x11FF) || (cp >= 0xAC00 && cp <= 0xD7AF) {
+        return UNI_SCRIPT_HANGUL
+    }
+    if (cp >= 0x2E80 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF)
+        || (cp >= 0x20000 && cp <= 0x2FFFF) {
+        return UNI_SCRIPT_CJK
+    }
+    if cp < 0x80 || (cp >= 0x2000 && cp <= 0x206F) {
+        return UNI_SCRIPT_COMMON
+    }
+    UNI_SCRIPT_OTHER
+}
+
+/// Return the coarse bidirectional class (LTR, RTL, or neutral) of `cp`.
+pub fn uni_bidi_dir(cp: u64) -> u64 {
+    if (cp >= 0x0590 && cp <= 0x05FF)
+        || (cp >= 0x0600 && cp <= 0x06FF)
+        || (cp >= 0x0750 && cp <= 0x077F)
+        || (cp >= 0x08A0 && cp <= 0x08FF)
+        || (cp >= 0xFB50 && cp <= 0xFDFF)
+        || (cp >= 0xFE70 && cp <= 0xFEFC) {
+        return UNI_DIR_RTL
+    }
+    let sc = uni_script_of(cp)
+    if sc == UNI_SCRIPT_LATIN || sc == UNI_SCRIPT_GREEK || sc == UNI_SCRIPT_CYRILLIC
+        || sc == UNI_SCRIPT_DEVANAGARI || sc == UNI_SCRIPT_CJK || sc == UNI_SCRIPT_HANGUL {
+        return UNI_DIR_LTR
+    }
+    UNI_DIR_NEUTRAL
+}
+
+/// Return true when `s` contains at least one strong RTL character (Hebrew/Arabic).
+pub fn uni_line_has_rtl(s: str) -> bool {
+    let src: [u8] = s
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        if src[i] < 0x80 {
+            i += 1
+            while i + 32 <= n {
+                let v = std.simd.u8x32.load_slice(src, i)
+                if std.simd.boolx32.bitmask(!std.simd.u8x32.in_range(v, 0, 127)) != 0 {
+                    break
+                }
+                i += 32
+            }
+        } else {
+            let d = uni_decode_at_bytes(src, i)
+            if d.byte_len == 0 { break }
+            if uni_bidi_dir(d.codepoint) == UNI_DIR_RTL {
+                return true
+            }
+            i += d.byte_len
+        }
+    }
+    false
+}
+
+/// Resolve a classic LaTeX accent command (such as `\'` or `\c`) on `base_cp`, or 0 if unmapped.
+pub fn uni_resolve_accent(accent_cmd: str, base_cp: u64) -> u64 {
+    if accent_cmd == "\\'" {
+        if base_cp == 0x61 { return 0x00E1 }
+        if base_cp == 0x41 { return 0x00C1 }
+        if base_cp == 0x63 { return 0x0107 }
+        if base_cp == 0x43 { return 0x0106 }
+        if base_cp == 0x65 { return 0x00E9 }
+        if base_cp == 0x45 { return 0x00C9 }
+        if base_cp == 0x69 || base_cp == 0x0131 { return 0x00ED }
+        if base_cp == 0x49 { return 0x00CD }
+        if base_cp == 0x6E { return 0x0144 }
+        if base_cp == 0x4E { return 0x0143 }
+        if base_cp == 0x6F { return 0x00F3 }
+        if base_cp == 0x4F { return 0x00D3 }
+        if base_cp == 0x73 { return 0x015B }
+        if base_cp == 0x53 { return 0x015A }
+        if base_cp == 0x75 { return 0x00FA }
+        if base_cp == 0x55 { return 0x00DA }
+        if base_cp == 0x79 { return 0x00FD }
+        if base_cp == 0x59 { return 0x00DD }
+        if base_cp == 0x7A { return 0x017A }
+        if base_cp == 0x5A { return 0x0179 }
+        return 0
+    }
+    if accent_cmd == "\\\"" {
+        if base_cp == 0x61 { return 0x00E4 }
+        if base_cp == 0x41 { return 0x00C4 }
+        if base_cp == 0x65 { return 0x00EB }
+        if base_cp == 0x45 { return 0x00CB }
+        if base_cp == 0x69 || base_cp == 0x0131 { return 0x00EF }
+        if base_cp == 0x49 { return 0x00CF }
+        if base_cp == 0x6F { return 0x00F6 }
+        if base_cp == 0x4F { return 0x00D6 }
+        if base_cp == 0x75 { return 0x00FC }
+        if base_cp == 0x55 { return 0x00DC }
+        if base_cp == 0x79 { return 0x00FF }
+        if base_cp == 0x59 { return 0x0178 }
+        return 0
+    }
+    if accent_cmd == "\\`" {
+        if base_cp == 0x61 { return 0x00E0 }
+        if base_cp == 0x41 { return 0x00C0 }
+        if base_cp == 0x65 { return 0x00E8 }
+        if base_cp == 0x45 { return 0x00C8 }
+        if base_cp == 0x69 || base_cp == 0x0131 { return 0x00EC }
+        if base_cp == 0x49 { return 0x00CC }
+        if base_cp == 0x6F { return 0x00F2 }
+        if base_cp == 0x4F { return 0x00D2 }
+        if base_cp == 0x75 { return 0x00F9 }
+        if base_cp == 0x55 { return 0x00D9 }
+        return 0
+    }
+    if accent_cmd == "\\^" {
+        if base_cp == 0x61 { return 0x00E2 }
+        if base_cp == 0x41 { return 0x00C2 }
+        if base_cp == 0x63 { return 0x0109 }
+        if base_cp == 0x43 { return 0x0108 }
+        if base_cp == 0x65 { return 0x00EA }
+        if base_cp == 0x45 { return 0x00CA }
+        if base_cp == 0x67 { return 0x011D }
+        if base_cp == 0x47 { return 0x011C }
+        if base_cp == 0x68 { return 0x0125 }
+        if base_cp == 0x48 { return 0x0124 }
+        if base_cp == 0x69 || base_cp == 0x0131 { return 0x00EE }
+        if base_cp == 0x49 { return 0x00CE }
+        if base_cp == 0x6A { return 0x0135 }
+        if base_cp == 0x4A { return 0x0134 }
+        if base_cp == 0x6F { return 0x00F4 }
+        if base_cp == 0x4F { return 0x00D4 }
+        if base_cp == 0x73 { return 0x015D }
+        if base_cp == 0x53 { return 0x015C }
+        if base_cp == 0x75 { return 0x00FB }
+        if base_cp == 0x55 { return 0x00DB }
+        if base_cp == 0x77 { return 0x0175 }
+        if base_cp == 0x57 { return 0x0174 }
+        if base_cp == 0x79 { return 0x0177 }
+        if base_cp == 0x59 { return 0x0176 }
+        return 0
+    }
+    if accent_cmd == "\\~" {
+        if base_cp == 0x61 { return 0x00E3 }
+        if base_cp == 0x41 { return 0x00C3 }
+        if base_cp == 0x69 || base_cp == 0x0131 { return 0x0129 }
+        if base_cp == 0x49 { return 0x0128 }
+        if base_cp == 0x6E { return 0x00F1 }
+        if base_cp == 0x4E { return 0x00D1 }
+        if base_cp == 0x6F { return 0x00F5 }
+        if base_cp == 0x4F { return 0x00D5 }
+        if base_cp == 0x75 { return 0x0169 }
+        if base_cp == 0x55 { return 0x0168 }
+        return 0
+    }
+    if accent_cmd == "\\c" {
+        if base_cp == 0x63 { return 0x00E7 }
+        if base_cp == 0x43 { return 0x00C7 }
+        if base_cp == 0x67 { return 0x0123 }
+        if base_cp == 0x47 { return 0x0122 }
+        if base_cp == 0x6B { return 0x0137 }
+        if base_cp == 0x4B { return 0x0136 }
+        if base_cp == 0x6C { return 0x013C }
+        if base_cp == 0x4C { return 0x013B }
+        if base_cp == 0x6E { return 0x0146 }
+        if base_cp == 0x4E { return 0x0145 }
+        if base_cp == 0x72 { return 0x0157 }
+        if base_cp == 0x52 { return 0x0156 }
+        if base_cp == 0x73 { return 0x015F }
+        if base_cp == 0x53 { return 0x015E }
+        if base_cp == 0x74 { return 0x0163 }
+        if base_cp == 0x54 { return 0x0162 }
+        return 0
+    }
+    if accent_cmd == "\\v" {
+        if base_cp == 0x63 { return 0x010D }
+        if base_cp == 0x43 { return 0x010C }
+        if base_cp == 0x64 { return 0x010F }
+        if base_cp == 0x44 { return 0x010E }
+        if base_cp == 0x65 { return 0x011B }
+        if base_cp == 0x45 { return 0x011A }
+        if base_cp == 0x6C { return 0x013E }
+        if base_cp == 0x4C { return 0x013D }
+        if base_cp == 0x6E { return 0x0148 }
+        if base_cp == 0x4E { return 0x0147 }
+        if base_cp == 0x72 { return 0x0159 }
+        if base_cp == 0x52 { return 0x0158 }
+        if base_cp == 0x73 { return 0x0161 }
+        if base_cp == 0x53 { return 0x0160 }
+        if base_cp == 0x74 { return 0x0165 }
+        if base_cp == 0x54 { return 0x0164 }
+        if base_cp == 0x7A { return 0x017E }
+        if base_cp == 0x5A { return 0x017D }
+        return 0
+    }
+    if accent_cmd == "\\r" {
+        if base_cp == 0x61 { return 0x00E5 }
+        if base_cp == 0x41 { return 0x00C5 }
+        if base_cp == 0x75 { return 0x016F }
+        if base_cp == 0x55 { return 0x016E }
+        return 0
+    }
+    if accent_cmd == "\\=" {
+        if base_cp == 0x61 { return 0x0101 }
+        if base_cp == 0x41 { return 0x0100 }
+        if base_cp == 0x65 { return 0x0113 }
+        if base_cp == 0x45 { return 0x0112 }
+        if base_cp == 0x69 || base_cp == 0x0131 { return 0x012B }
+        if base_cp == 0x49 { return 0x012A }
+        if base_cp == 0x6F { return 0x014D }
+        if base_cp == 0x4F { return 0x014C }
+        if base_cp == 0x75 { return 0x016B }
+        if base_cp == 0x55 { return 0x016A }
+        return 0
+    }
+    if accent_cmd == "\\u" {
+        if base_cp == 0x61 { return 0x0103 }
+        if base_cp == 0x41 { return 0x0102 }
+        if base_cp == 0x65 { return 0x0115 }
+        if base_cp == 0x45 { return 0x0114 }
+        if base_cp == 0x67 { return 0x011F }
+        if base_cp == 0x47 { return 0x011E }
+        if base_cp == 0x69 || base_cp == 0x0131 { return 0x012D }
+        if base_cp == 0x49 { return 0x012C }
+        if base_cp == 0x6F { return 0x014F }
+        if base_cp == 0x4F { return 0x014E }
+        if base_cp == 0x75 { return 0x016D }
+        if base_cp == 0x55 { return 0x016C }
+        return 0
+    }
+    if accent_cmd == "\\." {
+        if base_cp == 0x63 { return 0x010B }
+        if base_cp == 0x43 { return 0x010A }
+        if base_cp == 0x65 { return 0x0117 }
+        if base_cp == 0x45 { return 0x0116 }
+        if base_cp == 0x67 { return 0x0121 }
+        if base_cp == 0x47 { return 0x0120 }
+        if base_cp == 0x49 { return 0x0130 }
+        if base_cp == 0x7A { return 0x017C }
+        if base_cp == 0x5A { return 0x017B }
+        return 0
+    }
+    if accent_cmd == "\\H" {
+        if base_cp == 0x6F { return 0x0151 }
+        if base_cp == 0x4F { return 0x0150 }
+        if base_cp == 0x75 { return 0x0171 }
+        if base_cp == 0x55 { return 0x0170 }
+        return 0
+    }
+    0
+}
+
+/// Resolve a classic LaTeX text symbol command (such as `\ss` or `\AA`) to UTF-8, or empty if unknown.
+pub fn uni_resolve_text_symbol(cmd: str) -> str {
+    let n = cmd.len()
+    if n < 2 || cmd.byte(0) != '\\' { return "" }
+    let c1 = cmd.byte(1)
+    if n == 2 {
+        if c1 == 'o' { return "ø" }
+        if c1 == 'O' { return "Ø" }
+        if c1 == 'l' { return "ł" }
+        if c1 == 'L' { return "Ł" }
+        if c1 == 'i' { return "ı" }
+        if c1 == 'j' { return "ȷ" }
+        if c1 == 'S' { return "§" }
+        if c1 == 'P' { return "¶" }
+        return ""
+    }
+    if n == 3 {
+        if cmd == "\\ss" { return "ß" }
+        if cmd == "\\SS" { return "ẞ" }
+        if cmd == "\\ae" { return "æ" }
+        if cmd == "\\AE" { return "Æ" }
+        if cmd == "\\oe" { return "œ" }
+        if cmd == "\\OE" { return "Œ" }
+        if cmd == "\\aa" { return "å" }
+        if cmd == "\\AA" { return "Å" }
+        return ""
+    }
+    if c1 == 't' {
+        if cmd == "\\textcopyright" { return "©" }
+        if cmd == "\\textregistered" { return "®" }
+        if cmd == "\\texttrademark" { return "™" }
+        if cmd == "\\textsterling" { return "£" }
+        if cmd == "\\texteuro" { return "€" }
+        if cmd == "\\textyen" { return "¥" }
+        if cmd == "\\textdegree" { return "°" }
+        if cmd == "\\textpm" { return "±" }
+        if cmd == "\\texttimes" { return "×" }
+        if cmd == "\\textdiv" { return "÷" }
+        if cmd == "\\textrightarrow" { return "→" }
+        if cmd == "\\textleftarrow" { return "←" }
+        if cmd == "\\textellipsis" { return "…" }
+        if cmd == "\\textendash" { return "–" }
+        if cmd == "\\textemdash" { return "—" }
+        if cmd == "\\textquotedblleft" { return "“" }
+        if cmd == "\\textquotedblright" { return "”" }
+        if cmd == "\\textquoteleft" { return "‘" }
+        if cmd == "\\textquoteright" { return "’" }
+        if cmd == "\\textbackslash" { return "\\" }
+        if cmd == "\\textasciitilde" { return "~" }
+        if cmd == "\\textasciicircum" { return "^" }
+        return ""
+    }
+    if cmd == "\\dag" { return "†" }
+    if cmd == "\\ddag" { return "‡" }
+    if cmd == "\\copyright" { return "©" }
+    if cmd == "\\pounds" { return "£" }
+    if cmd == "\\euro" { return "€" }
+    if cmd == "\\ldots" || cmd == "\\dots" { return "…" }
+    ""
+}
+
+test "uni decode and encode cover 1 2 3 and 4 byte scalars" {
+    let s = "Aé—日"
+    let d0 = uni_decode_at(s, 0)
+    assert d0.valid && d0.codepoint == 0x41 && d0.byte_len == 1
+    let d1 = uni_decode_at(s, 1)
+    assert d1.valid && d1.codepoint == 0x00E9 && d1.byte_len == 2
+    let d2 = uni_decode_at(s, 3)
+    assert d2.valid && d2.codepoint == 0x2014 && d2.byte_len == 3
+    let d3 = uni_decode_at(s, 6)
+    assert d3.valid && d3.codepoint == 0x65E5 && d3.byte_len == 3
+
+    assert uni_encode_codepoint(0x00E9) == "é"
+    assert uni_encode_codepoint(0x1F600) != ""
+    let b4 = std.bytes.Bytes.new()
+    assert uni_push_codepoint(mut b4, 0x1F600)
+    assert b4.len() == 4
+    let decoded4 = uni_decode_at_bytes(b4.view_of(), 0)
+    assert decoded4.valid && decoded4.codepoint == 0x1F600 && decoded4.byte_len == 4
+}
+
+test "uni rejects overlong surrogates and out of range utf8" {
+    let overlong: Vec<u8> = [0xC0, 0xAF]
+    assert !uni_is_valid_utf8(overlong.view_of())
+    assert !uni_decode_at_bytes(overlong.view_of(), 0).valid
+
+    let overlong3: Vec<u8> = [0xE0, 0x80, 0xAF]
+    assert !uni_is_valid_utf8(overlong3.view_of())
+
+    let surrogate: Vec<u8> = [0xED, 0xA0, 0x80]
+    assert !uni_is_valid_utf8(surrogate.view_of())
+    assert !uni_is_valid_scalar(0xD800)
+    assert !uni_is_valid_scalar(0x110000)
+
+    let too_high: Vec<u8> = [0xF4, 0x90, 0x80, 0x80]
+    assert !uni_is_valid_utf8(too_high.view_of())
+
+    let truncated: Vec<u8> = [0xE2, 0x80]
+    assert !uni_is_valid_utf8(truncated.view_of())
+    assert uni_utf8_len_bytes(truncated.view_of(), 0) == 1
+}
+
+test "uni boundary slicing columns and line endings" {
+    let s = "café\r\n日本語 end"
+    assert uni_scalar_count("café") == 4
+    assert uni_display_width("café") == 4
+    assert uni_display_width("日本語") == 6
+    assert uni_is_char_boundary(s, 3)
+    assert !uni_is_char_boundary(s, 4)
+    assert uni_floor_char_boundary(s, 4) == 3
+    assert uni_ceil_char_boundary(s, 4) == 5
+    assert uni_safe_slice("café", 3, 4) == "é"
+
+    let l2 = uni_line_span(s, 2)
+    assert l2.start == 7
+    assert uni_line_text(s, 1) == "café"
+    assert uni_line_text(s, 2) == "日本語 end"
+    let pos = uni_pos_at(s, 16)
+    assert pos.line == 2
+    assert pos.column == 4
+    assert pos.display_column == 7
+
+    let caret = uni_caret_for_column(s, l2.start, l2.end, 4)
+    assert caret == "        ^"
+    assert uni_column_for_byte_offset(s, l2.start, 16) == 4
+    assert uni_byte_offset_for_column(s, l2.start, l2.end, 4) == 16
+    assert uni_normalize_line_endings("a\r\nb\rc\nd") == "a\nb\nc\nd"
+}
+
+test "uni bom wrapping scripts bidi accents and symbols" {
+    let bom = std.bytes.Bytes.new()
+    bom.push_byte(0xEF)
+    bom.push_byte(0xBB)
+    bom.push_byte(0xBF)
+    bom.push_str("ok")
+    assert uni_strip_bom_offset(bom.view_of()) == 3
+    assert uni_strip_bom(bom.into_str_lossy()) == "ok"
+
+    let cjk = "日本語"
+    assert uni_wrap_line_end(cjk, 0, cjk.len(), 4) == 6
+    assert uni_wrap_line_end(cjk, 0, cjk.len(), 1) == 3
+
+    assert uni_script_of(0x03B1) == UNI_SCRIPT_GREEK
+    assert uni_script_of(0x041F) == UNI_SCRIPT_CYRILLIC
+    assert uni_script_of(0x05E9) == UNI_SCRIPT_HEBREW
+    assert uni_script_of(0x0645) == UNI_SCRIPT_ARABIC
+    assert uni_script_of(0x0928) == UNI_SCRIPT_DEVANAGARI
+    assert uni_script_of(0x65E5) == UNI_SCRIPT_CJK
+    assert uni_script_of(0xD55C) == UNI_SCRIPT_HANGUL
+    assert uni_line_has_rtl("Hebrew: שלום עולם")
+    assert !uni_line_has_rtl("Greek: Ελληνικά")
+
+    assert uni_resolve_accent("\\'", 0x65) == 0x00E9
+    assert uni_resolve_accent("\\\"", 0x69) == 0x00EF
+    assert uni_resolve_accent("\\`", 0x65) == 0x00E8
+    assert uni_resolve_accent("\\^", 0x6F) == 0x00F4
+    assert uni_resolve_accent("\\~", 0x6E) == 0x00F1
+    assert uni_resolve_accent("\\c", 0x63) == 0x00E7
+    assert uni_resolve_text_symbol("\\ss") == "ß"
+    assert uni_resolve_text_symbol("\\AA") == "Å"
+    assert uni_resolve_text_symbol("\\texteuro") == "€"
+    assert uni_resolve_text_symbol("\\textbackslash") == "\\"
+}
+
+test "uni strip bom safe slice and line text return owned str" {
+    let kept: Vec<str> = []
+    let b = std.bytes.Bytes.new()
+    b.push_str("café\n日本語")
+    let src = b.into_str_lossy()
+    let piece = uni_safe_slice(src, 3, 4)
+    let line1 = uni_line_text(src, 1)
+
+    let bom_only = std.bytes.Bytes.new()
+    bom_only.push_byte(0xEF)
+    bom_only.push_byte(0xBB)
+    bom_only.push_byte(0xBF)
+    let empty_after_bom = uni_strip_bom(bom_only.into_str_lossy())
+
+    let bom_text = std.bytes.Bytes.new()
+    bom_text.push_byte(0xEF)
+    bom_text.push_byte(0xBB)
+    bom_text.push_byte(0xBF)
+    bom_text.push_str("ok")
+    let stripped = uni_strip_bom(bom_text.into_str_lossy())
+    let unchanged = uni_strip_bom("plain")
+
+    kept.push(piece)
+    kept.push(line1)
+    kept.push(empty_after_bom)
+    kept.push(stripped)
+    kept.push(unchanged)
+
+    assert kept.len() == 5
+    assert kept[0] == "é"
+    assert kept[1] == "café"
+    assert kept[2] == ""
+    assert kept[3] == "ok"
+    assert kept[4] == "plain"
+}

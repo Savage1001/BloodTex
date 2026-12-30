@@ -1,0 +1,1710 @@
+namespace bloodtex
+
+pub const PAGE_WIDTH: u64 = 612
+pub const PAGE_HEIGHT: u64 = 792
+pub const MARGIN_LEFT: u64 = 72
+pub const MARGIN_TOP: u64 = 72
+pub const MARGIN_BOTTOM: u64 = 72
+pub const USABLE_WIDTH: u64 = 468
+
+pub const FONT_BODY: u64 = 0
+pub const FONT_BOLD: u64 = 1
+
+pub const BODY_FONT_SIZE: u64 = 11
+pub const BODY_LEADING: u64 = 15
+pub const BODY_MAX_CHARS: u64 = 78
+pub const BODY_PARA_GAP: u64 = 6
+
+pub const SECTION_FONT_SIZE: u64 = 16
+pub const SECTION_LEADING: u64 = 22
+pub const SECTION_MAX_CHARS: u64 = 52
+pub const SECTION_SPACE_BEFORE: u64 = 12
+
+pub const SUBSECTION_FONT_SIZE: u64 = 13
+pub const SUBSECTION_LEADING: u64 = 18
+pub const SUBSECTION_MAX_CHARS: u64 = 64
+pub const SUBSECTION_SPACE_BEFORE: u64 = 8
+
+pub struct PositionedLine {
+    pub page: u64,
+    pub x: u64,
+    pub y: u64,
+    pub font_id: u64,
+    pub font_size: u64,
+    pub text: str,
+}
+
+pub struct DocumentLayout {
+    pub page_width: u64,
+    pub page_height: u64,
+    pub page_count: u64,
+    pub lines: Vec<PositionedLine>,
+}
+
+@derive(Copy)
+priv struct Cursor {
+    page: u64,
+    y: u64,
+    top_y: u64,
+}
+
+@derive(Copy)
+priv struct Style {
+    font_id: u64,
+    font_size: u64,
+    leading: u64,
+    max_chars: u64,
+    space_before: u64,
+}
+
+priv fn layout_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn style_for_kind(kind: u64) -> Style {
+    if kind == BLOCK_SECTION {
+        Style {
+            font_id: FONT_BOLD,
+            font_size: SECTION_FONT_SIZE,
+            leading: SECTION_LEADING,
+            max_chars: SECTION_MAX_CHARS,
+            space_before: SECTION_SPACE_BEFORE,
+        }
+    } else if kind == BLOCK_SUBSECTION {
+        Style {
+            font_id: FONT_BOLD,
+            font_size: SUBSECTION_FONT_SIZE,
+            leading: SUBSECTION_LEADING,
+            max_chars: SUBSECTION_MAX_CHARS,
+            space_before: SUBSECTION_SPACE_BEFORE,
+        }
+    } else {
+        Style {
+            font_id: FONT_BODY,
+            font_size: BODY_FONT_SIZE,
+            leading: BODY_LEADING,
+            max_chars: BODY_MAX_CHARS,
+            space_before: 0,
+        }
+    }
+}
+
+priv fn slice_eq_ascii(src: [u8], start: u64, end: u64, lit: str) -> bool {
+    let n = end - start
+    if n != lit.len() {
+        return false
+    }
+    let lit_b: [u8] = lit
+    let i: u64 = 0
+    while i < n {
+        if src[start + i] != lit_b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv struct RawPdfSink {
+    pdf_out: std.bytes.Bytes,
+    offsets: Vec<u64>,
+    current_page: u64,
+    page_started: bool,
+    len_field_pos: u64,
+    stream_start_pos: u64,
+    has_font: bool,
+    cur_font_id: u64,
+    cur_font_size: u64,
+    has_tl: bool,
+    cur_tl: u64,
+    has_tm: bool,
+    cur_x: u64,
+    cur_y: u64,
+    lines_emitted: u64,
+}
+
+priv fn raw_sink_finish_page(mut sink: RawPdfSink) {
+    if sink.page_started {
+        finish_pdf_content_and_page(
+            mut sink.pdf_out,
+            mut sink.offsets,
+            sink.current_page,
+            PAGE_WIDTH,
+            PAGE_HEIGHT,
+            sink.len_field_pos,
+            sink.stream_start_pos,
+        )
+        sink.page_started = false
+    } else {
+        push_pdf_page_objs(
+            mut sink.pdf_out,
+            mut sink.offsets,
+            sink.current_page,
+            PAGE_WIDTH,
+            PAGE_HEIGHT,
+            b"",
+        )
+    }
+    sink.has_font = false
+    sink.has_tl = false
+    sink.has_tm = false
+    sink.current_page += 1
+}
+
+priv fn highest_bit_u32(m: u32) -> u64 {
+    let x = m
+    let r: u64 = 0
+    if (x & 0xFFFF0000) != 0 { r += 16; x >>= 16 }
+    if (x & 0xFF00) != 0 { r += 8; x >>= 8 }
+    if (x & 0xF0) != 0 { r += 4; x >>= 4 }
+    if (x & 0xC) != 0 { r += 2; x >>= 2 }
+    if (x & 0x2) != 0 { r += 1 }
+    r
+}
+
+priv fn lowest_bit_u32(m: u32) -> u64 {
+    let x = m
+    let r: u64 = 0
+    if (x & 0x0000FFFF) == 0 { r += 16; x >>= 16 }
+    if (x & 0x000000FF) == 0 { r += 8; x >>= 8 }
+    if (x & 0x0000000F) == 0 { r += 4; x >>= 4 }
+    if (x & 0x00000003) == 0 { r += 2; x >>= 2 }
+    if (x & 0x00000001) == 0 { r += 1 }
+    r
+}
+
+priv fn raw_emit_line_prefix(mut cursor: Cursor, mut sink: RawPdfSink, style: Style) -> bool {
+    if cursor.y < MARGIN_BOTTOM + style.font_size {
+        cursor.page += 1
+        cursor.y = cursor.top_y
+    }
+    let baseline = cursor.y - style.font_size
+    while sink.current_page < cursor.page {
+        raw_sink_finish_page(mut sink)
+    }
+    if !sink.page_started {
+        let info = push_pdf_content_start(mut sink.pdf_out, mut sink.offsets, 5 + sink.current_page * 2)
+        sink.len_field_pos = info.len_pos
+        sink.stream_start_pos = info.stream_start
+        sink.page_started = true
+        sink.has_font = false
+        sink.has_tl = false
+        sink.has_tm = false
+    }
+    if sink.has_font && sink.cur_font_id == style.font_id && sink.cur_font_size == style.font_size && sink.has_tm && sink.cur_x == MARGIN_LEFT {
+        if sink.has_tl && baseline + sink.cur_tl == sink.cur_y {
+            sink.cur_y = baseline
+            return true
+        } else if baseline < sink.cur_y {
+            push_pdf_td_down(mut sink.pdf_out, sink.cur_y - baseline)
+            sink.cur_y = baseline
+        } else {
+            push_pdf_tm_cmd(mut sink.pdf_out, MARGIN_LEFT, baseline)
+            sink.cur_y = baseline
+        }
+    } else {
+        if !sink.has_font || sink.cur_font_id != style.font_id || sink.cur_font_size != style.font_size {
+            push_pdf_font_cmd(mut sink.pdf_out, style.font_id, style.font_size)
+            sink.has_font = true
+            sink.cur_font_id = style.font_id
+            sink.cur_font_size = style.font_size
+        }
+        if !sink.has_tl && style.leading == BODY_LEADING {
+            sink.pdf_out.push_str("15 TL\n")
+            sink.has_tl = true
+            sink.cur_tl = BODY_LEADING
+        }
+        if !sink.has_tm {
+            push_pdf_tm_cmd(mut sink.pdf_out, MARGIN_LEFT, baseline)
+            sink.has_tm = true
+            sink.cur_x = MARGIN_LEFT
+            sink.cur_y = baseline
+        } else if sink.cur_x == MARGIN_LEFT && baseline < sink.cur_y {
+            push_pdf_td_down(mut sink.pdf_out, sink.cur_y - baseline)
+            sink.cur_y = baseline
+        } else {
+            push_pdf_tm_cmd(mut sink.pdf_out, MARGIN_LEFT, baseline)
+            sink.cur_x = MARGIN_LEFT
+            sink.cur_y = baseline
+        }
+    }
+    false
+}
+
+priv fn raw_finish_line(mut cursor: Cursor, mut sink: RawPdfSink, style: Style) {
+    sink.lines_emitted += 1
+    if cursor.y >= style.leading {
+        cursor.y -= style.leading
+    } else {
+        cursor.y = 0
+    }
+}
+
+priv fn raw_place_line(mut cursor: Cursor, mut sink: RawPdfSink, style: Style, text: [u8]) {
+    if raw_emit_line_prefix(mut cursor, mut sink, style) {
+        sink.pdf_out.push_str("T*\n")
+    }
+    push_pdf_text_show_bytes(mut sink.pdf_out, text)
+    raw_finish_line(mut cursor, mut sink, style)
+}
+
+priv fn raw_place_line_clean(mut cursor: Cursor, mut sink: RawPdfSink, style: Style, text: [u8]) {
+    if raw_emit_line_prefix(mut cursor, mut sink, style) {
+        push_pdf_tstar_show_clean(mut sink.pdf_out, text)
+    } else {
+        push_pdf_text_show_clean(mut sink.pdf_out, text)
+    }
+    raw_finish_line(mut cursor, mut sink, style)
+}
+
+priv fn raw_place_line_from(mut cursor: Cursor, mut sink: RawPdfSink, style: Style, text: [u8], first_esc: u64) {
+    if raw_emit_line_prefix(mut cursor, mut sink, style) {
+        push_pdf_tstar_show_from(mut sink.pdf_out, text, first_esc)
+    } else {
+        push_pdf_text_show_from(mut sink.pdf_out, text, first_esc)
+    }
+    raw_finish_line(mut cursor, mut sink, style)
+}
+
+priv fn raw_flush_word_span(
+    mut cursor: Cursor,
+    mut sink: RawPdfSink,
+    style: Style,
+    src: [u8],
+    w_start: u64,
+    w_end: u64,
+    mut line: std.bytes.Bytes,
+    mut line_dirty: bool,
+    mut has_line_span: bool,
+    mut line_start: u64,
+    mut line_end: u64,
+) {
+    let wlen = w_end - w_start
+    if wlen == 0 {
+        return
+    }
+    let max_chars = if style.max_chars == 0 { 1 } else { style.max_chars }
+    if wlen <= max_chars {
+        if !line_dirty {
+            if !has_line_span {
+                line_start = w_start
+                line_end = w_end
+                has_line_span = true
+                return
+            }
+            let cur_len = line_end - line_start
+            if cur_len + 1 + wlen <= max_chars {
+                if w_start == line_end + 1 && src[line_end] == ' ' {
+                    line_end = w_end
+                    return
+                }
+                line.push_bytes(src[line_start..line_end])
+                line.push_byte(' ')
+                line.push_bytes(src[w_start..w_end])
+                has_line_span = false
+                line_dirty = true
+                return
+            }
+            raw_place_line(mut cursor, mut sink, style, src[line_start..line_end])
+            line_start = w_start
+            line_end = w_end
+            return
+        }
+        let needed = line.len() + 1 + wlen
+        if needed > max_chars {
+            raw_place_line(mut cursor, mut sink, style, line.view_of())
+            line.clear()
+            line_dirty = false
+            line_start = w_start
+            line_end = w_end
+            has_line_span = true
+            return
+        }
+        line.push_byte(' ')
+        line.push_bytes(src[w_start..w_end])
+        return
+    }
+    if line_dirty {
+        raw_place_line(mut cursor, mut sink, style, line.view_of())
+        line.clear()
+        line_dirty = false
+    } else if has_line_span {
+        raw_place_line(mut cursor, mut sink, style, src[line_start..line_end])
+        has_line_span = false
+    }
+    let wview = src[w_start..w_end]
+    let pos: u64 = 0
+    while pos < wlen {
+        let chunk_end = if wlen - pos > max_chars { pos + max_chars } else { wlen }
+        while chunk_end < wlen && chunk_end > pos && (wview[chunk_end] & 192) == 128 {
+            chunk_end += 1
+        }
+        if chunk_end == pos {
+            chunk_end = wlen
+        }
+        raw_place_line(mut cursor, mut sink, style, wview[pos..chunk_end])
+        pos = chunk_end
+    }
+}
+
+priv fn raw_flush_word_bytes(
+    mut cursor: Cursor,
+    mut sink: RawPdfSink,
+    style: Style,
+    mut line: std.bytes.Bytes,
+    wview: [u8],
+    mut line_dirty: bool,
+    mut has_line_span: bool,
+    mut line_start: u64,
+    mut line_end: u64,
+    src: [u8],
+) {
+    let wlen = wview.len()
+    if wlen == 0 {
+        return
+    }
+    let max_chars = if style.max_chars == 0 { 1 } else { style.max_chars }
+    if line_dirty {
+        let needed = line.len() + 1 + wlen
+        if needed > max_chars {
+            raw_place_line(mut cursor, mut sink, style, line.view_of())
+            line.clear()
+            line_dirty = false
+        }
+    } else if has_line_span {
+        let cur_len = line_end - line_start
+        if cur_len + 1 + wlen > max_chars {
+            raw_place_line(mut cursor, mut sink, style, src[line_start..line_end])
+            has_line_span = false
+        } else {
+            line.push_bytes(src[line_start..line_end])
+            has_line_span = false
+            line_dirty = true
+        }
+    }
+    if wlen <= max_chars {
+        if line_dirty {
+            line.push_byte(' ')
+        }
+        line.push_bytes(wview)
+        line_dirty = true
+        return
+    }
+    if line_dirty {
+        raw_place_line(mut cursor, mut sink, style, line.view_of())
+        line.clear()
+        line_dirty = false
+    }
+    let pos: u64 = 0
+    while pos < wlen {
+        let chunk_end = if wlen - pos > max_chars { pos + max_chars } else { wlen }
+        while chunk_end < wlen && chunk_end > pos && (wview[chunk_end] & 192) == 128 {
+            chunk_end += 1
+        }
+        if chunk_end == pos {
+            chunk_end = wlen
+        }
+        raw_place_line(mut cursor, mut sink, style, wview[pos..chunk_end])
+        pos = chunk_end
+    }
+}
+
+priv fn place_line(mut cursor: Cursor, mut lines: Vec<PositionedLine>, style: Style, move text: str) {
+    if cursor.y < MARGIN_BOTTOM + style.font_size {
+        cursor.page += 1
+        cursor.y = cursor.top_y
+    }
+    let baseline = cursor.y - style.font_size
+    lines.push(PositionedLine {
+        page: cursor.page,
+        x: MARGIN_LEFT,
+        y: baseline,
+        font_id: style.font_id,
+        font_size: style.font_size,
+        text,
+    })
+    if cursor.y >= style.leading {
+        cursor.y -= style.leading
+    } else {
+        cursor.y = 0
+    }
+}
+
+priv fn add_vertical_gap(mut cursor: Cursor, gap: u64) {
+    if cursor.y >= cursor.top_y || gap == 0 {
+        return
+    }
+    if cursor.y >= MARGIN_BOTTOM + gap {
+        cursor.y -= gap
+    } else {
+        cursor.page += 1
+        cursor.y = cursor.top_y
+    }
+}
+
+priv fn flush_word_bytes_into_line(
+    mut cursor: Cursor,
+    mut lines: Vec<PositionedLine>,
+    style: Style,
+    mut line: std.bytes.Bytes,
+    wview: [u8],
+) {
+    let wlen = wview.len()
+    if wlen == 0 {
+        return
+    }
+    let max_chars = if style.max_chars == 0 { 1 } else { style.max_chars }
+    if wlen <= max_chars {
+        let needed = if line.is_empty() { wlen } else { line.len() + 1 + wlen }
+        if !line.is_empty() && needed > max_chars {
+            let text = std.text.from_utf8_lossy(line.view_of())
+            if text.len() > 0 {
+                place_line(mut cursor, mut lines, style, move text)
+            }
+            line.clear()
+        }
+        if !line.is_empty() {
+            line.push_byte(' ')
+        }
+        line.push_bytes(wview)
+        return
+    }
+    // Word exceeds max_chars: flush any pending line, then split on UTF-8 boundaries.
+    if !line.is_empty() {
+        let text = std.text.from_utf8_lossy(line.view_of())
+        if text.len() > 0 {
+            place_line(mut cursor, mut lines, style, move text)
+        }
+        line.clear()
+    }
+    let pos: u64 = 0
+    while pos < wlen {
+        let chunk_end = if wlen - pos > max_chars { pos + max_chars } else { wlen }
+        while chunk_end < wlen && chunk_end > pos && (wview[chunk_end] & 192) == 128 {
+            chunk_end += 1
+        }
+        if chunk_end == pos {
+            chunk_end = wlen
+        }
+        place_line(mut cursor, mut lines, style, std.text.from_utf8_lossy(wview[pos..chunk_end]))
+        pos = chunk_end
+    }
+}
+
+priv fn is_escaped_at(src: [u8], start: u64, pos: u64) -> bool {
+    let backslashes: u64 = 0
+    let k = pos
+    while k > start && src[k - 1] == '\\' {
+        backslashes += 1
+        k -= 1
+    }
+    (backslashes % 2) == 1
+}
+
+priv fn layout_paragraph_raw(
+    mut cursor: Cursor,
+    mut sink: RawPdfSink,
+    style: Style,
+    full_src: [u8],
+    start: u64,
+    end: u64,
+    gap_before: bool,
+    mut line: std.bytes.Bytes,
+    mut word: std.bytes.Bytes,
+    may_have_pct: bool,
+) {
+    let src = full_src[start..end]
+    let seg_len = src.len()
+    let i: u64 = 0
+    let newlines_seen: u64 = 0
+    let has_para_content = false
+    let added_style_gap = false
+    let has_word_span = false
+    let word_start: u64 = 0
+    let word_end: u64 = 0
+    let word_dirty = false
+    let has_line_span = false
+    let line_start: u64 = 0
+    let line_end: u64 = 0
+    let line_dirty = false
+    let can_fast_line = style.max_chars == BODY_MAX_CHARS
+    let v_sp = std.simd.u8x32.splat(' ')
+    let v_bs = std.simd.u8x32.splat('\\')
+    let v_lp = std.simd.u8x32.splat('(')
+    let v_rp = std.simd.u8x32.splat(')')
+    let v_pct = std.simd.u8x32.splat('%')
+    while i < seg_len {
+        if can_fast_line && !has_word_span && !word_dirty && !has_line_span && !line_dirty {
+            while i < seg_len && src[i] == ' ' {
+                i += 1
+            }
+            while i + 79 <= seg_len {
+                let win = src[i..i + 79]
+                let v0 = std.simd.u8x32.load_slice(win, 0)
+                let v1 = std.simd.u8x32.load_slice(win, 32)
+                let v2 = std.simd.u8x32.load_slice(win, 47)
+                let lt32 = !std.simd.u8x32.in_range(v0, 32, 255)
+                    | !std.simd.u8x32.in_range(v1, 32, 255)
+                    | !std.simd.u8x32.in_range(v2, 32, 255)
+                let stop = if may_have_pct {
+                    lt32 | (v0 == v_pct) | (v1 == v_pct) | (v2 == v_pct)
+                } else {
+                    lt32
+                }
+                if std.simd.boolx32.bitmask(stop) != 0 {
+                    break
+                }
+                let s0 = std.simd.boolx32.bitmask(v0 == v_sp)
+                let s1 = std.simd.boolx32.bitmask(v1 == v_sp)
+                let s2 = std.simd.boolx32.bitmask(v2 == v_sp)
+                if (s0 & 1) != 0 {
+                    i += 1
+                    continue
+                }
+                if ((s0 & (s0 << 1)) | (s1 & (s1 << 1)) | (s2 & (s2 << 1)) | ((s0 >> 31) & s1 & 1)) != 0 {
+                    break
+                }
+                let sp: u64 = 0
+                if s2 != 0 {
+                    sp = 47 + highest_bit_u32(s2)
+                } else if s1 != 0 {
+                    sp = 32 + highest_bit_u32(s1)
+                } else if s0 != 0 {
+                    sp = highest_bit_u32(s0)
+                } else {
+                    break
+                }
+                if !added_style_gap {
+                    if gap_before {
+                        add_vertical_gap(mut cursor, style.space_before)
+                    }
+                    added_style_gap = true
+                }
+                let b0 = std.simd.boolx32.bitmask(!std.simd.u8x32.in_range(v0, 32, 126) | (v0 == v_bs) | (v0 == v_lp) | (v0 == v_rp))
+                let b1 = std.simd.boolx32.bitmask(!std.simd.u8x32.in_range(v1, 32, 126) | (v1 == v_bs) | (v1 == v_lp) | (v1 == v_rp))
+                let b2 = std.simd.boolx32.bitmask(!std.simd.u8x32.in_range(v2, 32, 126) | (v2 == v_bs) | (v2 == v_lp) | (v2 == v_rp))
+                if (b0 | b1 | b2) == 0 {
+                    raw_place_line_clean(mut cursor, mut sink, style, win[0..sp])
+                } else {
+                    let first_esc: u64 = if b0 != 0 {
+                        lowest_bit_u32(b0)
+                    } else if b1 != 0 {
+                        32 + lowest_bit_u32(b1)
+                    } else {
+                        47 + lowest_bit_u32(b2)
+                    }
+                    if first_esc >= sp {
+                        raw_place_line_clean(mut cursor, mut sink, style, win[0..sp])
+                    } else {
+                        raw_place_line_from(mut cursor, mut sink, style, win[0..sp], first_esc)
+                    }
+                }
+                has_para_content = true
+                newlines_seen = 0
+                i += sp + 1
+                while i < seg_len && src[i] == ' ' {
+                    i += 1
+                }
+            }
+            if i >= seg_len {
+                break
+            }
+        }
+        let b = src[i]
+        if layout_is_ascii_ws(b) {
+            if word_dirty || has_word_span {
+                if !added_style_gap {
+                    if gap_before {
+                        add_vertical_gap(mut cursor, style.space_before)
+                    }
+                    added_style_gap = true
+                }
+                if word_dirty {
+                    raw_flush_word_bytes(
+                        mut cursor,
+                        mut sink,
+                        style,
+                        mut line,
+                        word.view_of(),
+                        mut line_dirty,
+                        mut has_line_span,
+                        mut line_start,
+                        mut line_end,
+                        src,
+                    )
+                    word.clear()
+                    word_dirty = false
+                } else {
+                    raw_flush_word_span(
+                        mut cursor,
+                        mut sink,
+                        style,
+                        src,
+                        word_start,
+                        word_end,
+                        mut line,
+                        mut line_dirty,
+                        mut has_line_span,
+                        mut line_start,
+                        mut line_end,
+                    )
+                }
+                has_word_span = false
+                has_para_content = true
+            }
+            if b == '\r' || b == '\n' {
+                if b == '\r' && i + 1 < seg_len && src[i + 1] == '\n' {
+                    i += 1
+                }
+                newlines_seen += 1
+                if newlines_seen >= 2 && has_para_content {
+                    if line_dirty {
+                        raw_place_line(mut cursor, mut sink, style, line.view_of())
+                        line.clear()
+                        line_dirty = false
+                    } else if has_line_span {
+                        raw_place_line(mut cursor, mut sink, style, src[line_start..line_end])
+                        has_line_span = false
+                    }
+                    add_vertical_gap(mut cursor, BODY_PARA_GAP)
+                    newlines_seen = 0
+                    has_para_content = false
+                }
+            }
+            i += 1
+        } else if may_have_pct && b == '%' && !is_escaped_at(src, 0, i) {
+            if has_word_span {
+                if !word_dirty {
+                    word.push_bytes(src[word_start..word_end])
+                    word_dirty = true
+                }
+                has_word_span = false
+            }
+            i += 1
+            if i + 32 <= seg_len {
+                let v_lf = std.simd.u8x32.splat('\n')
+                let v_cr = std.simd.u8x32.splat('\r')
+                while i + 32 <= seg_len {
+                    let v = std.simd.u8x32.load_slice(src, i)
+                    if std.simd.boolx32.bitmask((v == v_lf) | (v == v_cr)) != 0 {
+                        break
+                    }
+                    i += 32
+                }
+            }
+            while i < seg_len {
+                let cb = src[i]
+                if cb == '\n' || cb == '\r' { break }
+                i += 1
+            }
+            if i < seg_len {
+                if src[i] == '\r' && i + 1 < seg_len && src[i + 1] == '\n' {
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+        } else {
+            newlines_seen = 0
+            let run_start = i
+            i += 1
+            if may_have_pct {
+                while i < seg_len {
+                    let nb = src[i]
+                    if nb <= ' ' || nb == '%' {
+                        break
+                    }
+                    i += 1
+                }
+            } else {
+                while i < seg_len {
+                    let nb = src[i]
+                    if nb <= ' ' {
+                        break
+                    }
+                    i += 1
+                }
+            }
+            if word_dirty {
+                word.push_bytes(src[run_start..i])
+            } else if has_word_span {
+                word.push_bytes(src[word_start..word_end])
+                word.push_bytes(src[run_start..i])
+                word_dirty = true
+                has_word_span = false
+            } else {
+                word_start = run_start
+                word_end = i
+                has_word_span = true
+            }
+        }
+    }
+    if word_dirty || has_word_span {
+        if !added_style_gap && gap_before {
+            add_vertical_gap(mut cursor, style.space_before)
+            added_style_gap = true
+        }
+        if word_dirty {
+            raw_flush_word_bytes(
+                mut cursor,
+                mut sink,
+                style,
+                mut line,
+                word.view_of(),
+                mut line_dirty,
+                mut has_line_span,
+                mut line_start,
+                mut line_end,
+                src,
+            )
+            word.clear()
+        } else {
+            raw_flush_word_span(
+                mut cursor,
+                mut sink,
+                style,
+                src,
+                word_start,
+                word_end,
+                mut line,
+                mut line_dirty,
+                mut has_line_span,
+                mut line_start,
+                mut line_end,
+            )
+        }
+    }
+    if line_dirty {
+        if !added_style_gap && gap_before {
+            add_vertical_gap(mut cursor, style.space_before)
+        }
+        raw_place_line(mut cursor, mut sink, style, line.view_of())
+        line.clear()
+    } else if has_line_span {
+        if !added_style_gap && gap_before {
+            add_vertical_gap(mut cursor, style.space_before)
+        }
+        raw_place_line(mut cursor, mut sink, style, src[line_start..line_end])
+    }
+}
+
+priv fn layout_paragraph(
+    mut cursor: Cursor,
+    mut lines: Vec<PositionedLine>,
+    style: Style,
+    src: [u8],
+    start: u64,
+    end: u64,
+    gap_before: bool,
+    mut line: std.bytes.Bytes,
+    mut word: std.bytes.Bytes,
+) {
+    line.clear()
+    word.clear()
+    let i = start
+    let newlines_seen: u64 = 0
+    let has_para_content = false
+    let added_style_gap = false
+    let has_word_span = false
+    let word_start: u64 = 0
+    let word_end: u64 = 0
+    let word_dirty = false
+    while i < end {
+        let b = src[i]
+        if layout_is_ascii_ws(b) {
+            if word_dirty || has_word_span {
+                if !added_style_gap {
+                    if gap_before {
+                        add_vertical_gap(mut cursor, style.space_before)
+                    }
+                    added_style_gap = true
+                }
+                if word_dirty {
+                    flush_word_bytes_into_line(mut cursor, mut lines, style, mut line, word.view_of())
+                    word.clear()
+                    word_dirty = false
+                } else {
+                    flush_word_bytes_into_line(mut cursor, mut lines, style, mut line, src[word_start..word_end])
+                }
+                has_word_span = false
+                has_para_content = true
+            }
+            if b == '\r' || b == '\n' {
+                if b == '\r' && i + 1 < end && src[i + 1] == '\n' {
+                    i += 1
+                }
+                newlines_seen += 1
+                if newlines_seen >= 2 && has_para_content {
+                    if !line.is_empty() {
+                        place_line(mut cursor, mut lines, style, std.text.from_utf8_lossy(line.view_of()))
+                        line.clear()
+                    }
+                    add_vertical_gap(mut cursor, BODY_PARA_GAP)
+                    newlines_seen = 0
+                    has_para_content = false
+                }
+            }
+            i += 1
+        } else if b == '%' && !is_escaped_at(src, start, i) {
+            // Parser merges tokens across skipped comments, so strip unescaped % comments
+            // including their line ending to match TeX line joining and prevent comment leakage.
+            if has_word_span {
+                if !word_dirty {
+                    word.push_bytes(src[word_start..word_end])
+                    word_dirty = true
+                }
+                has_word_span = false
+            }
+            i += 1
+            while i < end {
+                let cb = src[i]
+                if cb == '\n' || cb == '\r' { break }
+                i += 1
+            }
+            if i < end {
+                if src[i] == '\r' && i + 1 < end && src[i + 1] == '\n' {
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+        } else {
+            newlines_seen = 0
+            let run_start = i
+            i += 1
+            while i < end {
+                let nb = src[i]
+                if nb <= ' ' || nb == '%' {
+                    break
+                }
+                i += 1
+            }
+            if word_dirty {
+                word.push_bytes(src[run_start..i])
+            } else if has_word_span {
+                word.push_bytes(src[word_start..word_end])
+                word.push_bytes(src[run_start..i])
+                word_dirty = true
+                has_word_span = false
+            } else {
+                word_start = run_start
+                word_end = i
+                has_word_span = true
+            }
+        }
+    }
+    if word_dirty || has_word_span {
+        if !added_style_gap && gap_before {
+            add_vertical_gap(mut cursor, style.space_before)
+        }
+        if word_dirty {
+            flush_word_bytes_into_line(mut cursor, mut lines, style, mut line, word.view_of())
+            word.clear()
+        } else {
+            flush_word_bytes_into_line(mut cursor, mut lines, style, mut line, src[word_start..word_end])
+        }
+    }
+    if !line.is_empty() {
+        if !added_style_gap && gap_before {
+            add_vertical_gap(mut cursor, style.space_before)
+        }
+        place_line(mut cursor, mut lines, style, std.text.from_utf8_lossy(line.view_of()))
+        line.clear()
+    }
+}
+
+priv fn has_empty_brace_pair(src: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        if src[i] == '{' {
+            let j = i + 1
+            while j < end && layout_is_ascii_ws(src[j]) {
+                j += 1
+            }
+            if j < end && src[j] == '}' {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Summary returned by the fused single-pass parser/layout/PDF streamer.
+pub struct DirectParseStats {
+    pub page_count: u64,
+    pub token_count: u64,
+    pub block_count: u64,
+}
+
+@derive(Copy, Eq)
+priv struct DirectBraceFrame {
+    line: u64,
+    column: u64,
+    saved_math: u64,
+    saved_math_line: u64,
+    saved_math_column: u64,
+    expect_math: u64,
+}
+
+priv fn direct_is_ascii_letter(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn direct_span_eq(src: [u8], start: u64, len: u64, lit: str) -> bool {
+    if len != lit.len() { return false }
+    let lit_b: [u8] = lit
+    for i in 0..len {
+        if src[start + i] != lit_b[i] { return false }
+    }
+    true
+}
+
+priv fn direct_is_text_mode_cmd(src: [u8], start: u64, len: u64) -> bool {
+    if len < 5 || len > 15 { return false }
+    let c1 = src[start + 1]
+    if c1 == 't' {
+        if len == 5 { return direct_span_eq(src, start, len, "\\text") }
+        if len == 7 {
+            return direct_span_eq(src, start, len, "\\textrm")
+                || direct_span_eq(src, start, len, "\\textbf")
+                || direct_span_eq(src, start, len, "\\textit")
+                || direct_span_eq(src, start, len, "\\texttt")
+                || direct_span_eq(src, start, len, "\\textsf")
+        }
+        return false
+    }
+    if c1 == 'm' { return len == 5 && direct_span_eq(src, start, len, "\\mbox") }
+    if c1 == 'h' { return len == 5 && direct_span_eq(src, start, len, "\\hbox") }
+    if c1 == 'i' { return len == 10 && direct_span_eq(src, start, len, "\\intertext") }
+    if c1 == 's' { return len == 15 && direct_span_eq(src, start, len, "\\shortintertext") }
+    false
+}
+
+priv fn direct_flush_para(
+    mut cursor: Cursor,
+    mut sink: RawPdfSink,
+    src: [u8],
+    para_start: u64,
+    para_end: u64,
+    mut pending_kind: u64,
+    mut has_pending_style: bool,
+    pending_cmd_end: u64,
+    mut line_buf: std.bytes.Bytes,
+    mut word_buf: std.bytes.Bytes,
+    may_have_pct: bool,
+) {
+    if has_pending_style && has_empty_brace_pair(src, pending_cmd_end, para_start) {
+        has_pending_style = false
+        pending_kind = BLOCK_PARAGRAPH
+    }
+    let eff_kind = if has_pending_style { pending_kind } else { BLOCK_PARAGRAPH }
+    let st = style_for_kind(eff_kind)
+    let before = sink.lines_emitted
+    layout_paragraph_raw(mut cursor, mut sink, st, src, para_start, para_end, has_pending_style, mut line_buf, mut word_buf, may_have_pct)
+    if sink.lines_emitted > before && has_pending_style {
+        add_vertical_gap(mut cursor, BODY_PARA_GAP)
+        has_pending_style = false
+        pending_kind = BLOCK_PARAGRAPH
+    }
+}
+
+/// Fused single-pass parse, layout, and PDF content-stream writer with zero `Vec<Block>` allocation.
+pub fn parse_stream_into_pdf(
+    tex: str,
+    mut pdf_out: std.bytes.Bytes,
+    mut offsets: Vec<u64>,
+) -> DirectParseStats fails { ParseError } {
+    let src: [u8] = tex
+    let n = src.len()
+    let sink = RawPdfSink {
+        pdf_out,
+        offsets,
+        current_page: 0,
+        page_started: false,
+        len_field_pos: 0,
+        stream_start_pos: 0,
+        has_font: false,
+        cur_font_id: 0,
+        cur_font_size: 0,
+        has_tl: false,
+        cur_tl: 0,
+        has_tm: false,
+        cur_x: 0,
+        cur_y: 0,
+        lines_emitted: 0,
+    }
+    let line_buf = std.bytes.Bytes.with_capacity(128)
+    let word_buf = std.bytes.Bytes.with_capacity(64)
+    let top_y = PAGE_HEIGHT - MARGIN_TOP
+    let cursor = Cursor { page: 0, y: top_y, top_y }
+    let pending_kind: u64 = BLOCK_PARAGRAPH
+    let has_pending_style = false
+    let pending_cmd_end: u64 = 0
+
+    let brace_stack: Vec<DirectBraceFrame> = []
+    let v_bs = std.simd.u8x32.splat('\\')
+    let v_pct = std.simd.u8x32.splat('%')
+    let v_cr = std.simd.u8x32.splat('\r')
+    let v_lf = std.simd.u8x32.splat('\n')
+    let v_lb = std.simd.u8x32.splat('{')
+    let v_rb = std.simd.u8x32.splat('}')
+    let v_dl = std.simd.u8x32.splat('$')
+    let v_sp = std.simd.u8x32.splat(' ')
+    let v_tb = std.simd.u8x32.splat('\t')
+    let token_count: u64 = 0
+    let block_count: u64 = 0
+    let i: u64 = 0
+    let line: u64 = 1
+    let column: u64 = 1
+    let math_mode: u64 = 0
+    let math_line: u64 = 0
+    let math_column: u64 = 0
+    let pending_text_box = false
+    let in_para = false
+    let para_start: u64 = 0
+    let para_end: u64 = 0
+    let para_all_ws = true
+    let para_has_pct = false
+
+    let has_err = false
+    let err_line: u64 = 0
+    let err_col: u64 = 0
+
+    while i < n {
+        let c = src[i]
+        if c < 0x80 {
+            if c == '\\' {
+                if in_para {
+                    if !para_all_ws {
+                        pending_text_box = false
+                    }
+                    block_count += 1
+                    direct_flush_para(mut cursor, mut sink, src, para_start, para_end, mut pending_kind, mut has_pending_style, pending_cmd_end, mut line_buf, mut word_buf, para_has_pct)
+                    in_para = false
+                }
+                let tok_start = i
+                let tok_line = line
+                let tok_col = column
+                let j = i + 1
+                let tok_len: u64 = 1
+                if j < n && direct_is_ascii_letter(src[j]) {
+                    j += 1
+                    while j < n && direct_is_ascii_letter(src[j]) {
+                        j += 1
+                    }
+                    tok_len = j - tok_start
+                    column += tok_len
+                    i = j
+                } else if j < n {
+                    let next = src[j]
+                    if next == '\r' {
+                        let width: u64 = if j + 1 < n && src[j + 1] == '\n' { 2 } else { 1 }
+                        j += width
+                        tok_len = j - tok_start
+                        line += 1
+                        column = 1
+                        i = j
+                    } else if next == '\n' {
+                        j += 1
+                        tok_len = j - tok_start
+                        line += 1
+                        column = 1
+                        i = j
+                    } else {
+                        let width: u64 = if next < 0x80 { 1 } else { utf8_char_len_bytes(src, j, n) }
+                        j += width
+                        tok_len = j - tok_start
+                        column += 2
+                        i = j
+                    }
+                } else {
+                    column += 1
+                    i = j
+                }
+                token_count += 1
+                block_count += 1
+                if tok_len == 2 {
+                    let d = src[tok_start + 1]
+                    if d == '(' {
+                        pending_text_box = false
+                        if math_mode != 0 { has_err = true; err_line = tok_line; err_col = tok_col; break }
+                        math_mode = 3
+                        math_line = tok_line
+                        math_column = tok_col
+                    } else if d == ')' {
+                        pending_text_box = false
+                        if math_mode != 3 { has_err = true; err_line = tok_line; err_col = tok_col; break }
+                        math_mode = 0
+                        math_line = 0
+                        math_column = 0
+                    } else if d == '[' {
+                        pending_text_box = false
+                        if math_mode != 0 { has_err = true; err_line = tok_line; err_col = tok_col; break }
+                        math_mode = 4
+                        math_line = tok_line
+                        math_column = tok_col
+                    } else if d == ']' {
+                        pending_text_box = false
+                        if math_mode != 4 { has_err = true; err_line = tok_line; err_col = tok_col; break }
+                        math_mode = 0
+                        math_line = 0
+                        math_column = 0
+                    } else {
+                        pending_text_box = false
+                    }
+                    if has_pending_style && has_empty_brace_pair(src, pending_cmd_end, tok_start) {
+                        has_pending_style = false
+                        pending_kind = BLOCK_PARAGRAPH
+                    }
+                } else {
+                    pending_text_box = direct_is_text_mode_cmd(src, tok_start, tok_len)
+                    if tok_len == 8 && direct_span_eq(src, tok_start, tok_len, "\\section") {
+                        pending_kind = BLOCK_SECTION
+                        has_pending_style = true
+                        pending_cmd_end = tok_start + tok_len
+                    } else if tok_len == 11 && direct_span_eq(src, tok_start, tok_len, "\\subsection") {
+                        pending_kind = BLOCK_SUBSECTION
+                        has_pending_style = true
+                        pending_cmd_end = tok_start + tok_len
+                    } else {
+                        if has_pending_style && has_empty_brace_pair(src, pending_cmd_end, tok_start) {
+                            has_pending_style = false
+                            pending_kind = BLOCK_PARAGRAPH
+                        }
+                        if tok_len == 4 && direct_span_eq(src, tok_start, tok_len, "\\par") {
+                            add_vertical_gap(mut cursor, BODY_PARA_GAP)
+                        }
+                    }
+                }
+            } else if c == '{' {
+                if in_para {
+                    if !para_all_ws { pending_text_box = false }
+                    block_count += 1
+                    direct_flush_para(mut cursor, mut sink, src, para_start, para_end, mut pending_kind, mut has_pending_style, pending_cmd_end, mut line_buf, mut word_buf, para_has_pct)
+                    in_para = false
+                }
+                token_count += 1
+                let expect_math: u64 = if pending_text_box { 0 } else { math_mode }
+                brace_stack.push(DirectBraceFrame {
+                    line,
+                    column,
+                    saved_math: math_mode,
+                    saved_math_line: math_line,
+                    saved_math_column: math_column,
+                    expect_math,
+                })
+                math_mode = expect_math
+                if pending_text_box {
+                    math_line = 0
+                    math_column = 0
+                }
+                pending_text_box = false
+                column += 1
+                i += 1
+            } else if c == '}' {
+                if in_para {
+                    if !para_all_ws { pending_text_box = false }
+                    block_count += 1
+                    direct_flush_para(mut cursor, mut sink, src, para_start, para_end, mut pending_kind, mut has_pending_style, pending_cmd_end, mut line_buf, mut word_buf, para_has_pct)
+                    in_para = false
+                }
+                token_count += 1
+                pending_text_box = false
+                if brace_stack.len() == 0 {
+                    has_err = true; err_line = line; err_col = column; break
+                }
+                let top = brace_stack.len() - 1
+                let frame = brace_stack[top]
+                brace_stack.truncate(top)
+                if math_mode != frame.expect_math {
+                    if math_mode != 0 { has_err = true; err_line = math_line; err_col = math_column; break }
+                    has_err = true; err_line = line; err_col = column; break
+                }
+                math_mode = frame.saved_math
+                math_line = frame.saved_math_line
+                math_column = frame.saved_math_column
+                column += 1
+                i += 1
+            } else if c == '$' {
+                if in_para {
+                    if !para_all_ws { pending_text_box = false }
+                    block_count += 1
+                    direct_flush_para(mut cursor, mut sink, src, para_start, para_end, mut pending_kind, mut has_pending_style, pending_cmd_end, mut line_buf, mut word_buf, para_has_pct)
+                    in_para = false
+                }
+                pending_text_box = false
+                let is_double = i + 1 < n && src[i + 1] == '$'
+                if math_mode == 0 {
+                    if is_double {
+                        math_mode = 2
+                        math_line = line
+                        math_column = column
+                        token_count += 2
+                        column += 2
+                        i += 2
+                    } else {
+                        math_mode = 1
+                        math_line = line
+                        math_column = column
+                        token_count += 1
+                        column += 1
+                        i += 1
+                    }
+                } else if math_mode == 1 {
+                    math_mode = 0
+                    math_line = 0
+                    math_column = 0
+                    token_count += 1
+                    column += 1
+                    i += 1
+                } else if math_mode == 2 {
+                    if is_double {
+                        math_mode = 0
+                        math_line = 0
+                        math_column = 0
+                        token_count += 2
+                        column += 2
+                        i += 2
+                    } else {
+                        has_err = true; err_line = line; err_col = column; break
+                    }
+                } else {
+                    has_err = true; err_line = line; err_col = column; break
+                }
+            } else if c == '%' {
+                if in_para {
+                    para_has_pct = true
+                }
+                i += 1
+                while i + 32 <= n {
+                    let v = std.simd.u8x32.load_slice(src, i)
+                    if std.simd.boolx32.bitmask((v == v_lf) | (v == v_cr)) != 0 {
+                        break
+                    }
+                    i += 32
+                }
+                while i < n {
+                    let cur = src[i]
+                    if cur == '\n' || cur == '\r' { break }
+                    i += 1
+                }
+            } else if c == '\r' {
+                let width: u64 = if i + 1 < n && src[i + 1] == '\n' { 2 } else { 1 }
+                if !in_para {
+                    in_para = true
+                    para_start = i
+                    para_all_ws = true
+                    para_has_pct = false
+                }
+                para_end = i + width
+                token_count += 1
+                line += 1
+                column = 1
+                i += width
+            } else if c == '\n' {
+                if !in_para {
+                    in_para = true
+                    para_start = i
+                    para_all_ws = true
+                    para_has_pct = false
+                }
+                para_end = i + 1
+                token_count += 1
+                line += 1
+                column = 1
+                i += 1
+            } else {
+                if !in_para {
+                    in_para = true
+                    para_start = i
+                    para_all_ws = true
+                    para_has_pct = false
+                }
+                let run_start = i
+                if c != ' ' && c != '\t' {
+                    para_all_ws = false
+                }
+                i += 1
+                let prefix_end = if i + 8 < n { i + 8 } else { n }
+                while i < prefix_end {
+                    let b = src[i]
+                    if b >= 0x80 || b == '\\' || b == '%' || b == '\r' || b == '\n' || b == '{' || b == '}' || b == '$' {
+                        break
+                    }
+                    if b != ' ' && b != '\t' {
+                        para_all_ws = false
+                    }
+                    i += 1
+                }
+                if i == prefix_end {
+                    while i + 32 <= n {
+                        let v = std.simd.u8x32.load_slice(src, i)
+                        let non_ascii = !std.simd.u8x32.in_range(v, 0, 127)
+                        let special = non_ascii | (v == v_bs) | (v == v_pct) | (v == v_cr) | (v == v_lf) | (v == v_lb) | (v == v_rb) | (v == v_dl)
+                        if std.simd.boolx32.bitmask(special) != 0 {
+                            break
+                        }
+                        if para_all_ws {
+                            let non_ws = !((v == v_sp) | (v == v_tb))
+                            if std.simd.boolx32.bitmask(non_ws) != 0 {
+                                para_all_ws = false
+                            }
+                        }
+                        i += 32
+                    }
+                    while i < n {
+                        let b = src[i]
+                        if b >= 0x80 || b == '\\' || b == '%' || b == '\r' || b == '\n' || b == '{' || b == '}' || b == '$' {
+                            break
+                        }
+                        if b != ' ' && b != '\t' {
+                            para_all_ws = false
+                        }
+                        i += 1
+                    }
+                }
+                let run_len = i - run_start
+                token_count += run_len
+                column += run_len
+                para_end = i
+            }
+        } else {
+            if !in_para {
+                in_para = true
+                para_start = i
+                para_has_pct = false
+            }
+            para_all_ws = false
+            while i < n && src[i] >= 0x80 {
+                let width = utf8_char_len_bytes(src, i, n)
+                i += width
+                token_count += 1
+                column += 1
+            }
+            para_end = i
+        }
+    }
+    if !has_err {
+        if in_para {
+            block_count += 1
+            direct_flush_para(mut cursor, mut sink, src, para_start, para_end, mut pending_kind, mut has_pending_style, pending_cmd_end, mut line_buf, mut word_buf, para_has_pct)
+        }
+        if brace_stack.len() != 0 {
+            let top = brace_stack[brace_stack.len() - 1]
+            has_err = true
+            if math_mode != top.expect_math && math_mode != 0 {
+                err_line = math_line
+                err_col = math_column
+            } else {
+                err_line = top.line
+                err_col = top.column
+            }
+        } else if math_mode != 0 {
+            has_err = true
+            err_line = math_line
+            err_col = math_column
+        }
+    }
+    if has_err {
+        pdf_out = sink.pdf_out
+        offsets = sink.offsets
+        fail ParseError { line: err_line, column: err_col }
+    }
+    let page_count = cursor.page + 1
+    while sink.current_page < page_count {
+        raw_sink_finish_page(mut sink)
+    }
+    pdf_out = sink.pdf_out
+    offsets = sink.offsets
+    DirectParseStats {
+        page_count,
+        token_count,
+        block_count,
+    }
+}
+
+/// Lay out parsed blocks directly into `pdf_out` page-by-page using a reusable 4 KiB page buffer.
+pub fn layout_stream_into_pdf(
+    tex: str,
+    blocks: Vec<Block>,
+    mut pdf_out: std.bytes.Bytes,
+    mut offsets: Vec<u64>,
+) -> u64 {
+    let src: [u8] = tex
+    let src_len = src.len()
+    let sink = RawPdfSink {
+        pdf_out,
+        offsets,
+        current_page: 0,
+        page_started: false,
+        len_field_pos: 0,
+        stream_start_pos: 0,
+        has_font: false,
+        cur_font_id: 0,
+        cur_font_size: 0,
+        has_tl: false,
+        cur_tl: 0,
+        has_tm: false,
+        cur_x: 0,
+        cur_y: 0,
+        lines_emitted: 0,
+    }
+    let line_buf = std.bytes.Bytes.with_capacity(128)
+    let word_buf = std.bytes.Bytes.with_capacity(64)
+    let top_y = PAGE_HEIGHT - MARGIN_TOP
+    let cursor = Cursor { page: 0, y: top_y, top_y }
+    let pending_kind: u64 = BLOCK_PARAGRAPH
+    let has_pending_style = false
+    let pending_cmd_end: u64 = 0
+    for b in blocks {
+        if b.start >= src_len {
+            continue
+        }
+        let avail = src_len - b.start
+        let take = if b.len <= avail { b.len } else { avail }
+        let end = b.start + take
+        if b.kind == BLOCK_SECTION {
+            if slice_eq_ascii(src, b.start, end, "\\section") {
+                pending_kind = BLOCK_SECTION
+                has_pending_style = true
+                pending_cmd_end = end
+            } else {
+                let st = style_for_kind(BLOCK_SECTION)
+                layout_paragraph_raw(mut cursor, mut sink, st, src, b.start, end, true, mut line_buf, mut word_buf, true)
+                has_pending_style = false
+            }
+        } else if b.kind == BLOCK_SUBSECTION {
+            if slice_eq_ascii(src, b.start, end, "\\subsection") {
+                pending_kind = BLOCK_SUBSECTION
+                has_pending_style = true
+                pending_cmd_end = end
+            } else {
+                let st = style_for_kind(BLOCK_SUBSECTION)
+                layout_paragraph_raw(mut cursor, mut sink, st, src, b.start, end, true, mut line_buf, mut word_buf, true)
+                has_pending_style = false
+            }
+        } else if b.kind == BLOCK_COMMAND {
+            if has_pending_style && has_empty_brace_pair(src, pending_cmd_end, b.start) {
+                has_pending_style = false
+                pending_kind = BLOCK_PARAGRAPH
+            }
+            if take == 4 && slice_eq_ascii(src, b.start, end, "\\par") {
+                add_vertical_gap(mut cursor, BODY_PARA_GAP)
+            }
+        } else {
+            if has_pending_style && has_empty_brace_pair(src, pending_cmd_end, b.start) {
+                has_pending_style = false
+                pending_kind = BLOCK_PARAGRAPH
+            }
+            let eff_kind = if has_pending_style { pending_kind } else { BLOCK_PARAGRAPH }
+            let st = style_for_kind(eff_kind)
+            let before = sink.lines_emitted
+            layout_paragraph_raw(mut cursor, mut sink, st, src, b.start, end, has_pending_style, mut line_buf, mut word_buf, true)
+            if sink.lines_emitted > before {
+                if has_pending_style {
+                    add_vertical_gap(mut cursor, BODY_PARA_GAP)
+                    has_pending_style = false
+                    pending_kind = BLOCK_PARAGRAPH
+                }
+            }
+        }
+    }
+    let page_count = cursor.page + 1
+    while sink.current_page < page_count {
+        raw_sink_finish_page(mut sink)
+    }
+    pdf_out = sink.pdf_out
+    offsets = sink.offsets
+    page_count
+}
+
+/// Lay out parsed source-spanned blocks onto US Letter pages with word wrapping.
+pub fn layout_blocks(tex: str, blocks: Vec<Block>) -> DocumentLayout {
+    let src: [u8] = tex
+    let src_len = src.len()
+    let init_lines: u64 = if src_len == 0 { 0 } else { src_len / 64 + 8 }
+    let lines = Vec.with_capacity<PositionedLine>(init_lines)
+    let line_buf = std.bytes.Bytes.with_capacity(128)
+    let word_buf = std.bytes.Bytes.with_capacity(64)
+    let top_y = PAGE_HEIGHT - MARGIN_TOP
+    let cursor = Cursor { page: 0, y: top_y, top_y }
+    let pending_kind: u64 = BLOCK_PARAGRAPH
+    let has_pending_style = false
+    let pending_cmd_end: u64 = 0
+    for b in blocks {
+        if b.start >= src_len {
+            continue
+        }
+        let avail = src_len - b.start
+        let take = if b.len <= avail { b.len } else { avail }
+        let end = b.start + take
+        if b.kind == BLOCK_SECTION {
+            if slice_eq_ascii(src, b.start, end, "\\section") {
+                pending_kind = BLOCK_SECTION
+                has_pending_style = true
+                pending_cmd_end = end
+            } else {
+                let st = style_for_kind(BLOCK_SECTION)
+                layout_paragraph(mut cursor, mut lines, st, src, b.start, end, true, mut line_buf, mut word_buf)
+                has_pending_style = false
+            }
+        } else if b.kind == BLOCK_SUBSECTION {
+            if slice_eq_ascii(src, b.start, end, "\\subsection") {
+                pending_kind = BLOCK_SUBSECTION
+                has_pending_style = true
+                pending_cmd_end = end
+            } else {
+                let st = style_for_kind(BLOCK_SUBSECTION)
+                layout_paragraph(mut cursor, mut lines, st, src, b.start, end, true, mut line_buf, mut word_buf)
+                has_pending_style = false
+            }
+        } else if b.kind == BLOCK_COMMAND {
+            if has_pending_style && has_empty_brace_pair(src, pending_cmd_end, b.start) {
+                has_pending_style = false
+                pending_kind = BLOCK_PARAGRAPH
+            }
+            if take == 4 && slice_eq_ascii(src, b.start, end, "\\par") {
+                add_vertical_gap(mut cursor, BODY_PARA_GAP)
+            }
+        } else {
+            if has_pending_style && has_empty_brace_pair(src, pending_cmd_end, b.start) {
+                has_pending_style = false
+                pending_kind = BLOCK_PARAGRAPH
+            }
+            let eff_kind = if has_pending_style { pending_kind } else { BLOCK_PARAGRAPH }
+            let st = style_for_kind(eff_kind)
+            let before = lines.len()
+            layout_paragraph(mut cursor, mut lines, st, src, b.start, end, has_pending_style, mut line_buf, mut word_buf)
+            if lines.len() > before {
+                if has_pending_style {
+                    add_vertical_gap(mut cursor, BODY_PARA_GAP)
+                    has_pending_style = false
+                    pending_kind = BLOCK_PARAGRAPH
+                }
+            }
+        }
+    }
+    DocumentLayout {
+        page_width: PAGE_WIDTH,
+        page_height: PAGE_HEIGHT,
+        page_count: cursor.page + 1,
+        lines,
+    }
+}
+
+test "layout wraps long paragraph lines" {
+    let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon"
+    let blocks = Vec.new<Block>()
+    blocks.push(Block { kind: BLOCK_PARAGRAPH, start: 0, len: text.len(), line: 1 })
+    let doc = layout_blocks(text, blocks)
+    assert doc.page_count == 1
+    assert doc.lines.len() >= 2
+    assert doc.lines[0].font_id == FONT_BODY
+    assert doc.lines[0].y > doc.lines[1].y
+}
+
+test "layout styles section heading followed by title" {
+    let tex = "\\section{Intro}Body"
+    let blocks = Vec.new<Block>()
+    blocks.push(Block { kind: BLOCK_SECTION, start: 0, len: 8, line: 1 })
+    blocks.push(Block { kind: BLOCK_PARAGRAPH, start: 9, len: 5, line: 1 })
+    blocks.push(Block { kind: BLOCK_PARAGRAPH, start: 15, len: 4, line: 1 })
+    let doc = layout_blocks(tex, blocks)
+    assert doc.lines.len() == 2
+    assert doc.lines[0].font_id == FONT_BOLD
+    assert doc.lines[0].font_size == SECTION_FONT_SIZE
+    assert doc.lines[0].text == "Intro"
+    assert doc.lines[1].font_id == FONT_BODY
+    assert doc.lines[1].text == "Body"
+}
+
+test "layout paginates across multiple pages" {
+    let text = "Line\n\n"
+    let blocks = Vec.new<Block>()
+    let i: u64 = 0
+    while i < 60 {
+        blocks.push(Block { kind: BLOCK_PARAGRAPH, start: 0, len: text.len(), line: i + 1 })
+        i += 1
+    }
+    let doc = layout_blocks(text, blocks)
+    assert doc.page_count >= 2
+    assert doc.lines[0].page == 0
+    assert doc.lines[doc.lines.len() - 1].page >= 1
+}
+
+test "layout handles empty blocks with one page" {
+    let doc = layout_blocks("", Vec.new<Block>())
+    assert doc.page_count == 1
+    assert doc.lines.len() == 0
+}
+
+test "layout empty section heading does not style following body" {
+    let tex = "\\section{}\nBody"
+    let blocks = Vec.new<Block>()
+    blocks.push(Block { kind: BLOCK_SECTION, start: 0, len: 8, line: 1 })
+    blocks.push(Block { kind: BLOCK_PARAGRAPH, start: 10, len: 5, line: 1 })
+    let doc = layout_blocks(tex, blocks)
+    assert doc.lines.len() == 1
+    assert doc.lines[0].font_id == FONT_BODY
+    assert doc.lines[0].text == "Body"
+}
+
+test "layout collapses repeated blank lines and handles CR endings" {
+    let lf = "First\n\nSecond"
+    let many_lf = "First\n\n\n\nSecond"
+    let cr = "First\r\rSecond"
+    let crlf = "First\r\n\r\nSecond"
+    let b1 = Vec.new<Block>()
+    b1.push(Block { kind: BLOCK_PARAGRAPH, start: 0, len: lf.len(), line: 1 })
+    let b2 = Vec.new<Block>()
+    b2.push(Block { kind: BLOCK_PARAGRAPH, start: 0, len: many_lf.len(), line: 1 })
+    let b3 = Vec.new<Block>()
+    b3.push(Block { kind: BLOCK_PARAGRAPH, start: 0, len: cr.len(), line: 1 })
+    let b4 = Vec.new<Block>()
+    b4.push(Block { kind: BLOCK_PARAGRAPH, start: 0, len: crlf.len(), line: 1 })
+    let d1 = layout_blocks(lf, b1)
+    let d2 = layout_blocks(many_lf, b2)
+    let d3 = layout_blocks(cr, b3)
+    let d4 = layout_blocks(crlf, b4)
+    assert d1.lines.len() == 2
+    assert d2.lines.len() == 2
+    assert d3.lines.len() == 2
+    assert d4.lines.len() == 2
+    assert d2.lines[1].y == d1.lines[1].y
+    assert d3.lines[1].y == d1.lines[1].y
+    assert d4.lines[1].y == d1.lines[1].y
+}
+
+test "layout splits long utf8 words on character boundaries" {
+    let word = ""
+    for _ in 0..45 {
+        word.push("é")
+    }
+    let blocks = Vec.new<Block>()
+    blocks.push(Block { kind: BLOCK_PARAGRAPH, start: 0, len: word.len(), line: 1 })
+    let doc = layout_blocks(word, blocks)
+    assert doc.lines.len() >= 2
+    let joined = ""
+    for line in doc.lines {
+        joined.push(line.text)
+    }
+    assert joined == word
+}
+
+test "layout strips unescaped percent comments without breaking paragraphs" {
+    let tex = "foo%hidden\nbar\n%comment-line\nbaz\n%blank-next\n\nqux"
+    let blocks = Vec.new<Block>()
+    blocks.push(Block { kind: BLOCK_PARAGRAPH, start: 0, len: tex.len(), line: 1 })
+    let doc = layout_blocks(tex, blocks)
+    assert doc.lines.len() == 2
+    assert doc.lines[0].text == "foobar baz"
+    assert doc.lines[1].text == "qux"
+
+    let escaped = r"50\% off"
+    let eb = Vec.new<Block>()
+    eb.push(Block { kind: BLOCK_PARAGRAPH, start: 0, len: escaped.len(), line: 1 })
+    let edoc = layout_blocks(escaped, eb)
+    assert edoc.lines.len() == 1
+    assert edoc.lines[0].text == r"50\% off"
+}

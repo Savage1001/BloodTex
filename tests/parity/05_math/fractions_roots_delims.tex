@@ -1,0 +1,27 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath}
+
+\begin{document}
+
+Nested fractions:
+\[
+  \dfrac{1}{1 + \tfrac{1}{x + 1}} = \frac{x + 1}{x + 2}, \qquad \binom{n}{k} = \frac{n!}{k!(n-k)!}.
+\]
+
+Roots: $\sqrt{x^2 + y^2}$ and $\sqrt[3]{a + b}$.
+
+Auto-sized delimiters and one-sided brace:
+\[
+  \left(\frac{a}{b}\right) \left[\frac{c}{d}\right] \left\{\frac{e}{f}\right\} \left|\frac{g}{h}\right|
+  \qquad
+  |x| = \left\{
+    \begin{array}{ll}
+      x & \text{if } x \geq 0 \\
+      -x & \text{if } x < 0
+    \end{array}
+  \right.
+\]
+
+Explicit delimiter sizes: $\big( \Big( \bigg( \Bigg( x \Bigg) \bigg) \Big) \big)$.
+
+\end{document}

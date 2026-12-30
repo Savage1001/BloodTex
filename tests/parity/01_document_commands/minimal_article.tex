@@ -1,0 +1,23 @@
+\documentclass[11pt,letterpaper]{article}
+
+% Comment containing unmatched delimiters { } $ \undefined should be ignored.
+\begin{document}
+
+This is the first paragraph with escaped symbols: \% \$ \& \# \_ \{ \} and a non-breaking~space.
+It also exercises a backslash \textbackslash, tilde \textasciitilde, and caret \textasciicircum.
+
+Second paragraph tests typographic quotes ``Hello, World!'' and dashes: en-dash 1--10 and em-dash wait---really.
+Line break here\\
+and another via newline.\newline
+Explicit paragraph break.\par
+Paragraph with \noindent no indentation and later \indent normal text.
+
+\newpage
+
+This text appears on page two after a page break.
+
+\clearpage
+
+This text appears on page three after a clearpage.
+
+\end{document}

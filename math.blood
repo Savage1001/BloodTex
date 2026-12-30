@@ -1,0 +1,2945 @@
+namespace bloodtex
+
+// Distinct MATH_DELIM_* prefix avoids colliding with parser.blood's private MATH_* constants.
+pub const MATH_DELIM_NONE: u64 = 0
+pub const MATH_DELIM_INLINE_DOLLAR: u64 = 1
+pub const MATH_DELIM_DISPLAY_DOLLAR: u64 = 2
+pub const MATH_DELIM_INLINE_PAREN: u64 = 3
+pub const MATH_DELIM_DISPLAY_BRACKET: u64 = 4
+pub const MATH_DELIM_ENV_INLINE: u64 = 5
+pub const MATH_DELIM_ENV_DISPLAY: u64 = 6
+pub const MATH_DELIM_ENV_SUB: u64 = 7
+
+pub const MATH_ERR_UNCLOSED_DELIM: u64 = 1
+pub const MATH_ERR_MISMATCHED_DELIM: u64 = 2
+pub const MATH_ERR_UNEXPECTED_CLOSE: u64 = 3
+pub const MATH_ERR_UNEXPECTED_OPEN: u64 = 4
+pub const MATH_ERR_UNCLOSED_BRACE: u64 = 5
+pub const MATH_ERR_UNEXPECTED_BRACE: u64 = 6
+pub const MATH_ERR_UNCLOSED_LEFT: u64 = 7
+pub const MATH_ERR_UNEXPECTED_RIGHT: u64 = 8
+pub const MATH_ERR_MISSING_ARG: u64 = 9
+pub const MATH_ERR_UNCLOSED_OPT: u64 = 10
+pub const MATH_ERR_UNEXPECTED_SUB_ENV: u64 = 11
+pub const MATH_ERR_MISMATCHED_ENV: u64 = 12
+pub const MATH_ERR_UNCLOSED_VERB: u64 = 13
+
+pub const MATH_ENV_NONE: u64 = 0
+pub const MATH_ENV_MATH: u64 = 1
+pub const MATH_ENV_EQUATION: u64 = 2
+pub const MATH_ENV_DISPLAYMATH: u64 = 3
+pub const MATH_ENV_ALIGN: u64 = 4
+pub const MATH_ENV_ALIGNAT: u64 = 5
+pub const MATH_ENV_FLALIGN: u64 = 6
+pub const MATH_ENV_GATHER: u64 = 7
+pub const MATH_ENV_MULTLINE: u64 = 8
+pub const MATH_ENV_EQNARRAY: u64 = 9
+pub const MATH_ENV_SPLIT: u64 = 10
+pub const MATH_ENV_ALIGNED: u64 = 11
+pub const MATH_ENV_GATHERED: u64 = 12
+pub const MATH_ENV_ALIGNEDAT: u64 = 13
+pub const MATH_ENV_MATRIX: u64 = 14
+pub const MATH_ENV_PMATRIX: u64 = 15
+pub const MATH_ENV_BMATRIX: u64 = 16
+pub const MATH_ENV_CAP_BMATRIX: u64 = 17
+pub const MATH_ENV_VMATRIX: u64 = 18
+pub const MATH_ENV_CAP_VMATRIX: u64 = 19
+pub const MATH_ENV_SMALLMATRIX: u64 = 20
+pub const MATH_ENV_CASES: u64 = 21
+pub const MATH_ENV_DCASES: u64 = 22
+pub const MATH_ENV_RCASES: u64 = 23
+pub const MATH_ENV_ARRAY: u64 = 24
+pub const MATH_ENV_SUBARRAY: u64 = 25
+
+pub const MATH_NODE_ROOT: u64 = 0
+pub const MATH_NODE_ATOM: u64 = 1
+pub const MATH_NODE_COMMAND: u64 = 2
+pub const MATH_NODE_GROUP: u64 = 3
+pub const MATH_NODE_SUP: u64 = 4
+pub const MATH_NODE_SUB: u64 = 5
+pub const MATH_NODE_SUBSUP: u64 = 6
+pub const MATH_NODE_FRAC: u64 = 7
+pub const MATH_NODE_SQRT: u64 = 8
+pub const MATH_NODE_DELIM_GROUP: u64 = 9
+pub const MATH_NODE_SIZED_DELIM: u64 = 10
+pub const MATH_NODE_TEXT_BOX: u64 = 11
+pub const MATH_NODE_FONT: u64 = 12
+pub const MATH_NODE_ACCENT: u64 = 13
+pub const MATH_NODE_ENV: u64 = 14
+pub const MATH_NODE_ROW: u64 = 15
+pub const MATH_NODE_CELL: u64 = 16
+pub const MATH_NODE_SPACE: u64 = 17
+pub const MATH_NODE_OPT_ARG: u64 = 18
+pub const MATH_NODE_LABEL: u64 = 19
+
+pub const MATH_FRAC_NORMAL: u64 = 0
+pub const MATH_FRAC_DISPLAY: u64 = 1
+pub const MATH_FRAC_TEXT: u64 = 2
+pub const MATH_FRAC_BINOM: u64 = 3
+
+pub const MATH_TEXT_NORMAL: u64 = 0
+pub const MATH_TEXT_INTERTEXT: u64 = 1
+pub const MATH_TEXT_TAG: u64 = 2
+pub const MATH_TEXT_TAG_STAR: u64 = 3
+
+pub const MATH_FONT_RM: u64 = 1
+pub const MATH_FONT_BF: u64 = 2
+pub const MATH_FONT_IT: u64 = 3
+pub const MATH_FONT_CAL: u64 = 4
+pub const MATH_FONT_BB: u64 = 5
+pub const MATH_FONT_FRAK: u64 = 6
+pub const MATH_FONT_SF: u64 = 7
+pub const MATH_FONT_TT: u64 = 8
+pub const MATH_FONT_BOLD_SYM: u64 = 9
+pub const MATH_FONT_OPNAME: u64 = 10
+
+pub const MATH_ACCENT_HAT: u64 = 1
+pub const MATH_ACCENT_BAR: u64 = 2
+pub const MATH_ACCENT_TILDE: u64 = 3
+pub const MATH_ACCENT_VEC: u64 = 4
+pub const MATH_ACCENT_DOT: u64 = 5
+pub const MATH_ACCENT_DDOT: u64 = 6
+pub const MATH_ACCENT_DDDOT: u64 = 7
+pub const MATH_ACCENT_OVERLINE: u64 = 8
+pub const MATH_ACCENT_UNDERLINE: u64 = 9
+pub const MATH_ACCENT_WIDEHAT: u64 = 10
+pub const MATH_ACCENT_WIDETILDE: u64 = 11
+pub const MATH_ACCENT_OVERBRACE: u64 = 12
+pub const MATH_ACCENT_UNDERBRACE: u64 = 13
+pub const MATH_ACCENT_OVERARROW_R: u64 = 14
+pub const MATH_ACCENT_OVERARROW_L: u64 = 15
+pub const MATH_ACCENT_ACUTE: u64 = 16
+pub const MATH_ACCENT_GRAVE: u64 = 17
+pub const MATH_ACCENT_BREVE: u64 = 18
+pub const MATH_ACCENT_CHECK: u64 = 19
+
+/// Source-spanned top-level math expression matched by delimiters or a math environment.
+@derive(Copy, Eq)
+pub struct MathSpan {
+    pub delim: u64,
+    pub env_kind: u64,
+    pub env_name_start: u64,
+    pub env_name_len: u64,
+    pub is_display: bool,
+    pub is_starred: bool,
+    pub open_start: u64,
+    pub open_len: u64,
+    pub open_line: u64,
+    pub open_column: u64,
+    pub body_start: u64,
+    pub body_end: u64,
+    pub close_start: u64,
+    pub close_len: u64,
+    pub close_line: u64,
+    pub close_column: u64,
+}
+
+/// Arena-allocated math AST node referencing children in `MathAst.children`.
+@derive(Copy, Eq)
+pub struct MathNode {
+    pub kind: u64,
+    pub aux: u64,
+    pub start: u64,
+    pub len: u64,
+    pub line: u64,
+    pub column: u64,
+    pub child_start: u64,
+    pub child_count: u64,
+}
+
+/// Parsed math AST for a single `MathSpan`.
+pub struct MathAst {
+    pub span: MathSpan,
+    pub root: u64,
+    pub nodes: Vec<MathNode>,
+    pub children: Vec<u64>,
+}
+
+/// Source-spanned math delimiter or AST parsing error.
+@derive(Copy, Eq)
+pub struct MathError {
+    pub kind: u64,
+    pub line: u64,
+    pub column: u64,
+    pub expected_start: u64,
+    pub expected_len: u64,
+    pub found_start: u64,
+    pub found_len: u64,
+}
+
+@derive(Copy, Eq)
+priv struct MathCursor {
+    pos: u64,
+    line: u64,
+    col: u64,
+}
+
+@derive(Eq)
+priv struct MathBraceFrame {
+    line: u64,
+    column: u64,
+    saved_mode: u64,
+    saved_line: u64,
+    saved_column: u64,
+    expect_mode: u64,
+    saved_env_depth: u64,
+    is_text_box: bool,
+    saved_span_open_start: u64,
+    saved_span_open_len: u64,
+    saved_span_body_start: u64,
+}
+
+@derive(Eq)
+priv struct MathEnvFrame {
+    env_kind: u64,
+    delim_kind: u64,
+    name_start: u64,
+    name_len: u64,
+    is_starred: bool,
+    open_start: u64,
+    open_len: u64,
+    open_line: u64,
+    open_col: u64,
+    body_start: u64,
+    brace_depth: u64,
+}
+
+@derive(Copy, Eq)
+priv struct MathScanName {
+    ok: bool,
+    start: u64,
+    len: u64,
+    after: MathCursor,
+}
+
+@derive(Copy, Eq)
+priv struct MathSkipRes {
+    ok: bool,
+    after: MathCursor,
+}
+
+@derive(Copy, Eq)
+priv struct MathPos {
+    idx: u64,
+    limit: u64,
+}
+
+priv fn math_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn math_is_horiz_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn math_utf8_len(s: str, i: u64) -> u64 {
+    let b = s.byte(i)
+    let rem = s.len() - i
+    if b < 0x80 {
+        1
+    } else if (b & 0xE0) == 0xC0 && rem >= 2 && (s.byte(i + 1) & 0xC0) == 0x80 {
+        2
+    } else if (b & 0xF0) == 0xE0 && rem >= 3 && (s.byte(i + 1) & 0xC0) == 0x80 && (s.byte(i + 2) & 0xC0) == 0x80 {
+        3
+    } else if (b & 0xF8) == 0xF0 && rem >= 4 && (s.byte(i + 1) & 0xC0) == 0x80 && (s.byte(i + 2) & 0xC0) == 0x80 && (s.byte(i + 3) & 0xC0) == 0x80 {
+        4
+    } else {
+        1
+    }
+}
+
+priv fn math_span_eq(s: str, start: u64, len: u64, lit: str) -> bool {
+    if len != lit.len() { return false }
+    for i in 0..len {
+        if s.byte(start + i) != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn math_spans_eq(s: str, a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len != b_len { return false }
+    for i in 0..a_len {
+        if s.byte(a_start + i) != s.byte(b_start + i) { return false }
+    }
+    true
+}
+
+priv fn math_step_cursor(tex: str, cur: MathCursor) -> MathCursor {
+    let n = tex.len()
+    if cur.pos >= n { return cur }
+    let b = tex.byte(cur.pos)
+    if b == '\r' {
+        let step: u64 = if cur.pos + 1 < n && tex.byte(cur.pos + 1) == '\n' { 2 } else { 1 }
+        MathCursor { pos: cur.pos + step, line: cur.line + 1, col: 1 }
+    } else if b == '\n' {
+        MathCursor { pos: cur.pos + 1, line: cur.line + 1, col: 1 }
+    } else {
+        let w = math_utf8_len(tex, cur.pos)
+        MathCursor { pos: cur.pos + w, line: cur.line, col: cur.col + 1 }
+    }
+}
+
+priv fn math_skip_comment(tex: str, start: MathCursor) -> MathCursor {
+    let src: [u8] = tex
+    let n = src.len()
+    let pos = start.pos
+    while pos < n {
+        let b = src[pos]
+        if b == '\r' || b == '\n' { break }
+        pos += 1
+    }
+    MathCursor { pos, line: start.line, col: start.col + (pos - start.pos) }
+}
+
+priv fn math_skip_ws_comments(tex: str, start: MathCursor) -> MathCursor {
+    let src: [u8] = tex
+    let n = src.len()
+    let cur = start
+    while cur.pos < n {
+        let b = src[cur.pos]
+        if b == ' ' || b == '\t' {
+            cur.pos += 1
+            cur.col += 1
+        } else if b == '\n' {
+            cur.pos += 1
+            cur.line += 1
+            cur.col = 1
+        } else if b == '\r' {
+            let step: u64 = if cur.pos + 1 < n && src[cur.pos + 1] == '\n' { 2 } else { 1 }
+            cur.pos += step
+            cur.line += 1
+            cur.col = 1
+        } else if b == '%' {
+            cur = math_skip_comment(tex, cur)
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+priv fn math_skip_horiz_ws(tex: str, start: MathCursor) -> MathCursor {
+    let src: [u8] = tex
+    let n = src.len()
+    let pos = start.pos
+    while pos < n && math_is_horiz_ws(src[pos]) {
+        pos += 1
+    }
+    MathCursor { pos, line: start.line, col: start.col + (pos - start.pos) }
+}
+
+priv fn math_is_starred_name(tex: str, start: u64, len: u64) -> bool {
+    len > 0 && tex.byte(start + len - 1) == '*'
+}
+
+priv fn math_is_verbatim_env_name(tex: str, start: u64, len: u64) -> bool {
+    if len < 6 || len > 13 { return false }
+    let c0 = tex.byte(start)
+    if c0 == 'v' { return math_span_eq(tex, start, len, "verbatim") || math_span_eq(tex, start, len, "verbatim*") }
+    if c0 == 'V' { return len == 8 && math_span_eq(tex, start, len, "Verbatim") }
+    if c0 == 'l' { return len == 10 && math_span_eq(tex, start, len, "lstlisting") }
+    if c0 == 'm' { return len == 6 && math_span_eq(tex, start, len, "minted") }
+    if c0 == 'c' { return len == 7 && math_span_eq(tex, start, len, "comment") }
+    if c0 == 'f' { return math_span_eq(tex, start, len, "filecontents") || math_span_eq(tex, start, len, "filecontents*") }
+    false
+}
+
+/// Classify a math environment name span into a `MATH_ENV_*` constant.
+pub fn math_classify_env(tex: str, start: u64, len: u64) -> u64 {
+    if len == 0 { return MATH_ENV_NONE }
+    let c0 = tex.byte(start)
+    if c0 == 'a' {
+        if math_span_eq(tex, start, len, "align") || math_span_eq(tex, start, len, "align*") { return MATH_ENV_ALIGN }
+        if math_span_eq(tex, start, len, "alignat") || math_span_eq(tex, start, len, "alignat*") { return MATH_ENV_ALIGNAT }
+        if math_span_eq(tex, start, len, "aligned") { return MATH_ENV_ALIGNED }
+        if math_span_eq(tex, start, len, "alignedat") { return MATH_ENV_ALIGNEDAT }
+        if math_span_eq(tex, start, len, "array") { return MATH_ENV_ARRAY }
+        return MATH_ENV_NONE
+    }
+    if c0 == 'b' {
+        return if math_span_eq(tex, start, len, "bmatrix") { MATH_ENV_BMATRIX } else { MATH_ENV_NONE }
+    }
+    if c0 == 'B' {
+        return if math_span_eq(tex, start, len, "Bmatrix") { MATH_ENV_CAP_BMATRIX } else { MATH_ENV_NONE }
+    }
+    if c0 == 'c' {
+        return if math_span_eq(tex, start, len, "cases") { MATH_ENV_CASES } else { MATH_ENV_NONE }
+    }
+    if c0 == 'd' {
+        if math_span_eq(tex, start, len, "displaymath") { return MATH_ENV_DISPLAYMATH }
+        if math_span_eq(tex, start, len, "dcases") { return MATH_ENV_DCASES }
+        return MATH_ENV_NONE
+    }
+    if c0 == 'e' {
+        if math_span_eq(tex, start, len, "equation") || math_span_eq(tex, start, len, "equation*") { return MATH_ENV_EQUATION }
+        if math_span_eq(tex, start, len, "eqnarray") || math_span_eq(tex, start, len, "eqnarray*") { return MATH_ENV_EQNARRAY }
+        return MATH_ENV_NONE
+    }
+    if c0 == 'f' {
+        return if math_span_eq(tex, start, len, "flalign") || math_span_eq(tex, start, len, "flalign*") { MATH_ENV_FLALIGN } else { MATH_ENV_NONE }
+    }
+    if c0 == 'g' {
+        if math_span_eq(tex, start, len, "gather") || math_span_eq(tex, start, len, "gather*") { return MATH_ENV_GATHER }
+        if math_span_eq(tex, start, len, "gathered") { return MATH_ENV_GATHERED }
+        return MATH_ENV_NONE
+    }
+    if c0 == 'm' {
+        if math_span_eq(tex, start, len, "math") { return MATH_ENV_MATH }
+        if math_span_eq(tex, start, len, "multline") || math_span_eq(tex, start, len, "multline*") { return MATH_ENV_MULTLINE }
+        if math_span_eq(tex, start, len, "matrix") { return MATH_ENV_MATRIX }
+        return MATH_ENV_NONE
+    }
+    if c0 == 'p' {
+        return if math_span_eq(tex, start, len, "pmatrix") { MATH_ENV_PMATRIX } else { MATH_ENV_NONE }
+    }
+    if c0 == 'r' {
+        return if math_span_eq(tex, start, len, "rcases") { MATH_ENV_RCASES } else { MATH_ENV_NONE }
+    }
+    if c0 == 's' {
+        if math_span_eq(tex, start, len, "split") { return MATH_ENV_SPLIT }
+        if math_span_eq(tex, start, len, "smallmatrix") { return MATH_ENV_SMALLMATRIX }
+        if math_span_eq(tex, start, len, "subarray") { return MATH_ENV_SUBARRAY }
+        return MATH_ENV_NONE
+    }
+    if c0 == 'v' {
+        return if math_span_eq(tex, start, len, "vmatrix") { MATH_ENV_VMATRIX } else { MATH_ENV_NONE }
+    }
+    if c0 == 'V' {
+        return if math_span_eq(tex, start, len, "Vmatrix") { MATH_ENV_CAP_VMATRIX } else { MATH_ENV_NONE }
+    }
+    MATH_ENV_NONE
+}
+
+/// Map a `MATH_ENV_*` constant to its delimiter category (`MATH_DELIM_ENV_*`).
+pub fn math_env_delim_kind(env_kind: u64) -> u64 {
+    if env_kind == MATH_ENV_NONE { return MATH_DELIM_NONE }
+    if env_kind == MATH_ENV_MATH { return MATH_DELIM_ENV_INLINE }
+    if env_kind >= MATH_ENV_EQUATION && env_kind <= MATH_ENV_EQNARRAY {
+        return MATH_DELIM_ENV_DISPLAY
+    }
+    MATH_DELIM_ENV_SUB
+}
+
+priv fn math_env_takes_spec(env_kind: u64) -> bool {
+    env_kind == MATH_ENV_ARRAY
+        || env_kind == MATH_ENV_SUBARRAY
+        || env_kind == MATH_ENV_ALIGNAT
+        || env_kind == MATH_ENV_ALIGNEDAT
+}
+
+priv fn math_is_display_delim(delim: u64) -> bool {
+    delim == MATH_DELIM_DISPLAY_DOLLAR
+        || delim == MATH_DELIM_DISPLAY_BRACKET
+        || delim == MATH_DELIM_ENV_DISPLAY
+}
+
+/// Return true if the command switches its following braced argument back to text mode.
+pub fn math_is_text_mode_command(tex: str, start: u64, len: u64) -> bool {
+    if len < 4 || len > 15 { return false }
+    let c1 = tex.byte(start + 1)
+    if c1 == 't' {
+        if len == 4 { return math_span_eq(tex, start, len, "\\tag") }
+        if len == 5 { return math_span_eq(tex, start, len, "\\text") }
+        if len == 7 {
+            return math_span_eq(tex, start, len, "\\textrm")
+                || math_span_eq(tex, start, len, "\\textbf")
+                || math_span_eq(tex, start, len, "\\textit")
+                || math_span_eq(tex, start, len, "\\texttt")
+                || math_span_eq(tex, start, len, "\\textsf")
+        }
+        return false
+    }
+    if c1 == 'm' { return len == 5 && math_span_eq(tex, start, len, "\\mbox") }
+    if c1 == 'h' { return len == 5 && math_span_eq(tex, start, len, "\\hbox") }
+    if c1 == 'i' { return len == 10 && math_span_eq(tex, start, len, "\\intertext") }
+    if c1 == 's' { return len == 15 && math_span_eq(tex, start, len, "\\shortintertext") }
+    false
+}
+
+priv fn math_text_box_kind(tex: str, start: u64, len: u64) -> u64 {
+    let c1 = tex.byte(start + 1)
+    if c1 == 'i' || c1 == 's' {
+        MATH_TEXT_INTERTEXT
+    } else if len == 4 {
+        MATH_TEXT_TAG
+    } else {
+        MATH_TEXT_NORMAL
+    }
+}
+
+priv fn math_frac_kind(tex: str, start: u64, len: u64) -> u64 {
+    if len < 5 || len > 7 { return 99 }
+    let c1 = tex.byte(start + 1)
+    if c1 == 'f' {
+        return if len == 5 && math_span_eq(tex, start, len, "\\frac") { MATH_FRAC_NORMAL } else { 99 }
+    }
+    if c1 == 'c' {
+        return if len == 6 && math_span_eq(tex, start, len, "\\cfrac") { MATH_FRAC_NORMAL } else { 99 }
+    }
+    if c1 == 'd' {
+        if len == 6 && math_span_eq(tex, start, len, "\\dfrac") { return MATH_FRAC_DISPLAY }
+        if len == 7 && math_span_eq(tex, start, len, "\\dbinom") { return MATH_FRAC_BINOM }
+        return 99
+    }
+    if c1 == 't' {
+        if len == 6 && math_span_eq(tex, start, len, "\\tfrac") { return MATH_FRAC_TEXT }
+        if len == 7 && math_span_eq(tex, start, len, "\\tbinom") { return MATH_FRAC_BINOM }
+        return 99
+    }
+    if c1 == 'b' {
+        return if len == 6 && math_span_eq(tex, start, len, "\\binom") { MATH_FRAC_BINOM } else { 99 }
+    }
+    99
+}
+
+priv fn math_font_kind(tex: str, start: u64, len: u64) -> u64 {
+    if len < 3 || len > 13 { return 0 }
+    let c1 = tex.byte(start + 1)
+    if c1 == 'm' {
+        if len == 7 {
+            if math_span_eq(tex, start, len, "\\mathrm") { return MATH_FONT_RM }
+            if math_span_eq(tex, start, len, "\\mathbf") { return MATH_FONT_BF }
+            if math_span_eq(tex, start, len, "\\mathit") { return MATH_FONT_IT }
+            if math_span_eq(tex, start, len, "\\mathbb") { return MATH_FONT_BB }
+            if math_span_eq(tex, start, len, "\\mathsf") { return MATH_FONT_SF }
+            if math_span_eq(tex, start, len, "\\mathtt") { return MATH_FONT_TT }
+            return 0
+        }
+        if len == 8 { return if math_span_eq(tex, start, len, "\\mathcal") { MATH_FONT_CAL } else { 0 } }
+        if len == 9 { return if math_span_eq(tex, start, len, "\\mathfrak") { MATH_FONT_FRAK } else { 0 } }
+        return 0
+    }
+    if c1 == 'b' {
+        if len == 3 && math_span_eq(tex, start, len, "\\bm") { return MATH_FONT_BOLD_SYM }
+        if len == 11 && math_span_eq(tex, start, len, "\\boldsymbol") { return MATH_FONT_BOLD_SYM }
+        return 0
+    }
+    if c1 == 'o' {
+        return if len == 13 && math_span_eq(tex, start, len, "\\operatorname") { MATH_FONT_OPNAME } else { 0 }
+    }
+    0
+}
+
+priv fn math_accent_kind(tex: str, start: u64, len: u64) -> u64 {
+    if len < 4 || len > 15 { return 0 }
+    let c1 = tex.byte(start + 1)
+    if c1 == 'h' { return if len == 4 && math_span_eq(tex, start, len, "\\hat") { MATH_ACCENT_HAT } else { 0 } }
+    if c1 == 'b' {
+        if len == 4 && math_span_eq(tex, start, len, "\\bar") { return MATH_ACCENT_BAR }
+        if len == 6 && math_span_eq(tex, start, len, "\\breve") { return MATH_ACCENT_BREVE }
+        return 0
+    }
+    if c1 == 't' { return if len == 6 && math_span_eq(tex, start, len, "\\tilde") { MATH_ACCENT_TILDE } else { 0 } }
+    if c1 == 'v' { return if len == 4 && math_span_eq(tex, start, len, "\\vec") { MATH_ACCENT_VEC } else { 0 } }
+    if c1 == 'd' {
+        if len == 4 && math_span_eq(tex, start, len, "\\dot") { return MATH_ACCENT_DOT }
+        if len == 5 && math_span_eq(tex, start, len, "\\ddot") { return MATH_ACCENT_DDOT }
+        if len == 6 && math_span_eq(tex, start, len, "\\dddot") { return MATH_ACCENT_DDDOT }
+        return 0
+    }
+    if c1 == 'o' {
+        if len == 9 && math_span_eq(tex, start, len, "\\overline") { return MATH_ACCENT_OVERLINE }
+        if len == 10 && math_span_eq(tex, start, len, "\\overbrace") { return MATH_ACCENT_OVERBRACE }
+        if len == 15 && math_span_eq(tex, start, len, "\\overrightarrow") { return MATH_ACCENT_OVERARROW_R }
+        if len == 14 && math_span_eq(tex, start, len, "\\overleftarrow") { return MATH_ACCENT_OVERARROW_L }
+        return 0
+    }
+    if c1 == 'u' {
+        if len == 10 && math_span_eq(tex, start, len, "\\underline") { return MATH_ACCENT_UNDERLINE }
+        if len == 11 && math_span_eq(tex, start, len, "\\underbrace") { return MATH_ACCENT_UNDERBRACE }
+        return 0
+    }
+    if c1 == 'w' {
+        if len == 8 && math_span_eq(tex, start, len, "\\widehat") { return MATH_ACCENT_WIDEHAT }
+        if len == 10 && math_span_eq(tex, start, len, "\\widetilde") { return MATH_ACCENT_WIDETILDE }
+        return 0
+    }
+    if c1 == 'a' { return if len == 6 && math_span_eq(tex, start, len, "\\acute") { MATH_ACCENT_ACUTE } else { 0 } }
+    if c1 == 'g' { return if len == 6 && math_span_eq(tex, start, len, "\\grave") { MATH_ACCENT_GRAVE } else { 0 } }
+    if c1 == 'c' { return if len == 6 && math_span_eq(tex, start, len, "\\check") { MATH_ACCENT_CHECK } else { 0 } }
+    0
+}
+
+priv fn math_sized_delim_level(tex: str, start: u64, len: u64) -> u64 {
+    if len < 4 || len > 6 { return 0 }
+    let c1 = tex.byte(start + 1)
+    if c1 == 'b' {
+        if len == 4 && math_span_eq(tex, start, len, "\\big") { return 1 }
+        if len == 5 {
+            if math_span_eq(tex, start, len, "\\bigl") || math_span_eq(tex, start, len, "\\bigr") || math_span_eq(tex, start, len, "\\bigm") { return 1 }
+            if math_span_eq(tex, start, len, "\\bigg") { return 3 }
+            return 0
+        }
+        if math_span_eq(tex, start, len, "\\biggl") || math_span_eq(tex, start, len, "\\biggr") || math_span_eq(tex, start, len, "\\biggm") { return 3 }
+        return 0
+    }
+    if c1 == 'B' {
+        if len == 4 && math_span_eq(tex, start, len, "\\Big") { return 2 }
+        if len == 5 {
+            if math_span_eq(tex, start, len, "\\Bigl") || math_span_eq(tex, start, len, "\\Bigr") || math_span_eq(tex, start, len, "\\Bigm") { return 2 }
+            if math_span_eq(tex, start, len, "\\Bigg") { return 4 }
+            return 0
+        }
+        if math_span_eq(tex, start, len, "\\Biggl") || math_span_eq(tex, start, len, "\\Biggr") || math_span_eq(tex, start, len, "\\Biggm") { return 4 }
+        return 0
+    }
+    0
+}
+
+priv fn math_is_space_cmd(tex: str, start: u64, len: u64) -> bool {
+    if len == 2 {
+        let c1 = tex.byte(start + 1)
+        return c1 == ',' || c1 == ';' || c1 == ':' || c1 == '!' || c1 == ' '
+    }
+    if len == 5 { return math_span_eq(tex, start, len, "\\quad") }
+    if len == 6 { return math_span_eq(tex, start, len, "\\qquad") }
+    if len == 8 { return math_span_eq(tex, start, len, "\\enspace") }
+    false
+}
+
+priv fn math_read_env_name(tex: str, after_cmd: MathCursor) -> MathScanName {
+    let n = tex.len()
+    let cur = math_skip_ws_comments(tex, after_cmd)
+    if cur.pos >= n || tex.byte(cur.pos) != '{' {
+        return MathScanName { ok: false, start: 0, len: 0, after: cur }
+    }
+    cur = math_step_cursor(tex, cur)
+    let start = cur.pos
+    while cur.pos < n {
+        let b = tex.byte(cur.pos)
+        if b == '}' {
+            let len = cur.pos - start
+            cur = math_step_cursor(tex, cur)
+            return MathScanName { ok: len > 0, start, len, after: cur }
+        }
+        cur = math_step_cursor(tex, cur)
+    }
+    MathScanName { ok: false, start, len: 0, after: cur }
+}
+
+priv fn math_skip_opt_bracket_raw(tex: str, start: MathCursor) -> MathCursor {
+    let n = tex.len()
+    let cur = math_skip_horiz_ws(tex, start)
+    if cur.pos >= n || tex.byte(cur.pos) != '[' {
+        return start
+    }
+    cur = math_step_cursor(tex, cur)
+    let depth: u64 = 1
+    let brace: u64 = 0
+    while cur.pos < n {
+        let b = tex.byte(cur.pos)
+        if b == '\\' {
+            cur = math_step_cursor(tex, cur)
+            if cur.pos < n { cur = math_step_cursor(tex, cur) }
+        } else if b == '%' {
+            cur = math_skip_comment(tex, cur)
+        } else if b == '{' {
+            brace += 1
+            cur = math_step_cursor(tex, cur)
+        } else if b == '}' {
+            if brace > 0 { brace -= 1 }
+            cur = math_step_cursor(tex, cur)
+        } else if b == '[' && brace == 0 {
+            depth += 1
+            cur = math_step_cursor(tex, cur)
+        } else if b == ']' && brace == 0 {
+            depth -= 1
+            cur = math_step_cursor(tex, cur)
+            if depth == 0 { return cur }
+        } else {
+            cur = math_step_cursor(tex, cur)
+        }
+    }
+    start
+}
+
+priv fn math_skip_verb_raw(tex: str, after_cmd: MathCursor) -> MathSkipRes {
+    let n = tex.len()
+    let cur = after_cmd
+    if cur.pos < n && tex.byte(cur.pos) == '*' {
+        cur = math_step_cursor(tex, cur)
+    }
+    if cur.pos >= n { return MathSkipRes { ok: false, after: cur } }
+    let d_start = cur.pos
+    let d_len = math_utf8_len(tex, d_start)
+    let first = tex.byte(d_start)
+    if first == '\r' || first == '\n' { return MathSkipRes { ok: false, after: cur } }
+    cur = math_step_cursor(tex, cur)
+    while cur.pos < n {
+        let b = tex.byte(cur.pos)
+        if b == '\r' || b == '\n' { return MathSkipRes { ok: false, after: cur } }
+        let w = math_utf8_len(tex, cur.pos)
+        if w == d_len && math_spans_eq(tex, cur.pos, w, d_start, d_len) {
+            return MathSkipRes { ok: true, after: math_step_cursor(tex, cur) }
+        }
+        cur = math_step_cursor(tex, cur)
+    }
+    MathSkipRes { ok: false, after: cur }
+}
+
+priv fn math_skip_verbatim_env(tex: str, start: MathCursor, name_start: u64, name_len: u64) -> MathSkipRes {
+    let src: [u8] = tex
+    let n = src.len()
+    let prefix = "\\end{"
+    let need = prefix.len() + name_len + 1
+    let v_bs = std.simd.u8x32.splat('\\')
+    let v_lf = std.simd.u8x32.splat('\n')
+    let v_cr = std.simd.u8x32.splat('\r')
+    let pos = start.pos
+    let line = start.line
+    let col = start.col
+    while pos < n {
+        let b = src[pos]
+        if b < 0x80 {
+            if b == '\\' && pos + need <= n {
+                if math_span_eq(tex, pos, prefix.len(), prefix)
+                    && math_spans_eq(tex, pos + prefix.len(), name_len, name_start, name_len)
+                    && src[pos + prefix.len() + name_len] == '}' {
+                    let after = MathCursor {
+                        pos: pos + need,
+                        line,
+                        col: col + need,
+                    }
+                    return MathSkipRes { ok: true, after }
+                }
+                pos += 1
+                col += 1
+            } else if b == '\n' {
+                pos += 1
+                line += 1
+                col = 1
+            } else if b == '\r' {
+                let step: u64 = if pos + 1 < n && src[pos + 1] == '\n' { 2 } else { 1 }
+                pos += step
+                line += 1
+                col = 1
+            } else {
+                let run_start = pos
+                pos += 1
+                let prefix_end = if pos + 8 < n { pos + 8 } else { n }
+                while pos < prefix_end {
+                    let nb = src[pos]
+                    if nb >= 0x80 || nb == '\\' || nb == '\n' || nb == '\r' {
+                        break
+                    }
+                    pos += 1
+                }
+                if pos == prefix_end {
+                    while pos + 32 <= n {
+                        let v = std.simd.u8x32.load_slice(src, pos)
+                        let non_ascii = !std.simd.u8x32.in_range(v, 0, 127)
+                        let stop = non_ascii | (v == v_bs) | (v == v_lf) | (v == v_cr)
+                        if std.simd.boolx32.bitmask(stop) != 0 {
+                            break
+                        }
+                        pos += 32
+                    }
+                    while pos < n {
+                        let nb = src[pos]
+                        if nb >= 0x80 || nb == '\\' || nb == '\n' || nb == '\r' {
+                            break
+                        }
+                        pos += 1
+                    }
+                }
+                col += pos - run_start
+            }
+        } else {
+            pos += utf8_char_len_bytes(src, pos, n)
+            col += 1
+        }
+    }
+    MathSkipRes { ok: false, after: MathCursor { pos, line, col } }
+}
+
+priv fn math_make_span(
+    delim: u64,
+    env_kind: u64,
+    env_name_start: u64,
+    env_name_len: u64,
+    is_starred: bool,
+    open_start: u64,
+    open_len: u64,
+    open_line: u64,
+    open_column: u64,
+    body_start: u64,
+    close_start: u64,
+    close_len: u64,
+    close_line: u64,
+    close_column: u64,
+) -> MathSpan {
+    MathSpan {
+        delim,
+        env_kind,
+        env_name_start,
+        env_name_len,
+        is_display: math_is_display_delim(delim),
+        is_starred,
+        open_start,
+        open_len,
+        open_line,
+        open_column,
+        body_start,
+        body_end: close_start,
+        close_start,
+        close_len,
+        close_line,
+        close_column,
+    }
+}
+
+/// Scan and validate all inline/display math delimiters and math environments in `tokens`.
+/// Rejects unmatched, mismatched, or brace-crossing delimiters with exact source coordinates.
+pub fn math_scan_spans_tokens(tex: str, tokens: Vec<Token>) -> Vec<MathSpan> fails { MathError } {
+    let spans: Vec<MathSpan> = []
+    let brace_stack: Vec<MathBraceFrame> = []
+    let env_stack: Vec<MathEnvFrame> = []
+    let math_mode: u64 = MATH_DELIM_NONE
+    let math_line: u64 = 0
+    let math_col: u64 = 0
+    let span_open_start: u64 = 0
+    let span_open_len: u64 = 0
+    let span_body_start: u64 = 0
+    let text_box_depth: u64 = 0
+    let pending_text_box = false
+    let pending_text_star = false
+    let i: u64 = 0
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.kind == TOK_OPEN {
+            let enters_text_box = pending_text_box && math_mode != MATH_DELIM_NONE
+            let expect_mode = if pending_text_box { MATH_DELIM_NONE } else { math_mode }
+            brace_stack.push(MathBraceFrame {
+                line: t.line,
+                column: t.column,
+                saved_mode: math_mode,
+                saved_line: math_line,
+                saved_column: math_col,
+                expect_mode,
+                saved_env_depth: env_stack.len(),
+                is_text_box: enters_text_box,
+                saved_span_open_start: span_open_start,
+                saved_span_open_len: span_open_len,
+                saved_span_body_start: span_body_start,
+            })
+            math_mode = expect_mode
+            if enters_text_box {
+                text_box_depth += 1
+            }
+            if pending_text_box {
+                math_line = 0
+                math_col = 0
+                span_open_start = 0
+                span_open_len = 0
+                span_body_start = 0
+            }
+            pending_text_box = false
+            pending_text_star = false
+            i += 1
+        } else if t.kind == TOK_CLOSE {
+            pending_text_box = false
+            pending_text_star = false
+            if brace_stack.len() == 0 {
+                fail MathError {
+                    kind: MATH_ERR_UNEXPECTED_BRACE,
+                    line: t.line,
+                    column: t.column,
+                    expected_start: 0,
+                    expected_len: 0,
+                    found_start: t.start,
+                    found_len: t.len,
+                }
+            }
+            let top_idx = brace_stack.len() - 1
+            let frame = brace_stack[top_idx]
+            brace_stack.truncate(top_idx)
+            if env_stack.len() != frame.saved_env_depth {
+                if env_stack.len() > frame.saved_env_depth {
+                    let top_env = env_stack[env_stack.len() - 1]
+                    fail MathError {
+                        kind: MATH_ERR_UNCLOSED_DELIM,
+                        line: top_env.open_line,
+                        column: top_env.open_col,
+                        expected_start: top_env.name_start,
+                        expected_len: top_env.name_len,
+                        found_start: 0,
+                        found_len: 0,
+                    }
+                }
+                fail MathError {
+                    kind: MATH_ERR_UNEXPECTED_BRACE,
+                    line: t.line,
+                    column: t.column,
+                    expected_start: 0,
+                    expected_len: 0,
+                    found_start: t.start,
+                    found_len: t.len,
+                }
+            }
+            if math_mode != frame.expect_mode {
+                if math_mode != MATH_DELIM_NONE {
+                    fail MathError {
+                        kind: MATH_ERR_UNCLOSED_DELIM,
+                        line: math_line,
+                        column: math_col,
+                        expected_start: 0,
+                        expected_len: 0,
+                        found_start: 0,
+                        found_len: 0,
+                    }
+                }
+                fail MathError {
+                    kind: MATH_ERR_UNEXPECTED_BRACE,
+                    line: t.line,
+                    column: t.column,
+                    expected_start: 0,
+                    expected_len: 0,
+                    found_start: t.start,
+                    found_len: t.len,
+                }
+            }
+            if frame.is_text_box && text_box_depth > 0 {
+                text_box_depth -= 1
+            }
+            math_mode = frame.saved_mode
+            math_line = frame.saved_line
+            math_col = frame.saved_column
+            span_open_start = frame.saved_span_open_start
+            span_open_len = frame.saved_span_open_len
+            span_body_start = frame.saved_span_body_start
+            i += 1
+        } else if t.kind == TOK_MATH {
+            pending_text_box = false
+            pending_text_star = false
+            let is_double = i + 1 < tokens.len() && tokens[i + 1].kind == TOK_MATH && tokens[i + 1].start == t.start + t.len
+            if math_mode == MATH_DELIM_NONE {
+                if is_double {
+                    math_mode = MATH_DELIM_DISPLAY_DOLLAR
+                    math_line = t.line
+                    math_col = t.column
+                    span_open_start = t.start
+                    span_open_len = 2
+                    span_body_start = t.start + 2
+                    i += 2
+                } else {
+                    math_mode = MATH_DELIM_INLINE_DOLLAR
+                    math_line = t.line
+                    math_col = t.column
+                    span_open_start = t.start
+                    span_open_len = 1
+                    span_body_start = t.start + 1
+                    i += 1
+                }
+            } else if math_mode == MATH_DELIM_INLINE_DOLLAR {
+                if text_box_depth == 0 {
+                    spans.push(math_make_span(
+                        math_mode,
+                        MATH_ENV_NONE,
+                        0,
+                        0,
+                        false,
+                        span_open_start,
+                        span_open_len,
+                        math_line,
+                        math_col,
+                        span_body_start,
+                        t.start,
+                        1,
+                        t.line,
+                        t.column,
+                    ))
+                }
+                math_mode = MATH_DELIM_NONE
+                math_line = 0
+                math_col = 0
+                i += 1
+            } else if math_mode == MATH_DELIM_DISPLAY_DOLLAR {
+                if is_double {
+                    if text_box_depth == 0 {
+                        spans.push(math_make_span(
+                            math_mode,
+                            MATH_ENV_NONE,
+                            0,
+                            0,
+                            false,
+                            span_open_start,
+                            span_open_len,
+                            math_line,
+                            math_col,
+                            span_body_start,
+                            t.start,
+                            2,
+                            t.line,
+                            t.column,
+                        ))
+                    }
+                    math_mode = MATH_DELIM_NONE
+                    math_line = 0
+                    math_col = 0
+                    i += 2
+                } else {
+                    fail MathError {
+                        kind: MATH_ERR_MISMATCHED_DELIM,
+                        line: t.line,
+                        column: t.column,
+                        expected_start: 0,
+                        expected_len: 0,
+                        found_start: t.start,
+                        found_len: t.len,
+                    }
+                }
+            } else {
+                fail MathError {
+                    kind: MATH_ERR_MISMATCHED_DELIM,
+                    line: t.line,
+                    column: t.column,
+                    expected_start: 0,
+                    expected_len: 0,
+                    found_start: t.start,
+                    found_len: t.len,
+                }
+            }
+        } else if t.kind == TOK_COMMAND {
+            let cmd_len = t.len
+            let cmd_c1: u8 = if cmd_len >= 2 { tex.byte(t.start + 1) } else { 0 }
+            if cmd_len == 2 && cmd_c1 == '(' {
+                pending_text_box = false
+                pending_text_star = false
+                if math_mode != MATH_DELIM_NONE {
+                    fail MathError {
+                        kind: MATH_ERR_UNEXPECTED_OPEN,
+                        line: t.line,
+                        column: t.column,
+                        expected_start: 0,
+                        expected_len: 0,
+                        found_start: t.start,
+                        found_len: t.len,
+                    }
+                }
+                math_mode = MATH_DELIM_INLINE_PAREN
+                math_line = t.line
+                math_col = t.column
+                span_open_start = t.start
+                span_open_len = t.len
+                span_body_start = t.start + t.len
+                i += 1
+            } else if cmd_len == 2 && cmd_c1 == ')' {
+                pending_text_box = false
+                pending_text_star = false
+                if math_mode != MATH_DELIM_INLINE_PAREN {
+                    let ek = if math_mode == MATH_DELIM_NONE { MATH_ERR_UNEXPECTED_CLOSE } else { MATH_ERR_MISMATCHED_DELIM }
+                    fail MathError {
+                        kind: ek,
+                        line: t.line,
+                        column: t.column,
+                        expected_start: 0,
+                        expected_len: 0,
+                        found_start: t.start,
+                        found_len: t.len,
+                    }
+                }
+                if text_box_depth == 0 {
+                    spans.push(math_make_span(
+                        math_mode,
+                        MATH_ENV_NONE,
+                        0,
+                        0,
+                        false,
+                        span_open_start,
+                        span_open_len,
+                        math_line,
+                        math_col,
+                        span_body_start,
+                        t.start,
+                        t.len,
+                        t.line,
+                        t.column,
+                    ))
+                }
+                math_mode = MATH_DELIM_NONE
+                math_line = 0
+                math_col = 0
+                i += 1
+            } else if cmd_len == 2 && cmd_c1 == '[' {
+                pending_text_box = false
+                pending_text_star = false
+                if math_mode != MATH_DELIM_NONE {
+                    fail MathError {
+                        kind: MATH_ERR_UNEXPECTED_OPEN,
+                        line: t.line,
+                        column: t.column,
+                        expected_start: 0,
+                        expected_len: 0,
+                        found_start: t.start,
+                        found_len: t.len,
+                    }
+                }
+                math_mode = MATH_DELIM_DISPLAY_BRACKET
+                math_line = t.line
+                math_col = t.column
+                span_open_start = t.start
+                span_open_len = t.len
+                span_body_start = t.start + t.len
+                i += 1
+            } else if cmd_len == 2 && cmd_c1 == ']' {
+                pending_text_box = false
+                pending_text_star = false
+                if math_mode != MATH_DELIM_DISPLAY_BRACKET {
+                    let ek = if math_mode == MATH_DELIM_NONE { MATH_ERR_UNEXPECTED_CLOSE } else { MATH_ERR_MISMATCHED_DELIM }
+                    fail MathError {
+                        kind: ek,
+                        line: t.line,
+                        column: t.column,
+                        expected_start: 0,
+                        expected_len: 0,
+                        found_start: t.start,
+                        found_len: t.len,
+                    }
+                }
+                if text_box_depth == 0 {
+                    spans.push(math_make_span(
+                        math_mode,
+                        MATH_ENV_NONE,
+                        0,
+                        0,
+                        false,
+                        span_open_start,
+                        span_open_len,
+                        math_line,
+                        math_col,
+                        span_body_start,
+                        t.start,
+                        t.len,
+                        t.line,
+                        t.column,
+                    ))
+                }
+                math_mode = MATH_DELIM_NONE
+                math_line = 0
+                math_col = 0
+                i += 1
+            } else if cmd_len == 5 && cmd_c1 == 'v' && math_span_eq(tex, t.start, cmd_len, "\\verb") {
+                pending_text_box = false
+                pending_text_star = false
+                let after_cmd = MathCursor { pos: t.start + t.len, line: t.line, col: t.column + t.len }
+                let v_skip = math_skip_verb_raw(tex, after_cmd)
+                if !v_skip.ok {
+                    fail MathError {
+                        kind: MATH_ERR_UNCLOSED_VERB,
+                        line: t.line,
+                        column: t.column,
+                        expected_start: 0,
+                        expected_len: 0,
+                        found_start: t.start,
+                        found_len: t.len,
+                    }
+                }
+                i += 1
+                while i < tokens.len() && tokens[i].start < v_skip.after.pos {
+                    i += 1
+                }
+            } else if cmd_len == 6 && cmd_c1 == 'b' && math_span_eq(tex, t.start, cmd_len, "\\begin") {
+                pending_text_box = false
+                pending_text_star = false
+                let after_cmd = MathCursor { pos: t.start + t.len, line: t.line, col: t.column + t.len }
+                let name_res = math_read_env_name(tex, after_cmd)
+                if name_res.ok {
+                    if math_is_verbatim_env_name(tex, name_res.start, name_res.len) {
+                        let after_opt = math_skip_opt_bracket_raw(tex, name_res.after)
+                        let v_end = math_skip_verbatim_env(tex, after_opt, name_res.start, name_res.len)
+                        i += 1
+                        if v_end.ok {
+                            while i < tokens.len() && tokens[i].start < v_end.after.pos {
+                                i += 1
+                            }
+                        }
+                        continue
+                    }
+                    let env_kind = math_classify_env(tex, name_res.start, name_res.len)
+                    if env_kind != MATH_ENV_NONE {
+                        let d_kind = math_env_delim_kind(env_kind)
+                        let is_starred = math_is_starred_name(tex, name_res.start, name_res.len)
+                        if d_kind == MATH_DELIM_ENV_SUB {
+                            if math_mode == MATH_DELIM_NONE {
+                                fail MathError {
+                                    kind: MATH_ERR_UNEXPECTED_SUB_ENV,
+                                    line: t.line,
+                                    column: t.column,
+                                    expected_start: 0,
+                                    expected_len: 0,
+                                    found_start: name_res.start,
+                                    found_len: name_res.len,
+                                }
+                            }
+                            env_stack.push(MathEnvFrame {
+                                env_kind,
+                                delim_kind: d_kind,
+                                name_start: name_res.start,
+                                name_len: name_res.len,
+                                is_starred,
+                                open_start: t.start,
+                                open_len: name_res.after.pos - t.start,
+                                open_line: t.line,
+                                open_col: t.column,
+                                body_start: name_res.after.pos,
+                                brace_depth: brace_stack.len(),
+                            })
+                        } else {
+                            if math_mode != MATH_DELIM_NONE {
+                                fail MathError {
+                                    kind: MATH_ERR_UNEXPECTED_OPEN,
+                                    line: t.line,
+                                    column: t.column,
+                                    expected_start: 0,
+                                    expected_len: 0,
+                                    found_start: name_res.start,
+                                    found_len: name_res.len,
+                                }
+                            }
+                            math_mode = d_kind
+                            math_line = t.line
+                            math_col = t.column
+                            span_open_start = t.start
+                            span_open_len = name_res.after.pos - t.start
+                            span_body_start = name_res.after.pos
+                            env_stack.push(MathEnvFrame {
+                                env_kind,
+                                delim_kind: d_kind,
+                                name_start: name_res.start,
+                                name_len: name_res.len,
+                                is_starred,
+                                open_start: t.start,
+                                open_len: name_res.after.pos - t.start,
+                                open_line: t.line,
+                                open_col: t.column,
+                                body_start: name_res.after.pos,
+                                brace_depth: brace_stack.len(),
+                            })
+                        }
+                        i += 1
+                        while i < tokens.len() && tokens[i].start < name_res.after.pos {
+                            i += 1
+                        }
+                        continue
+                    }
+                }
+                i += 1
+            } else if cmd_len == 4 && cmd_c1 == 'e' && math_span_eq(tex, t.start, cmd_len, "\\end") {
+                pending_text_box = false
+                pending_text_star = false
+                let after_cmd = MathCursor { pos: t.start + t.len, line: t.line, col: t.column + t.len }
+                let name_res = math_read_env_name(tex, after_cmd)
+                if name_res.ok {
+                    let env_kind = math_classify_env(tex, name_res.start, name_res.len)
+                    if env_kind != MATH_ENV_NONE {
+                        if env_stack.len() == 0 {
+                            fail MathError {
+                                kind: MATH_ERR_UNEXPECTED_CLOSE,
+                                line: t.line,
+                                column: t.column,
+                                expected_start: 0,
+                                expected_len: 0,
+                                found_start: name_res.start,
+                                found_len: name_res.len,
+                            }
+                        }
+                        let top_idx = env_stack.len() - 1
+                        let top = env_stack[top_idx]
+                        if !math_spans_eq(tex, top.name_start, top.name_len, name_res.start, name_res.len) {
+                            fail MathError {
+                                kind: MATH_ERR_MISMATCHED_ENV,
+                                line: t.line,
+                                column: t.column,
+                                expected_start: top.name_start,
+                                expected_len: top.name_len,
+                                found_start: name_res.start,
+                                found_len: name_res.len,
+                            }
+                        }
+                        if brace_stack.len() != top.brace_depth {
+                            if brace_stack.len() > top.brace_depth {
+                                let bf = brace_stack[brace_stack.len() - 1]
+                                fail MathError {
+                                    kind: MATH_ERR_UNCLOSED_BRACE,
+                                    line: bf.line,
+                                    column: bf.column,
+                                    expected_start: 0,
+                                    expected_len: 0,
+                                    found_start: 0,
+                                    found_len: 0,
+                                }
+                            }
+                            fail MathError {
+                                kind: MATH_ERR_UNEXPECTED_BRACE,
+                                line: t.line,
+                                column: t.column,
+                                expected_start: 0,
+                                expected_len: 0,
+                                found_start: name_res.start,
+                                found_len: name_res.len,
+                            }
+                        }
+                        env_stack.truncate(top_idx)
+                        if top.delim_kind != MATH_DELIM_ENV_SUB {
+                            if text_box_depth == 0 {
+                                spans.push(math_make_span(
+                                    top.delim_kind,
+                                    top.env_kind,
+                                    top.name_start,
+                                    top.name_len,
+                                    top.is_starred,
+                                    top.open_start,
+                                    top.open_len,
+                                    top.open_line,
+                                    top.open_col,
+                                    top.body_start,
+                                    t.start,
+                                    name_res.after.pos - t.start,
+                                    t.line,
+                                    t.column,
+                                ))
+                            }
+                            math_mode = MATH_DELIM_NONE
+                            math_line = 0
+                            math_col = 0
+                        }
+                        i += 1
+                        while i < tokens.len() && tokens[i].start < name_res.after.pos {
+                            i += 1
+                        }
+                        continue
+                    }
+                }
+                i += 1
+            } else {
+                pending_text_box = math_is_text_mode_command(tex, t.start, cmd_len)
+                pending_text_star = cmd_len == 4 && cmd_c1 == 't' && math_span_eq(tex, t.start, cmd_len, "\\tag")
+                i += 1
+            }
+        } else if t.kind == TOK_TEXT || t.kind == TOK_NEWLINE {
+            let all_ws = math_is_ascii_ws(tex.byte(t.start))
+            let star_allowed = pending_text_star && t.kind == TOK_TEXT && t.len == 1 && tex.byte(t.start) == '*'
+            if star_allowed {
+                pending_text_star = false
+            }
+            while i + 1 < tokens.len() && (tokens[i + 1].kind == TOK_TEXT || tokens[i + 1].kind == TOK_NEWLINE) {
+                let nxt = tokens[i + 1]
+                if !star_allowed && pending_text_star && nxt.kind == TOK_TEXT && nxt.len == 1 && tex.byte(nxt.start) == '*' {
+                    star_allowed = true
+                    pending_text_star = false
+                    i += 1
+                } else if math_is_ascii_ws(tex.byte(nxt.start)) {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            if !all_ws && !star_allowed {
+                pending_text_box = false
+                pending_text_star = false
+            }
+            i += 1
+        } else {
+            pending_text_box = false
+            pending_text_star = false
+            i += 1
+        }
+    }
+    if brace_stack.len() != 0 {
+        let top = brace_stack[brace_stack.len() - 1]
+        if env_stack.len() > top.saved_env_depth {
+            let top_env = env_stack[env_stack.len() - 1]
+            fail MathError {
+                kind: MATH_ERR_UNCLOSED_DELIM,
+                line: top_env.open_line,
+                column: top_env.open_col,
+                expected_start: top_env.name_start,
+                expected_len: top_env.name_len,
+                found_start: 0,
+                found_len: 0,
+            }
+        }
+        if math_mode != top.expect_mode && math_mode != MATH_DELIM_NONE {
+            fail MathError {
+                kind: MATH_ERR_UNCLOSED_DELIM,
+                line: math_line,
+                column: math_col,
+                expected_start: 0,
+                expected_len: 0,
+                found_start: 0,
+                found_len: 0,
+            }
+        }
+        fail MathError {
+            kind: MATH_ERR_UNCLOSED_BRACE,
+            line: top.line,
+            column: top.column,
+            expected_start: 0,
+            expected_len: 0,
+            found_start: 0,
+            found_len: 0,
+        }
+    }
+    if env_stack.len() > 0 {
+        let top_env = env_stack[env_stack.len() - 1]
+        fail MathError {
+            kind: MATH_ERR_UNCLOSED_DELIM,
+            line: top_env.open_line,
+            column: top_env.open_col,
+            expected_start: top_env.name_start,
+            expected_len: top_env.name_len,
+            found_start: 0,
+            found_len: 0,
+        }
+    }
+    if math_mode != MATH_DELIM_NONE {
+        fail MathError {
+            kind: MATH_ERR_UNCLOSED_DELIM,
+            line: math_line,
+            column: math_col,
+            expected_start: 0,
+            expected_len: 0,
+            found_start: 0,
+            found_len: 0,
+        }
+    }
+    spans
+}
+
+/// Convenience wrapper scanning `tex` into math spans.
+pub fn math_scan_spans(tex: str) -> Vec<MathSpan> fails { MathError } {
+    math_scan_spans_tokens(tex, scan(tex))?
+}
+
+priv fn math_push_node(
+    mut nodes: Vec<MathNode>,
+    mut children: Vec<u64>,
+    kind: u64,
+    aux: u64,
+    start: u64,
+    len: u64,
+    line: u64,
+    column: u64,
+    kids: Vec<u64>,
+) -> u64 {
+    let child_start = children.len()
+    for k in kids {
+        children.push(k)
+    }
+    let child_count = kids.len()
+    let idx = nodes.len()
+    nodes.push(MathNode {
+        kind,
+        aux,
+        start,
+        len,
+        line,
+        column,
+        child_start,
+        child_count,
+    })
+    idx
+}
+
+priv fn math_push_node1(
+    mut nodes: Vec<MathNode>,
+    mut children: Vec<u64>,
+    kind: u64,
+    aux: u64,
+    start: u64,
+    len: u64,
+    line: u64,
+    column: u64,
+    k0: u64,
+) -> u64 {
+    let child_start = children.len()
+    children.push(k0)
+    let idx = nodes.len()
+    nodes.push(MathNode { kind, aux, start, len, line, column, child_start, child_count: 1 })
+    idx
+}
+
+priv fn math_push_node2(
+    mut nodes: Vec<MathNode>,
+    mut children: Vec<u64>,
+    kind: u64,
+    aux: u64,
+    start: u64,
+    len: u64,
+    line: u64,
+    column: u64,
+    k0: u64,
+    k1: u64,
+) -> u64 {
+    let child_start = children.len()
+    children.push(k0)
+    children.push(k1)
+    let idx = nodes.len()
+    nodes.push(MathNode { kind, aux, start, len, line, column, child_start, child_count: 2 })
+    idx
+}
+
+priv fn math_push_node3(
+    mut nodes: Vec<MathNode>,
+    mut children: Vec<u64>,
+    kind: u64,
+    aux: u64,
+    start: u64,
+    len: u64,
+    line: u64,
+    column: u64,
+    k0: u64,
+    k1: u64,
+    k2: u64,
+) -> u64 {
+    let child_start = children.len()
+    children.push(k0)
+    children.push(k1)
+    children.push(k2)
+    let idx = nodes.len()
+    nodes.push(MathNode { kind, aux, start, len, line, column, child_start, child_count: 3 })
+    idx
+}
+
+priv fn math_push_leaf(
+    mut nodes: Vec<MathNode>,
+    kind: u64,
+    aux: u64,
+    start: u64,
+    len: u64,
+    line: u64,
+    column: u64,
+) -> u64 {
+    let idx = nodes.len()
+    nodes.push(MathNode {
+        kind,
+        aux,
+        start,
+        len,
+        line,
+        column,
+        child_start: 0,
+        child_count: 0,
+    })
+    idx
+}
+
+priv fn math_skip_tok_ws(tex: str, tokens: Vec<Token>, mut pos: MathPos) {
+    while pos.idx < pos.limit {
+        let t = tokens[pos.idx]
+        if t.kind == TOK_NEWLINE || (t.kind == TOK_TEXT && math_is_ascii_ws(tex.byte(t.start))) {
+            pos.idx += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn math_token_is_byte(tex: str, t: Token, b: u8) -> bool {
+    t.kind == TOK_TEXT && t.len == 1 && tex.byte(t.start) == b
+}
+
+priv fn math_parse_delim_arg(
+    tex: str,
+    tokens: Vec<Token>,
+    mut pos: MathPos,
+    mut nodes: Vec<MathNode>,
+    err_line: u64,
+    err_col: u64,
+) -> u64 fails { MathError } {
+    math_skip_tok_ws(tex, tokens, mut pos)
+    if pos.idx >= pos.limit {
+        fail MathError {
+            kind: MATH_ERR_MISSING_ARG,
+            line: err_line,
+            column: err_col,
+            expected_start: 0,
+            expected_len: 0,
+            found_start: 0,
+            found_len: 0,
+        }
+    }
+    let t = tokens[pos.idx]
+    if t.kind == TOK_OPEN || t.kind == TOK_CLOSE || t.kind == TOK_MATH {
+        fail MathError {
+            kind: MATH_ERR_MISSING_ARG,
+            line: t.line,
+            column: t.column,
+            expected_start: 0,
+            expected_len: 0,
+            found_start: t.start,
+            found_len: t.len,
+        }
+    }
+    if t.kind == TOK_COMMAND {
+        if math_span_eq(tex, t.start, t.len, "\\left") || math_span_eq(tex, t.start, t.len, "\\right") || math_span_eq(tex, t.start, t.len, "\\end") {
+            fail MathError {
+                kind: MATH_ERR_MISSING_ARG,
+                line: t.line,
+                column: t.column,
+                expected_start: 0,
+                expected_len: 0,
+                found_start: t.start,
+                found_len: t.len,
+            }
+        }
+        pos.idx += 1
+        return math_push_leaf(mut nodes, MATH_NODE_COMMAND, 0, t.start, t.len, t.line, t.column)
+    }
+    pos.idx += 1
+    math_push_leaf(mut nodes, MATH_NODE_ATOM, 0, t.start, t.len, t.line, t.column)
+}
+
+priv fn math_parse_opt_bracket(
+    tex: str,
+    tokens: Vec<Token>,
+    mut pos: MathPos,
+    mut nodes: Vec<MathNode>,
+    mut children: Vec<u64>,
+) -> (bool, u64) fails { MathError } {
+    let saved = pos.idx
+    math_skip_tok_ws(tex, tokens, mut pos)
+    if pos.idx >= pos.limit || !math_token_is_byte(tex, tokens[pos.idx], '[') {
+        pos.idx = saved
+        return (false, 0)
+    }
+    let open_t = tokens[pos.idx]
+    pos.idx += 1
+    let inner_start = open_t.start + open_t.len
+    let kids: Vec<u64> = []
+    let bracket_depth: u64 = 1
+    while pos.idx < pos.limit {
+        let t = tokens[pos.idx]
+        if t.kind == TOK_OPEN {
+            let n_idx = math_parse_atom(tex, tokens, mut pos, mut nodes, mut children)?
+            kids.push(n_idx)
+        } else if t.kind == TOK_CLOSE {
+            break
+        } else if math_token_is_byte(tex, t, '[') {
+            bracket_depth += 1
+            kids.push(math_push_leaf(mut nodes, MATH_NODE_ATOM, 0, t.start, t.len, t.line, t.column))
+            pos.idx += 1
+        } else if math_token_is_byte(tex, t, ']') {
+            bracket_depth -= 1
+            if bracket_depth == 0 {
+                let opt_len = t.start - inner_start
+                pos.idx += 1
+                let node_idx = math_push_node(mut nodes, mut children, MATH_NODE_OPT_ARG, 0, inner_start, opt_len, open_t.line, open_t.column, kids)
+                return (true, node_idx)
+            }
+            kids.push(math_push_leaf(mut nodes, MATH_NODE_ATOM, 0, t.start, t.len, t.line, t.column))
+            pos.idx += 1
+        } else if t.kind == TOK_NEWLINE || (t.kind == TOK_TEXT && math_is_ascii_ws(tex.byte(t.start))) {
+            pos.idx += 1
+        } else {
+            let n_idx = math_parse_item(tex, tokens, mut pos, mut nodes, mut children)?
+            kids.push(n_idx)
+        }
+    }
+    fail MathError {
+        kind: MATH_ERR_UNCLOSED_OPT,
+        line: open_t.line,
+        column: open_t.column,
+        expected_start: 0,
+        expected_len: 0,
+        found_start: open_t.start,
+        found_len: open_t.len,
+    }
+}
+
+priv fn math_parse_text_box_arg(
+    tex: str,
+    tokens: Vec<Token>,
+    mut pos: MathPos,
+    mut nodes: Vec<MathNode>,
+    mut children: Vec<u64>,
+    box_kind: u64,
+    cmd_t: Token,
+) -> u64 fails { MathError } {
+    math_skip_tok_ws(tex, tokens, mut pos)
+    let eff_kind = box_kind
+    if box_kind == MATH_TEXT_TAG && pos.idx < pos.limit && math_token_is_byte(tex, tokens[pos.idx], '*') {
+        eff_kind = MATH_TEXT_TAG_STAR
+        pos.idx += 1
+        math_skip_tok_ws(tex, tokens, mut pos)
+    }
+    if pos.idx >= pos.limit || tokens[pos.idx].kind != TOK_OPEN {
+        fail MathError {
+            kind: MATH_ERR_MISSING_ARG,
+            line: cmd_t.line,
+            column: cmd_t.column,
+            expected_start: 0,
+            expected_len: 0,
+            found_start: cmd_t.start,
+            found_len: cmd_t.len,
+        }
+    }
+    let open_t = tokens[pos.idx]
+    let inner_start = open_t.start + open_t.len
+    pos.idx += 1
+    let depth: u64 = 1
+    let embedded_kids: Vec<u64> = []
+    while pos.idx < pos.limit {
+        let t = tokens[pos.idx]
+        if t.kind == TOK_OPEN {
+            depth += 1
+            pos.idx += 1
+        } else if t.kind == TOK_CLOSE {
+            depth -= 1
+            if depth == 0 {
+                let inner_len = t.start - inner_start
+                pos.idx += 1
+                return math_push_node(mut nodes, mut children, MATH_NODE_TEXT_BOX, eff_kind, inner_start, inner_len, cmd_t.line, cmd_t.column, embedded_kids)
+            }
+            pos.idx += 1
+        } else if t.kind == TOK_MATH {
+            // Parse embedded inline `$...$` inside text-mode box (`\text{a $b$ c}`, `\tag{$\ast$}`).
+            let m_open = t
+            let is_double = pos.idx + 1 < pos.limit && tokens[pos.idx + 1].kind == TOK_MATH && tokens[pos.idx + 1].start == t.start + t.len
+            let d_kind = if is_double { MATH_DELIM_DISPLAY_DOLLAR } else { MATH_DELIM_INLINE_DOLLAR }
+            let d_len: u64 = if is_double { 2 } else { 1 }
+            pos.idx += d_len
+            let sub_kids: Vec<u64> = []
+            let sub_body_start = m_open.start + d_len
+            let closed = false
+            while pos.idx < pos.limit {
+                let st = tokens[pos.idx]
+                if st.kind == TOK_MATH {
+                    let close_double = pos.idx + 1 < pos.limit && tokens[pos.idx + 1].kind == TOK_MATH && tokens[pos.idx + 1].start == st.start + st.len
+                    if !is_double || close_double {
+                        let sub_node = math_push_node(
+                            mut nodes,
+                            mut children,
+                            MATH_NODE_ROOT,
+                            d_kind,
+                            sub_body_start,
+                            st.start - sub_body_start,
+                            m_open.line,
+                            m_open.column,
+                            sub_kids,
+                        )
+                        embedded_kids.push(sub_node)
+                        pos.idx += if is_double { 2 } else { 1 }
+                        closed = true
+                        break
+                    }
+                    fail MathError {
+                        kind: MATH_ERR_MISMATCHED_DELIM,
+                        line: st.line,
+                        column: st.column,
+                        expected_start: 0,
+                        expected_len: 0,
+                        found_start: st.start,
+                        found_len: st.len,
+                    }
+                } else if st.kind == TOK_NEWLINE || (st.kind == TOK_TEXT && math_is_ascii_ws(tex.byte(st.start))) {
+                    pos.idx += 1
+                } else if st.kind == TOK_CLOSE {
+                    fail MathError {
+                        kind: MATH_ERR_UNCLOSED_DELIM,
+                        line: m_open.line,
+                        column: m_open.column,
+                        expected_start: 0,
+                        expected_len: 0,
+                        found_start: 0,
+                        found_len: 0,
+                    }
+                } else {
+                    let item = math_parse_item(tex, tokens, mut pos, mut nodes, mut children)?
+                    sub_kids.push(item)
+                }
+            }
+            if !closed {
+                fail MathError {
+                    kind: MATH_ERR_UNCLOSED_DELIM,
+                    line: m_open.line,
+                    column: m_open.column,
+                    expected_start: 0,
+                    expected_len: 0,
+                    found_start: 0,
+                    found_len: 0,
+                }
+            }
+        } else if t.kind == TOK_COMMAND && math_span_eq(tex, t.start, t.len, "\\(") {
+            let m_open = t
+            pos.idx += 1
+            let sub_kids: Vec<u64> = []
+            let sub_body_start = m_open.start + m_open.len
+            let closed = false
+            while pos.idx < pos.limit {
+                let st = tokens[pos.idx]
+                if st.kind == TOK_COMMAND && math_span_eq(tex, st.start, st.len, "\\)") {
+                    let sub_node = math_push_node(
+                        mut nodes,
+                        mut children,
+                        MATH_NODE_ROOT,
+                        MATH_DELIM_INLINE_PAREN,
+                        sub_body_start,
+                        st.start - sub_body_start,
+                        m_open.line,
+                        m_open.column,
+                        sub_kids,
+                    )
+                    embedded_kids.push(sub_node)
+                    pos.idx += 1
+                    closed = true
+                    break
+                } else if st.kind == TOK_NEWLINE || (st.kind == TOK_TEXT && math_is_ascii_ws(tex.byte(st.start))) {
+                    pos.idx += 1
+                } else if st.kind == TOK_CLOSE {
+                    fail MathError {
+                        kind: MATH_ERR_UNCLOSED_DELIM,
+                        line: m_open.line,
+                        column: m_open.column,
+                        expected_start: 0,
+                        expected_len: 0,
+                        found_start: 0,
+                        found_len: 0,
+                    }
+                } else {
+                    let item = math_parse_item(tex, tokens, mut pos, mut nodes, mut children)?
+                    sub_kids.push(item)
+                }
+            }
+            if !closed {
+                fail MathError {
+                    kind: MATH_ERR_UNCLOSED_DELIM,
+                    line: m_open.line,
+                    column: m_open.column,
+                    expected_start: 0,
+                    expected_len: 0,
+                    found_start: 0,
+                    found_len: 0,
+                }
+            }
+        } else {
+            pos.idx += 1
+        }
+    }
+    fail MathError {
+        kind: MATH_ERR_UNCLOSED_BRACE,
+        line: open_t.line,
+        column: open_t.column,
+        expected_start: 0,
+        expected_len: 0,
+        found_start: 0,
+        found_len: 0,
+    }
+}
+
+priv fn math_parse_braced_raw(
+    tex: str,
+    tokens: Vec<Token>,
+    mut pos: MathPos,
+    mut nodes: Vec<MathNode>,
+    node_kind: u64,
+    err_line: u64,
+    err_col: u64,
+) -> u64 fails { MathError } {
+    math_skip_tok_ws(tex, tokens, mut pos)
+    if pos.idx >= pos.limit || tokens[pos.idx].kind != TOK_OPEN {
+        fail MathError {
+            kind: MATH_ERR_MISSING_ARG,
+            line: err_line,
+            column: err_col,
+            expected_start: 0,
+            expected_len: 0,
+            found_start: 0,
+            found_len: 0,
+        }
+    }
+    let open_t = tokens[pos.idx]
+    let inner_start = open_t.start + open_t.len
+    pos.idx += 1
+    let depth: u64 = 1
+    while pos.idx < pos.limit {
+        let t = tokens[pos.idx]
+        if t.kind == TOK_OPEN {
+            depth += 1
+        } else if t.kind == TOK_CLOSE {
+            depth -= 1
+            if depth == 0 {
+                let inner_len = t.start - inner_start
+                pos.idx += 1
+                return math_push_leaf(mut nodes, node_kind, 0, inner_start, inner_len, open_t.line, open_t.column)
+            }
+        }
+        pos.idx += 1
+    }
+    fail MathError {
+        kind: MATH_ERR_UNCLOSED_BRACE,
+        line: open_t.line,
+        column: open_t.column,
+        expected_start: 0,
+        expected_len: 0,
+        found_start: 0,
+        found_len: 0,
+    }
+}
+
+priv fn math_parse_arg(
+    tex: str,
+    tokens: Vec<Token>,
+    mut pos: MathPos,
+    mut nodes: Vec<MathNode>,
+    mut children: Vec<u64>,
+    err_line: u64,
+    err_col: u64,
+) -> u64 fails { MathError } {
+    math_skip_tok_ws(tex, tokens, mut pos)
+    if pos.idx >= pos.limit {
+        fail MathError {
+            kind: MATH_ERR_MISSING_ARG,
+            line: err_line,
+            column: err_col,
+            expected_start: 0,
+            expected_len: 0,
+            found_start: 0,
+            found_len: 0,
+        }
+    }
+    let t = tokens[pos.idx]
+    if t.kind == TOK_CLOSE {
+        fail MathError {
+            kind: MATH_ERR_MISSING_ARG,
+            line: t.line,
+            column: t.column,
+            expected_start: 0,
+            expected_len: 0,
+            found_start: t.start,
+            found_len: t.len,
+        }
+    }
+    math_parse_atom(tex, tokens, mut pos, mut nodes, mut children)?
+}
+
+priv fn math_parse_env_body(
+    tex: str,
+    tokens: Vec<Token>,
+    mut pos: MathPos,
+    mut nodes: Vec<MathNode>,
+    mut children: Vec<u64>,
+    env_kind: u64,
+    name_start: u64,
+    name_len: u64,
+    open_start: u64,
+    open_line: u64,
+    open_col: u64,
+    expect_end: bool,
+) -> u64 fails { MathError } {
+    let env_kids: Vec<u64> = []
+    if math_env_takes_spec(env_kind) {
+        let (has_opt, opt_node) = math_parse_opt_bracket(tex, tokens, mut pos, mut nodes, mut children)?
+        if has_opt {
+            env_kids.push(opt_node)
+        }
+        let spec_node = math_parse_braced_raw(tex, tokens, mut pos, mut nodes, MATH_NODE_OPT_ARG, open_line, open_col)?
+        env_kids.push(spec_node)
+    } else if env_kind == MATH_ENV_ALIGNED || env_kind == MATH_ENV_GATHERED || env_kind == MATH_ENV_ALIGNEDAT {
+        let (has_opt, opt_node) = math_parse_opt_bracket(tex, tokens, mut pos, mut nodes, mut children)?
+        if has_opt {
+            env_kids.push(opt_node)
+        }
+    }
+
+    let row_kids: Vec<u64> = []
+    let cell_kids: Vec<u64> = []
+    let cell_start_set = false
+    let cell_start: u64 = 0
+    let cell_line: u64 = open_line
+    let cell_col: u64 = open_col
+    let row_start: u64 = if pos.idx < pos.limit { tokens[pos.idx].start } else { open_start }
+    let row_line: u64 = if pos.idx < pos.limit { tokens[pos.idx].line } else { open_line }
+    let row_col: u64 = if pos.idx < pos.limit { tokens[pos.idx].column } else { open_col }
+    let end_pos: u64 = open_start
+    let found_end = !expect_end
+
+    while pos.idx < pos.limit {
+        let t = tokens[pos.idx]
+        if t.kind == TOK_NEWLINE || (t.kind == TOK_TEXT && math_is_ascii_ws(tex.byte(t.start))) {
+            pos.idx += 1
+        } else if t.kind == TOK_COMMAND && math_span_eq(tex, t.start, t.len, "\\end") {
+            if !expect_end {
+                fail MathError {
+                    kind: MATH_ERR_UNEXPECTED_CLOSE,
+                    line: t.line,
+                    column: t.column,
+                    expected_start: 0,
+                    expected_len: 0,
+                    found_start: t.start,
+                    found_len: t.len,
+                }
+            }
+            let after_cmd = MathCursor { pos: t.start + t.len, line: t.line, col: t.column + t.len }
+            let end_name = math_read_env_name(tex, after_cmd)
+            if !end_name.ok || !math_spans_eq(tex, name_start, name_len, end_name.start, end_name.len) {
+                fail MathError {
+                    kind: MATH_ERR_MISMATCHED_ENV,
+                    line: t.line,
+                    column: t.column,
+                    expected_start: name_start,
+                    expected_len: name_len,
+                    found_start: end_name.start,
+                    found_len: end_name.len,
+                }
+            }
+            end_pos = end_name.after.pos
+            pos.idx += 1
+            while pos.idx < pos.limit && tokens[pos.idx].start < end_name.after.pos {
+                pos.idx += 1
+            }
+            found_end = true
+            break
+        } else if t.kind == TOK_TEXT && t.len == 1 && tex.byte(t.start) == '&' {
+            let c_len = if cell_start_set && t.start >= cell_start { t.start - cell_start } else { 0 }
+            let c_node = math_push_node(mut nodes, mut children, MATH_NODE_CELL, 0, cell_start, c_len, cell_line, cell_col, cell_kids)
+            row_kids.push(c_node)
+            cell_kids = []
+            cell_start_set = false
+            cell_line = t.line
+            cell_col = t.column
+            pos.idx += 1
+        } else if t.kind == TOK_COMMAND && math_span_eq(tex, t.start, t.len, "\\\\") {
+            let c_len = if cell_start_set && t.start >= cell_start { t.start - cell_start } else { 0 }
+            let c_node = math_push_node(mut nodes, mut children, MATH_NODE_CELL, 0, cell_start, c_len, cell_line, cell_col, cell_kids)
+            row_kids.push(c_node)
+            let r_node = math_push_node(mut nodes, mut children, MATH_NODE_ROW, 0, row_start, t.start - row_start, row_line, row_col, row_kids)
+            env_kids.push(r_node)
+            row_kids = []
+            cell_kids = []
+            cell_start_set = false
+            pos.idx += 1
+            // Skip optional `*` and optional `[spacing]` after `\\`.
+            math_skip_tok_ws(tex, tokens, mut pos)
+            if pos.idx < pos.limit && math_token_is_byte(tex, tokens[pos.idx], '*') {
+                pos.idx += 1
+            }
+            let (has_gap, _) = math_parse_opt_bracket(tex, tokens, mut pos, mut nodes, mut children)?
+            if has_gap {
+                math_skip_tok_ws(tex, tokens, mut pos)
+            }
+            if pos.idx < pos.limit {
+                row_start = tokens[pos.idx].start
+                row_line = tokens[pos.idx].line
+                row_col = tokens[pos.idx].column
+                cell_line = row_line
+                cell_col = row_col
+            }
+        } else {
+            if !cell_start_set {
+                cell_start = t.start
+                cell_line = t.line
+                cell_col = t.column
+                cell_start_set = true
+            }
+            let item = math_parse_item(tex, tokens, mut pos, mut nodes, mut children)?
+            cell_kids.push(item)
+        }
+    }
+
+    if !found_end {
+        fail MathError {
+            kind: MATH_ERR_UNCLOSED_DELIM,
+            line: open_line,
+            column: open_col,
+            expected_start: name_start,
+            expected_len: name_len,
+            found_start: 0,
+            found_len: 0,
+        }
+    }
+
+    if cell_kids.len() > 0 || row_kids.len() > 0 {
+        let end_ref = if pos.idx > 0 { tokens[pos.idx - 1].start + tokens[pos.idx - 1].len } else { cell_start }
+        let c_len = if cell_start_set && end_ref >= cell_start { end_ref - cell_start } else { 0 }
+        let c_node = math_push_node(mut nodes, mut children, MATH_NODE_CELL, 0, cell_start, c_len, cell_line, cell_col, cell_kids)
+        row_kids.push(c_node)
+        let r_len = if end_ref >= row_start { end_ref - row_start } else { 0 }
+        let r_node = math_push_node(mut nodes, mut children, MATH_NODE_ROW, 0, row_start, r_len, row_line, row_col, row_kids)
+        env_kids.push(r_node)
+    }
+
+    let total_len = if end_pos >= open_start { end_pos - open_start } else { 0 }
+    math_push_node(mut nodes, mut children, MATH_NODE_ENV, env_kind, open_start, total_len, open_line, open_col, env_kids)
+}
+
+priv fn math_parse_atom(
+    tex: str,
+    tokens: Vec<Token>,
+    mut pos: MathPos,
+    mut nodes: Vec<MathNode>,
+    mut children: Vec<u64>,
+) -> u64 fails { MathError } {
+    let t = tokens[pos.idx]
+    if t.kind == TOK_OPEN {
+        pos.idx += 1
+        let inner_start = t.start + t.len
+        let kids: Vec<u64> = []
+        let closed = false
+        let end_start = inner_start
+        while pos.idx < pos.limit {
+            let cur_t = tokens[pos.idx]
+            if cur_t.kind == TOK_CLOSE {
+                end_start = cur_t.start
+                pos.idx += 1
+                closed = true
+                break
+            } else if cur_t.kind == TOK_NEWLINE || (cur_t.kind == TOK_TEXT && math_is_ascii_ws(tex.byte(cur_t.start))) {
+                pos.idx += 1
+            } else {
+                let item = math_parse_item(tex, tokens, mut pos, mut nodes, mut children)?
+                kids.push(item)
+            }
+        }
+        if !closed {
+            fail MathError {
+                kind: MATH_ERR_UNCLOSED_BRACE,
+                line: t.line,
+                column: t.column,
+                expected_start: 0,
+                expected_len: 0,
+                found_start: 0,
+                found_len: 0,
+            }
+        }
+        return math_push_node(mut nodes, mut children, MATH_NODE_GROUP, 0, inner_start, end_start - inner_start, t.line, t.column, kids)
+    }
+    if t.kind == TOK_CLOSE {
+        fail MathError {
+            kind: MATH_ERR_UNEXPECTED_BRACE,
+            line: t.line,
+            column: t.column,
+            expected_start: 0,
+            expected_len: 0,
+            found_start: t.start,
+            found_len: t.len,
+        }
+    }
+    if t.kind == TOK_MATH {
+        fail MathError {
+            kind: MATH_ERR_UNEXPECTED_OPEN,
+            line: t.line,
+            column: t.column,
+            expected_start: 0,
+            expected_len: 0,
+            found_start: t.start,
+            found_len: t.len,
+        }
+    }
+    if t.kind == TOK_COMMAND {
+        let fk = math_frac_kind(tex, t.start, t.len)
+        if fk != 99 {
+            pos.idx += 1
+            let num = math_parse_arg(tex, tokens, mut pos, mut nodes, mut children, t.line, t.column)?
+            let den = math_parse_arg(tex, tokens, mut pos, mut nodes, mut children, t.line, t.column)?
+            let end_node = nodes[den]
+            return math_push_node2(mut nodes, mut children, MATH_NODE_FRAC, fk, t.start, end_node.start + end_node.len - t.start, t.line, t.column, num, den)
+        }
+        if math_span_eq(tex, t.start, t.len, "\\sqrt") {
+            pos.idx += 1
+            let (has_idx, idx_node) = math_parse_opt_bracket(tex, tokens, mut pos, mut nodes, mut children)?
+            let rad = math_parse_arg(tex, tokens, mut pos, mut nodes, mut children, t.line, t.column)?
+            let end_node = nodes[rad]
+            if has_idx {
+                return math_push_node2(mut nodes, mut children, MATH_NODE_SQRT, 0, t.start, end_node.start + end_node.len - t.start, t.line, t.column, idx_node, rad)
+            }
+            return math_push_node1(mut nodes, mut children, MATH_NODE_SQRT, 0, t.start, end_node.start + end_node.len - t.start, t.line, t.column, rad)
+        }
+        if math_span_eq(tex, t.start, t.len, "\\left") {
+            pos.idx += 1
+            let open_delim = math_parse_delim_arg(tex, tokens, mut pos, mut nodes, t.line, t.column)?
+            let inner_start = if pos.idx < pos.limit { tokens[pos.idx].start } else { t.start + t.len }
+            let inner_line = if pos.idx < pos.limit { tokens[pos.idx].line } else { t.line }
+            let inner_col = if pos.idx < pos.limit { tokens[pos.idx].column } else { t.column }
+            let inner_kids: Vec<u64> = []
+            while pos.idx < pos.limit {
+                let ct = tokens[pos.idx]
+                if ct.kind == TOK_COMMAND && math_span_eq(tex, ct.start, ct.len, "\\right") {
+                    let inner_len = if ct.start >= inner_start { ct.start - inner_start } else { 0 }
+                    let inner_grp = math_push_node(mut nodes, mut children, MATH_NODE_GROUP, 0, inner_start, inner_len, inner_line, inner_col, inner_kids)
+                    pos.idx += 1
+                    let close_delim = math_parse_delim_arg(tex, tokens, mut pos, mut nodes, ct.line, ct.column)?
+                    let end_n = nodes[close_delim]
+                    return math_push_node3(mut nodes, mut children, MATH_NODE_DELIM_GROUP, 0, t.start, end_n.start + end_n.len - t.start, t.line, t.column, open_delim, inner_grp, close_delim)
+                } else if ct.kind == TOK_CLOSE || (ct.kind == TOK_COMMAND && math_span_eq(tex, ct.start, ct.len, "\\end")) {
+                    break
+                } else if ct.kind == TOK_NEWLINE || (ct.kind == TOK_TEXT && math_is_ascii_ws(tex.byte(ct.start))) {
+                    pos.idx += 1
+                } else {
+                    let item = math_parse_item(tex, tokens, mut pos, mut nodes, mut children)?
+                    inner_kids.push(item)
+                }
+            }
+            fail MathError {
+                kind: MATH_ERR_UNCLOSED_LEFT,
+                line: t.line,
+                column: t.column,
+                expected_start: 0,
+                expected_len: 0,
+                found_start: t.start,
+                found_len: t.len,
+            }
+        }
+        if math_span_eq(tex, t.start, t.len, "\\right") {
+            fail MathError {
+                kind: MATH_ERR_UNEXPECTED_RIGHT,
+                line: t.line,
+                column: t.column,
+                expected_start: 0,
+                expected_len: 0,
+                found_start: t.start,
+                found_len: t.len,
+            }
+        }
+        let sz = math_sized_delim_level(tex, t.start, t.len)
+        if sz > 0 {
+            pos.idx += 1
+            let d_node = math_parse_delim_arg(tex, tokens, mut pos, mut nodes, t.line, t.column)?
+            let end_n = nodes[d_node]
+            return math_push_node1(mut nodes, mut children, MATH_NODE_SIZED_DELIM, sz, t.start, end_n.start + end_n.len - t.start, t.line, t.column, d_node)
+        }
+        if math_is_text_mode_command(tex, t.start, t.len) {
+            let b_kind = math_text_box_kind(tex, t.start, t.len)
+            pos.idx += 1
+            return math_parse_text_box_arg(tex, tokens, mut pos, mut nodes, mut children, b_kind, t)?
+        }
+        if math_span_eq(tex, t.start, t.len, "\\label") {
+            pos.idx += 1
+            let lbl = math_parse_braced_raw(tex, tokens, mut pos, mut nodes, MATH_NODE_LABEL, t.line, t.column)?
+            return lbl
+        }
+        let font_k = math_font_kind(tex, t.start, t.len)
+        if font_k > 0 {
+            pos.idx += 1
+            let arg = math_parse_arg(tex, tokens, mut pos, mut nodes, mut children, t.line, t.column)?
+            let end_n = nodes[arg]
+            return math_push_node1(mut nodes, mut children, MATH_NODE_FONT, font_k, t.start, end_n.start + end_n.len - t.start, t.line, t.column, arg)
+        }
+        let acc_k = math_accent_kind(tex, t.start, t.len)
+        if acc_k > 0 {
+            pos.idx += 1
+            let arg = math_parse_arg(tex, tokens, mut pos, mut nodes, mut children, t.line, t.column)?
+            let end_n = nodes[arg]
+            return math_push_node1(mut nodes, mut children, MATH_NODE_ACCENT, acc_k, t.start, end_n.start + end_n.len - t.start, t.line, t.column, arg)
+        }
+        if math_span_eq(tex, t.start, t.len, "\\begin") {
+            let after_cmd = MathCursor { pos: t.start + t.len, line: t.line, col: t.column + t.len }
+            let env_name = math_read_env_name(tex, after_cmd)
+            if env_name.ok {
+                let env_k = math_classify_env(tex, env_name.start, env_name.len)
+                if env_k != MATH_ENV_NONE {
+                    pos.idx += 1
+                    while pos.idx < pos.limit && tokens[pos.idx].start < env_name.after.pos {
+                        pos.idx += 1
+                    }
+                    return math_parse_env_body(
+                        tex,
+                        tokens,
+                        mut pos,
+                        mut nodes,
+                        mut children,
+                        env_k,
+                        env_name.start,
+                        env_name.len,
+                        t.start,
+                        t.line,
+                        t.column,
+                        true,
+                    )?
+                }
+            }
+        }
+        if math_span_eq(tex, t.start, t.len, "\\end") {
+            fail MathError {
+                kind: MATH_ERR_MISMATCHED_ENV,
+                line: t.line,
+                column: t.column,
+                expected_start: 0,
+                expected_len: 0,
+                found_start: t.start,
+                found_len: t.len,
+            }
+        }
+        if math_is_space_cmd(tex, t.start, t.len) {
+            pos.idx += 1
+            return math_push_leaf(mut nodes, MATH_NODE_SPACE, 0, t.start, t.len, t.line, t.column)
+        }
+        pos.idx += 1
+        return math_push_leaf(mut nodes, MATH_NODE_COMMAND, 0, t.start, t.len, t.line, t.column)
+    }
+    pos.idx += 1
+    math_push_leaf(mut nodes, MATH_NODE_ATOM, 0, t.start, t.len, t.line, t.column)
+}
+
+priv fn math_parse_item(
+    tex: str,
+    tokens: Vec<Token>,
+    mut pos: MathPos,
+    mut nodes: Vec<MathNode>,
+    mut children: Vec<u64>,
+) -> u64 fails { MathError } {
+    let base: u64 = 0
+    let first = tokens[pos.idx]
+    if math_token_is_byte(tex, first, '^') || math_token_is_byte(tex, first, '_') {
+        // Bare script with empty base atom (e.g. `^2` or `_i`).
+        base = math_push_leaf(mut nodes, MATH_NODE_ATOM, 0, first.start, 0, first.line, first.column)
+    } else {
+        base = math_parse_atom(tex, tokens, mut pos, mut nodes, mut children)?
+    }
+
+    let has_sub = false
+    let sub_node: u64 = 0
+    let has_sup = false
+    let sup_node: u64 = 0
+    while true {
+        let saved = pos.idx
+        math_skip_tok_ws(tex, tokens, mut pos)
+        if pos.idx >= pos.limit {
+            pos.idx = saved
+            break
+        }
+        let next_t = tokens[pos.idx]
+        if math_token_is_byte(tex, next_t, '_') {
+            pos.idx += 1
+            sub_node = math_parse_arg(tex, tokens, mut pos, mut nodes, mut children, next_t.line, next_t.column)?
+            has_sub = true
+        } else if math_token_is_byte(tex, next_t, '^') {
+            pos.idx += 1
+            sup_node = math_parse_arg(tex, tokens, mut pos, mut nodes, mut children, next_t.line, next_t.column)?
+            has_sup = true
+        } else if math_token_is_byte(tex, next_t, '\'') {
+            pos.idx += 1
+            let prime = math_push_leaf(mut nodes, MATH_NODE_ATOM, 0, next_t.start, next_t.len, next_t.line, next_t.column)
+            if !has_sup {
+                sup_node = prime
+                has_sup = true
+            } else {
+                let prev = nodes[sup_node]
+                sup_node = math_push_node2(mut nodes, mut children, MATH_NODE_GROUP, 0, prev.start, next_t.start + next_t.len - prev.start, prev.line, prev.column, sup_node, prime)
+            }
+        } else {
+            pos.idx = saved
+            break
+        }
+    }
+
+    let base_n = nodes[base]
+    if has_sub && has_sup {
+        let sn = nodes[sub_node]
+        let en = nodes[sup_node]
+        let end_off = if sn.start + sn.len > en.start + en.len { sn.start + sn.len } else { en.start + en.len }
+        math_push_node3(mut nodes, mut children, MATH_NODE_SUBSUP, 0, base_n.start, end_off - base_n.start, base_n.line, base_n.column, base, sub_node, sup_node)
+    } else if has_sup {
+        let en = nodes[sup_node]
+        math_push_node2(mut nodes, mut children, MATH_NODE_SUP, 0, base_n.start, en.start + en.len - base_n.start, base_n.line, base_n.column, base, sup_node)
+    } else if has_sub {
+        let sn = nodes[sub_node]
+        math_push_node2(mut nodes, mut children, MATH_NODE_SUB, 0, base_n.start, sn.start + sn.len - base_n.start, base_n.line, base_n.column, base, sub_node)
+    } else {
+        base
+    }
+}
+
+priv fn math_lower_bound_token(tokens: Vec<Token>, target_start: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = tokens.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if tokens[mid].start < target_start {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn math_is_ascii_letter_b(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn math_scan_for_parse(tex: str) -> Vec<Token> {
+    let src: [u8] = tex
+    let n = src.len()
+    let tokens = Vec.with_capacity<Token>(n / 4 + 16)
+    let v_lf = std.simd.u8x32.splat('\n')
+    let v_cr = std.simd.u8x32.splat('\r')
+    let i: u64 = 0
+    let line: u64 = 1
+    let column: u64 = 1
+    let dollar_depth: u64 = 0
+    let paren_open = false
+    let bracket_open = false
+    let env_depth: u64 = 0
+    let after_text_cmd = false
+    while i < n {
+        let c = src[i]
+        let in_math = dollar_depth > 0 || paren_open || bracket_open || env_depth > 0
+        if c < 0x80 {
+            if c == '\\' {
+                let tok_start = i
+                let tok_line = line
+                let tok_col = column
+                let j = i + 1
+                let tok_len: u64 = 1
+                if j < n && math_is_ascii_letter_b(src[j]) {
+                    j += 1
+                    while j < n && math_is_ascii_letter_b(src[j]) {
+                        j += 1
+                    }
+                    tok_len = j - tok_start
+                    column += tok_len
+                    i = j
+                } else if j < n {
+                    let next = src[j]
+                    if next == '\r' {
+                        let width: u64 = if j + 1 < n && src[j + 1] == '\n' { 2 } else { 1 }
+                        j += width
+                        tok_len = j - tok_start
+                        line += 1
+                        column = 1
+                        i = j
+                    } else if next == '\n' {
+                        j += 1
+                        tok_len = j - tok_start
+                        line += 1
+                        column = 1
+                        i = j
+                    } else {
+                        let width: u64 = if next < 0x80 { 1 } else { utf8_char_len_bytes(src, j, n) }
+                        j += width
+                        tok_len = j - tok_start
+                        column += 2
+                        i = j
+                    }
+                } else {
+                    column += 1
+                    i = j
+                }
+                tokens.push(Token { kind: TOK_COMMAND, start: tok_start, len: tok_len, line: tok_line, column: tok_col })
+                if tok_len == 2 {
+                    let d = src[tok_start + 1]
+                    if d == '(' { paren_open = true }
+                    else if d == ')' { paren_open = false }
+                    else if d == '[' { bracket_open = true }
+                    else if d == ']' { bracket_open = false }
+                    after_text_cmd = false
+                } else if tok_len == 6 && src[tok_start + 1] == 'b' && math_span_eq(tex, tok_start, tok_len, "\\begin") {
+                    after_text_cmd = false
+                    let name_res = math_read_env_name(tex, MathCursor { pos: i, line, col: column })
+                    if name_res.ok {
+                        if math_is_verbatim_env_name(tex, name_res.start, name_res.len) {
+                            let after_opt = math_skip_opt_bracket_raw(tex, name_res.after)
+                            let v_end = math_skip_verbatim_env(tex, after_opt, name_res.start, name_res.len)
+                            if v_end.ok {
+                                i = v_end.after.pos
+                                line = v_end.after.line
+                                column = v_end.after.col
+                            }
+                        } else if math_classify_env(tex, name_res.start, name_res.len) != MATH_ENV_NONE {
+                            env_depth += 1
+                        }
+                    }
+                } else if tok_len == 4 && src[tok_start + 1] == 'e' && math_span_eq(tex, tok_start, tok_len, "\\end") {
+                    after_text_cmd = false
+                    let name_res = math_read_env_name(tex, MathCursor { pos: i, line, col: column })
+                    if name_res.ok && math_classify_env(tex, name_res.start, name_res.len) != MATH_ENV_NONE && env_depth > 0 {
+                        env_depth -= 1
+                    }
+                } else if tok_len == 5 && src[tok_start + 1] == 'v' && math_span_eq(tex, tok_start, tok_len, "\\verb") {
+                    after_text_cmd = false
+                    let v_skip = math_skip_verb_raw(tex, MathCursor { pos: i, line, col: column })
+                    if v_skip.ok {
+                        i = v_skip.after.pos
+                        line = v_skip.after.line
+                        column = v_skip.after.col
+                    }
+                } else {
+                    after_text_cmd = math_is_text_mode_command(tex, tok_start, tok_len)
+                }
+            } else if c == '%' {
+                i += 1
+                while i + 32 <= n {
+                    let v = std.simd.u8x32.load_slice(src, i)
+                    if std.simd.boolx32.bitmask((v == v_lf) | (v == v_cr)) != 0 {
+                        break
+                    }
+                    i += 32
+                }
+                while i < n {
+                    let cur = src[i]
+                    if cur == '\n' || cur == '\r' { break }
+                    i += 1
+                }
+            } else if c == '\r' {
+                let width: u64 = if i + 1 < n && src[i + 1] == '\n' { 2 } else { 1 }
+                if in_math {
+                    tokens.push(Token { kind: TOK_NEWLINE, start: i, len: width, line, column })
+                }
+                line += 1
+                column = 1
+                i += width
+            } else if c == '\n' {
+                if in_math {
+                    tokens.push(Token { kind: TOK_NEWLINE, start: i, len: 1, line, column })
+                }
+                line += 1
+                column = 1
+                i += 1
+            } else if c == '{' {
+                tokens.push(Token { kind: TOK_OPEN, start: i, len: 1, line, column })
+                after_text_cmd = false
+                column += 1
+                i += 1
+            } else if c == '}' {
+                tokens.push(Token { kind: TOK_CLOSE, start: i, len: 1, line, column })
+                after_text_cmd = false
+                column += 1
+                i += 1
+            } else if c == '$' {
+                tokens.push(Token { kind: TOK_MATH, start: i, len: 1, line, column })
+                after_text_cmd = false
+                if i + 1 < n && src[i + 1] == '$' {
+                    tokens.push(Token { kind: TOK_MATH, start: i + 1, len: 1, line, column: column + 1 })
+                    if dollar_depth == 2 { dollar_depth = 0 }
+                    else if dollar_depth == 0 { dollar_depth = 2 }
+                    column += 2
+                    i += 2
+                } else {
+                    if dollar_depth == 1 { dollar_depth = 0 }
+                    else if dollar_depth == 0 { dollar_depth = 1 }
+                    column += 1
+                    i += 1
+                }
+            } else if in_math {
+                tokens.push(Token { kind: TOK_TEXT, start: i, len: 1, line, column })
+                column += 1
+                i += 1
+            } else {
+                let run_start = i
+                let run_col = column
+                let first_non_ws = !math_is_ascii_ws(c)
+                i += 1
+                let prefix_end = if i + 8 < n { i + 8 } else { n }
+                while i < prefix_end {
+                    let b = src[i]
+                    if b >= 0x80 || b == '\\' || b == '%' || b == '\r' || b == '\n' || b == '{' || b == '}' || b == '$' {
+                        break
+                    }
+                    if !first_non_ws && !math_is_ascii_ws(b) {
+                        first_non_ws = true
+                    }
+                    i += 1
+                }
+                if i == prefix_end && first_non_ws {
+                    let v_bs = std.simd.u8x32.splat('\\')
+                    let v_pct = std.simd.u8x32.splat('%')
+                    let v_lb = std.simd.u8x32.splat('{')
+                    let v_rb = std.simd.u8x32.splat('}')
+                    let v_dl = std.simd.u8x32.splat('$')
+                    while i + 32 <= n {
+                        let v = std.simd.u8x32.load_slice(src, i)
+                        let non_ascii = !std.simd.u8x32.in_range(v, 0, 127)
+                        let stop = non_ascii | (v == v_bs) | (v == v_pct) | (v == v_cr) | (v == v_lf) | (v == v_lb) | (v == v_rb) | (v == v_dl)
+                        if std.simd.boolx32.bitmask(stop) != 0 {
+                            break
+                        }
+                        i += 32
+                    }
+                }
+                while i < n {
+                    let b = src[i]
+                    if b >= 0x80 || b == '\\' || b == '%' || b == '\r' || b == '\n' || b == '{' || b == '}' || b == '$' {
+                        break
+                    }
+                    if !first_non_ws && !math_is_ascii_ws(b) {
+                        first_non_ws = true
+                    }
+                    i += 1
+                }
+                if after_text_cmd && first_non_ws {
+                    tokens.push(Token { kind: TOK_TEXT, start: run_start, len: i - run_start, line, column: run_col })
+                    after_text_cmd = false
+                }
+                column += i - run_start
+            }
+        } else {
+            let width = utf8_char_len_bytes(src, i, n)
+            if in_math || after_text_cmd {
+                tokens.push(Token { kind: TOK_TEXT, start: i, len: width, line, column })
+                after_text_cmd = false
+            }
+            column += 1
+            i += width
+        }
+    }
+    tokens
+}
+
+priv fn math_parse_span_from(tex: str, tokens: Vec<Token>, span: MathSpan, hint_idx: u64) -> (MathAst, u64) fails { MathError } {
+    let src: [u8] = tex
+    let tok_len = tokens.len()
+    let start_idx: u64 = if hint_idx < tok_len && tokens[hint_idx].start <= span.body_start {
+        let k = hint_idx
+        while k < tok_len && tokens[k].start < span.body_start {
+            k += 1
+        }
+        k
+    } else {
+        math_lower_bound_token(tokens, span.body_start)
+    }
+    let end_idx = start_idx
+    while end_idx < tok_len && tokens[end_idx].start < span.body_end {
+        end_idx += 1
+    }
+    let span_toks = end_idx - start_idx
+    let pos = MathPos { idx: start_idx, limit: end_idx }
+    let nodes = Vec.with_capacity<MathNode>(span_toks + 2)
+    let children = Vec.with_capacity<u64>(span_toks + 2)
+    let root_kids: Vec<u64> = []
+
+    if span.env_kind != MATH_ENV_NONE {
+        let env_node = math_parse_env_body(
+            tex,
+            tokens,
+            mut pos,
+            mut nodes,
+            mut children,
+            span.env_kind,
+            span.env_name_start,
+            span.env_name_len,
+            span.open_start,
+            span.open_line,
+            span.open_column,
+            false,
+        )?
+        root_kids.push(env_node)
+    } else {
+        while pos.idx < pos.limit {
+            let t = tokens[pos.idx]
+            if t.kind == TOK_NEWLINE || (t.kind == TOK_TEXT && math_is_ascii_ws(src[t.start])) {
+                pos.idx += 1
+            } else {
+                let item = math_parse_item(tex, tokens, mut pos, mut nodes, mut children)?
+                root_kids.push(item)
+            }
+        }
+    }
+
+    let root = math_push_node(
+        mut nodes,
+        mut children,
+        MATH_NODE_ROOT,
+        span.delim,
+        span.body_start,
+        span.body_end - span.body_start,
+        span.open_line,
+        span.open_column,
+        root_kids,
+    )
+    (MathAst { span, root, nodes, children }, end_idx)
+}
+
+priv fn math_parse_span_with_tokens(tex: str, tokens: Vec<Token>, span: MathSpan) -> MathAst fails { MathError } {
+    let (ast, _) = math_parse_span_from(tex, tokens, span, tokens.len())?
+    ast
+}
+
+/// Parse a single `MathSpan` inside `tex` into a flat arena `MathAst`.
+pub fn math_parse_span(tex: str, span: MathSpan) -> MathAst fails { MathError } {
+    math_parse_span_with_tokens(tex, scan(tex), span)?
+}
+
+/// Scan and parse every math expression in `tokens` into a `Vec<MathAst>`.
+pub fn math_parse_tokens(tex: str, tokens: Vec<Token>) -> Vec<MathAst> fails { MathError } {
+    let spans = math_scan_spans_tokens(tex, tokens)?
+    let out = Vec.with_capacity<MathAst>(spans.len())
+    let cursor: u64 = 0
+    for sp in spans {
+        let (ast, next_cursor) = math_parse_span_from(tex, tokens, sp, cursor)?
+        out.push(ast)
+        cursor = next_cursor
+    }
+    out
+}
+
+/// Scan and parse every math expression in a LaTeX source string into a `Vec<MathAst>`.
+pub fn math_parse(tex: str) -> Vec<MathAst> fails { MathError } {
+    math_parse_tokens(tex, math_scan_for_parse(tex))?
+}
+
+/// Parse a standalone raw math expression body (without surrounding `$` delimiters).
+pub fn math_parse_expr(expr: str) -> MathAst fails { MathError } {
+    let span = MathSpan {
+        delim: MATH_DELIM_NONE,
+        env_kind: MATH_ENV_NONE,
+        env_name_start: 0,
+        env_name_len: 0,
+        is_display: false,
+        is_starred: false,
+        open_start: 0,
+        open_len: 0,
+        open_line: 1,
+        open_column: 1,
+        body_start: 0,
+        body_end: expr.len(),
+        close_start: expr.len(),
+        close_len: 0,
+        close_line: 1,
+        close_column: 1,
+    }
+    math_parse_span(expr, span)?
+}
+
+/// Parse math expressions for `tex` alongside blocks returned by `parse(tex)`.
+/// Because `parse(tex)` omits `$` delimiters from `Vec<Block>`, spans are derived from `tex`
+/// while `math_span_for_block` maps them back to existing `Block` entries.
+pub fn math_parse_blocks(tex: str, blocks: Vec<Block>) -> Vec<MathAst> fails { MathError } {
+    let _ = blocks.len()
+    math_parse(tex)?
+}
+
+/// Project a matched `MathSpan` onto the existing `Block` API.
+pub fn math_span_to_block(span: MathSpan) -> Block {
+    let end = span.close_start + span.close_len
+    Block {
+        kind: BLOCK_PARAGRAPH,
+        start: span.open_start,
+        len: end - span.open_start,
+        line: span.open_line,
+    }
+}
+
+/// Return the index of the first `MathSpan` overlapping `block`, or `spans.len()` if none.
+pub fn math_span_for_block(spans: Vec<MathSpan>, block: Block) -> u64 {
+    let b_end = block.start + block.len
+    let i: u64 = 0
+    while i < spans.len() {
+        let sp = spans[i]
+        let s_end = sp.close_start + sp.close_len
+        if sp.open_start < b_end && block.start < s_end {
+            return i
+        }
+        i += 1
+    }
+    spans.len()
+}
+
+/// Return the source slice corresponding to a `MathNode`.
+pub fn math_node_text(tex: str, node: MathNode) -> str {
+    tex[node.start..node.start + node.len]
+}
+
+/// Format a `MathError` into a human-readable diagnostic message.
+pub fn math_format_error(tex: str, err: MathError) -> str {
+    let out = std.bytes.Bytes.new()
+    if err.kind == MATH_ERR_UNCLOSED_DELIM {
+        if err.expected_len > 0 {
+            out.push_str("unclosed math environment \\begin{")
+            out.push_str(tex[err.expected_start..err.expected_start + err.expected_len])
+            out.push_byte('}')
+        } else {
+            out.push_str("unclosed math delimiter")
+        }
+    } else if err.kind == MATH_ERR_MISMATCHED_DELIM {
+        out.push_str("mismatched math delimiter")
+    } else if err.kind == MATH_ERR_UNEXPECTED_CLOSE {
+        out.push_str("unexpected closing math delimiter")
+    } else if err.kind == MATH_ERR_UNEXPECTED_OPEN {
+        out.push_str("unexpected opening math delimiter inside math mode")
+    } else if err.kind == MATH_ERR_UNCLOSED_BRACE {
+        out.push_str("unclosed opening brace '{'")
+    } else if err.kind == MATH_ERR_UNEXPECTED_BRACE {
+        out.push_str("unmatched closing brace '}'")
+    } else if err.kind == MATH_ERR_UNCLOSED_LEFT {
+        out.push_str("unmatched \\left delimiter")
+    } else if err.kind == MATH_ERR_UNEXPECTED_RIGHT {
+        out.push_str("unexpected \\right without matching \\left")
+    } else if err.kind == MATH_ERR_MISSING_ARG {
+        out.push_str("missing required math argument")
+    } else if err.kind == MATH_ERR_UNCLOSED_OPT {
+        out.push_str("unclosed optional argument '[' in math expression")
+    } else if err.kind == MATH_ERR_UNEXPECTED_SUB_ENV {
+        out.push_str("math sub-environment \\begin{")
+        out.push_str(tex[err.found_start..err.found_start + err.found_len])
+        out.push_str("} used outside math mode")
+    } else if err.kind == MATH_ERR_MISMATCHED_ENV {
+        out.push_str("mismatched math environment")
+        if err.expected_len > 0 {
+            out.push_str(": expected \\end{")
+            out.push_str(tex[err.expected_start..err.expected_start + err.expected_len])
+            out.push_byte('}')
+        }
+        if err.found_len > 0 {
+            out.push_str(", found \\end{")
+            out.push_str(tex[err.found_start..err.found_start + err.found_len])
+            out.push_byte('}')
+        }
+    } else if err.kind == MATH_ERR_UNCLOSED_VERB {
+        out.push_str("unclosed \\verb delimiter")
+    } else {
+        out.push_str("invalid math syntax")
+    }
+    out.into_str_lossy()
+}
+
+priv fn math_test_join(a: str, b: str, c: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(a)
+    out.push_str(b)
+    out.push_str(c)
+    out.into_str_lossy()
+}
+
+priv fn math_expect_scan_error(tex: str, want_kind: u64, want_line: u64, want_col: u64) -> bool {
+    try {
+        let _ = math_scan_spans(tex)?
+        false
+    } catch {
+        MathError { kind, line, column, .. } => kind == want_kind && line == want_line && column == want_col,
+    }
+}
+
+priv fn math_expect_parse_error(expr: str, want_kind: u64, want_line: u64, want_col: u64) -> bool {
+    try {
+        let _ = math_parse_expr(expr)?
+        false
+    } catch {
+        MathError { kind, line, column, .. } => kind == want_kind && line == want_line && column == want_col,
+    }
+}
+
+test "math scans balanced inline, display, text-box, and env delimiters" {
+    let spans1 = math_scan_spans(r"$x$")?
+    assert spans1.len() == 1
+    assert spans1[0].delim == MATH_DELIM_INLINE_DOLLAR
+    assert !spans1[0].is_display
+    assert spans1[0].body_start == 1
+    assert spans1[0].body_end == 2
+
+    let spans2 = math_scan_spans(r"$$x$$")?
+    assert spans2.len() == 1
+    assert spans2[0].delim == MATH_DELIM_DISPLAY_DOLLAR
+    assert spans2[0].is_display
+
+    let spans3 = math_scan_spans(r"$a$$b$")?
+    assert spans3.len() == 2
+
+    let spans4 = math_scan_spans(r"$$$$")?
+    assert spans4.len() == 1
+    assert spans4[0].body_start == spans4[0].body_end
+
+    let spans5 = math_scan_spans("\\(x\\) and \\[y\\]")?
+    assert spans5.len() == 2
+    assert spans5[0].delim == MATH_DELIM_INLINE_PAREN
+    assert spans5[1].delim == MATH_DELIM_DISPLAY_BRACKET
+    assert spans5[1].is_display
+
+    let text_nested = math_test_join("$$\\text{a ", r"$b$", " c}$$")
+    let asts = math_parse(text_nested)?
+    assert asts.len() == 1
+    let root = asts[0].nodes[asts[0].root]
+    assert root.child_count == 1
+    let tb = asts[0].nodes[asts[0].children[root.child_start]]
+    assert tb.kind == MATH_NODE_TEXT_BOX
+    assert tb.child_count == 1
+
+    let align_tag = math_test_join("\\begin{align}\n  g(x) &= 1 \\tag{", r"$\ast$", "}\n\\end{align}")
+    let align_asts = math_parse(align_tag)?
+    assert align_asts.len() == 1
+    assert align_asts[0].span.delim == MATH_DELIM_ENV_DISPLAY
+    assert align_asts[0].span.env_kind == MATH_ENV_ALIGN
+}
+
+test "math parses scripts, fractions, roots, sized delimiters, fonts, and accents" {
+    let expr = "x_{i+1}^{n} + f'(x) + \\dfrac{1}{\\sqrt[3]{a+b}} + \\left(\\frac{a}{b}\\right) + \\mathbb{R} + \\hat{x} + \\big("
+    let ast = math_parse_expr(expr)?
+    let root = ast.nodes[ast.root]
+    assert root.kind == MATH_NODE_ROOT
+    let first = ast.nodes[ast.children[root.child_start]]
+    assert first.kind == MATH_NODE_SUBSUP
+    assert first.child_count == 3
+    let plus1 = ast.nodes[ast.children[root.child_start + 1]]
+    assert math_node_text(expr, plus1) == "+"
+    let fprime = ast.nodes[ast.children[root.child_start + 2]]
+    assert fprime.kind == MATH_NODE_SUP
+    let frac = ast.nodes[ast.children[root.child_start + 7]]
+    assert frac.kind == MATH_NODE_FRAC
+    assert frac.aux == MATH_FRAC_DISPLAY
+    let den_grp = ast.nodes[ast.children[frac.child_start + 1]]
+    assert den_grp.kind == MATH_NODE_GROUP
+    assert den_grp.child_count == 1
+    let den = ast.nodes[ast.children[den_grp.child_start]]
+    assert den.kind == MATH_NODE_SQRT
+    assert den.child_count == 2
+    let dgrp = ast.nodes[ast.children[root.child_start + 9]]
+    assert dgrp.kind == MATH_NODE_DELIM_GROUP
+    assert dgrp.child_count == 3
+    let font_n = ast.nodes[ast.children[root.child_start + 11]]
+    assert font_n.kind == MATH_NODE_FONT
+    assert font_n.aux == MATH_FONT_BB
+    let acc_n = ast.nodes[ast.children[root.child_start + 13]]
+    assert acc_n.kind == MATH_NODE_ACCENT
+    assert acc_n.aux == MATH_ACCENT_HAT
+    let sz_n = ast.nodes[ast.children[root.child_start + 15]]
+    assert sz_n.kind == MATH_NODE_SIZED_DELIM
+    assert sz_n.aux == 1
+}
+
+test "math parses nested equation split, pmatrix, and array with colspec" {
+    let tex = math_test_join(
+        "\\begin{equation}\n\\begin{split}\nS &= 1 + 2 \\\\\n  &= 3\n\\end{split}\n\\end{equation}\n\\[\\left\\{\\begin{array}{ll} x & \\text{if } x \\geq 0 \\\\ -x & \\text{if } x < 0 \\end{array}\\right.\\]\n",
+        r"$$\begin{pmatrix} 1 & 0 \\ 0 & 1 \end{pmatrix}$$",
+        "",
+    )
+    let asts = math_parse(tex)?
+    assert asts.len() == 3
+    assert asts[0].span.env_kind == MATH_ENV_EQUATION
+    assert asts[1].span.delim == MATH_DELIM_DISPLAY_BRACKET
+    assert asts[2].span.delim == MATH_DELIM_DISPLAY_DOLLAR
+
+    let pm_root = asts[2].nodes[asts[2].root]
+    let pm_env = asts[2].nodes[asts[2].children[pm_root.child_start]]
+    assert pm_env.kind == MATH_NODE_ENV
+    assert pm_env.aux == MATH_ENV_PMATRIX
+    assert pm_env.child_count == 2
+    let row0 = asts[2].nodes[asts[2].children[pm_env.child_start]]
+    assert row0.kind == MATH_NODE_ROW
+    assert row0.child_count == 2
+}
+
+test "math ignores verbatim delimiters and maps onto existing Block API" {
+    let tex = math_test_join("\\begin{verbatim}\n", r"$unclosed", "\n\\end{verbatim}\n\\verb|")
+    let full = math_test_join(tex, r"$also_raw", math_test_join("| ", r"$x$", ""))
+    let spans = math_scan_spans(full)?
+    assert spans.len() == 1
+    let simple = math_test_join("a ", r"$x$", " b")
+    let simple_spans = math_scan_spans(simple)?
+    let blocks = parse(simple)?
+    let asts = math_parse_blocks(simple, blocks)?
+    assert asts.len() == 1
+    let blk = math_span_to_block(asts[0].span)
+    assert blk.kind == BLOCK_PARAGRAPH
+    assert math_span_for_block(simple_spans, blocks[0]) == 1
+    assert math_span_for_block(simple_spans, blocks[1]) == 0
+}
+
+test "math rejects unmatched, mismatched, and crossed delimiters" {
+    assert math_expect_scan_error(r"$x", MATH_ERR_UNCLOSED_DELIM, 1, 1)
+    assert math_expect_scan_error(r"$x$$", MATH_ERR_UNCLOSED_DELIM, 1, 4)
+    assert math_expect_scan_error(r"$$x$", MATH_ERR_MISMATCHED_DELIM, 1, 4)
+    assert math_expect_scan_error(r"$$$", MATH_ERR_MISMATCHED_DELIM, 1, 3)
+    assert math_expect_scan_error("\\)", MATH_ERR_UNEXPECTED_CLOSE, 1, 1)
+    assert math_expect_scan_error("\\]", MATH_ERR_UNEXPECTED_CLOSE, 1, 1)
+    assert math_expect_scan_error("\\(x\\]", MATH_ERR_MISMATCHED_DELIM, 1, 4)
+    assert math_expect_scan_error("\\[x\\)", MATH_ERR_MISMATCHED_DELIM, 1, 4)
+    assert math_expect_scan_error(r"{$x}", MATH_ERR_UNCLOSED_DELIM, 1, 2)
+    assert math_expect_scan_error(r"${x$}", MATH_ERR_UNEXPECTED_BRACE, 1, 5)
+    assert math_expect_scan_error(r"${x", MATH_ERR_UNCLOSED_BRACE, 1, 2)
+    assert math_expect_scan_error("\\begin{equation}x\\end{align}", MATH_ERR_MISMATCHED_ENV, 1, 18)
+    assert math_expect_scan_error("\\begin{pmatrix}1\\end{pmatrix}", MATH_ERR_UNEXPECTED_SUB_ENV, 1, 1)
+    assert math_expect_parse_error("\\left(x", MATH_ERR_UNCLOSED_LEFT, 1, 1)
+    assert math_expect_parse_error("\\right)", MATH_ERR_UNEXPECTED_RIGHT, 1, 1)
+    assert math_expect_parse_error("\\frac{1}", MATH_ERR_MISSING_ARG, 1, 1)
+    assert math_expect_parse_error("\\sqrt[3", MATH_ERR_UNCLOSED_OPT, 1, 6)
+}

@@ -1,0 +1,19 @@
+# Local build and verification output
+/.blood/
+/out/
+/$work/
+*.exe
+*.log
+__pycache__/
+*.pyc
+
+# Locally installed fonts and generated subsets
+/fonts/
+*.ttf
+*.otf
+*.ttc
+
+# Local configuration
+.env
+.env.*
+!.env.example

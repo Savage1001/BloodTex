@@ -1,0 +1,32 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath}
+\usepackage{amsthm}
+
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem*{remark}{Remark}
+
+\begin{document}
+
+\section{Results with $x^2$}
+
+\begin{theorem}\label{thm:main}
+For every $n \geq 1$,
+\begin{equation}\label{eq:thm-sum}
+  \sum_{k=1}^{n} k = \frac{n(n+1)}{2}.
+\end{equation}
+\end{theorem}
+
+\begin{lemma}\label{lem:helper}
+This lemma shares the theorem counter.
+\end{lemma}
+
+\begin{proof}
+Follows by induction using~\eqref{eq:thm-sum}.\qedhere
+\end{proof}
+
+\begin{remark}
+Unnumbered remark referencing Theorem~\ref{thm:main} and Lemma~\ref{lem:helper}.
+\end{remark}
+
+\end{document}

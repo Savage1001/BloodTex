@@ -1,0 +1,278 @@
+namespace bloodtex
+
+pub const TOK_TEXT: u64 = 0
+pub const TOK_COMMAND: u64 = 1
+pub const TOK_OPEN: u64 = 2
+pub const TOK_CLOSE: u64 = 3
+pub const TOK_MATH: u64 = 4
+pub const TOK_NEWLINE: u64 = 5
+
+@derive(Copy, Eq)
+pub struct Token {
+    pub kind: u64,
+    pub start: u64,
+    pub len: u64,
+    pub line: u64,
+    pub column: u64,
+}
+
+priv fn is_ascii_letter(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn utf8_char_len_bytes(src: [u8], i: u64, n: u64) -> u64 {
+    let b = src[i]
+    if b < 0x80 {
+        return 1
+    }
+    let rem = n - i
+    if (b & 0xE0) == 0xC0 && rem >= 2 && (src[i + 1] & 0xC0) == 0x80 {
+        2
+    } else if (b & 0xF0) == 0xE0 && rem >= 3 && (src[i + 1] & 0xC0) == 0x80 && (src[i + 2] & 0xC0) == 0x80 {
+        3
+    } else if (b & 0xF8) == 0xF0 && rem >= 4 && (src[i + 1] & 0xC0) == 0x80 && (src[i + 2] & 0xC0) == 0x80 && (src[i + 3] & 0xC0) == 0x80 {
+        4
+    } else {
+        1
+    }
+}
+
+pub fn utf8_char_len_at(s: str, i: u64, n: u64) -> u64 {
+    let src: [u8] = s
+    utf8_char_len_bytes(src, i, n)
+}
+
+/// Scan UTF-8 text into source-spanned tokens. Command tokens cover control words and control symbols.
+pub fn scan(tex: str) -> Vec<Token> {
+    let src: [u8] = tex
+    let n = src.len()
+    let init_cap: u64 = if n == 0 {
+        0
+    } else if n <= 65536 {
+        n
+    } else {
+        n / 2 + 16
+    }
+    let tokens = Vec.with_capacity<Token>(init_cap)
+    let v_lf = std.simd.u8x32.splat('\n')
+    let v_cr = std.simd.u8x32.splat('\r')
+    let i: u64 = 0
+    let line: u64 = 1
+    let column: u64 = 1
+    while i < n {
+        let c = src[i]
+        if c < 0x80 {
+            if c == '\\' {
+                let j: u64 = i + 1
+                if j < n && is_ascii_letter(src[j]) {
+                    j += 1
+                    while j < n && is_ascii_letter(src[j]) {
+                        j += 1
+                    }
+                    let tok_len = j - i
+                    tokens.push(Token { kind: TOK_COMMAND, start: i, len: tok_len, line, column })
+                    column += tok_len
+                    i = j
+                } else if j < n {
+                    let next = src[j]
+                    if next == '\r' {
+                        let width: u64 = if j + 1 < n && src[j + 1] == '\n' { 2 } else { 1 }
+                        j += width
+                        tokens.push(Token { kind: TOK_COMMAND, start: i, len: j - i, line, column })
+                        line += 1
+                        column = 1
+                        i = j
+                    } else if next == '\n' {
+                        j += 1
+                        tokens.push(Token { kind: TOK_COMMAND, start: i, len: j - i, line, column })
+                        line += 1
+                        column = 1
+                        i = j
+                    } else {
+                        let width: u64 = if next < 0x80 { 1 } else { utf8_char_len_bytes(src, j, n) }
+                        j += width
+                        tokens.push(Token { kind: TOK_COMMAND, start: i, len: j - i, line, column })
+                        column += 2
+                        i = j
+                    }
+                } else {
+                    tokens.push(Token { kind: TOK_COMMAND, start: i, len: 1, line, column })
+                    column += 1
+                    i = j
+                }
+            } else if c == '%' {
+                // Skip LaTeX comments up to (but not including) the line ending; column resets at EOL.
+                i += 1
+                while i + 32 <= n {
+                    let v = std.simd.u8x32.load_slice(src, i)
+                    if std.simd.boolx32.bitmask((v == v_lf) | (v == v_cr)) != 0 {
+                        break
+                    }
+                    i += 32
+                }
+                while i < n {
+                    let cur = src[i]
+                    if cur == '\n' || cur == '\r' { break }
+                    i += 1
+                }
+            } else if c == '\r' {
+                let width: u64 = if i + 1 < n && src[i + 1] == '\n' { 2 } else { 1 }
+                tokens.push(Token { kind: TOK_NEWLINE, start: i, len: width, line, column })
+                line += 1
+                column = 1
+                i += width
+            } else if c == '\n' {
+                tokens.push(Token { kind: TOK_NEWLINE, start: i, len: 1, line, column })
+                line += 1
+                column = 1
+                i += 1
+            } else if c == '{' {
+                tokens.push(Token { kind: TOK_OPEN, start: i, len: 1, line, column })
+                column += 1
+                i += 1
+            } else if c == '}' {
+                tokens.push(Token { kind: TOK_CLOSE, start: i, len: 1, line, column })
+                column += 1
+                i += 1
+            } else if c == '$' {
+                tokens.push(Token { kind: TOK_MATH, start: i, len: 1, line, column })
+                column += 1
+                i += 1
+            } else {
+                tokens.push(Token { kind: TOK_TEXT, start: i, len: 1, line, column })
+                column += 1
+                i += 1
+            }
+        } else {
+            let width = utf8_char_len_bytes(src, i, n)
+            tokens.push(Token { kind: TOK_TEXT, start: i, len: width, line, column })
+            column += 1
+            i += width
+        }
+    }
+    tokens
+}
+
+test "scan a section command and braces" {
+    let tokens = scan("\\section{Intro}")
+    assert tokens.len() == 8
+    assert tokens[0].kind == TOK_COMMAND
+    assert tokens[0].start == 0
+    assert tokens[0].len == 8
+    assert tokens[0].line == 1
+    assert tokens[0].column == 1
+    assert tokens[1].kind == TOK_OPEN
+    assert tokens[1].column == 9
+    assert tokens[7].kind == TOK_CLOSE
+    assert tokens[7].column == 15
+}
+
+test "scan tracks newlines" {
+    let lf = scan("a\nb")
+    assert lf.len() == 3
+    assert lf[1].kind == TOK_NEWLINE
+    assert lf[1].len == 1
+    assert lf[2].line == 2
+    assert lf[2].column == 1
+
+    let crlf = scan("a\r\nb")
+    assert crlf.len() == 3
+    assert crlf[1].kind == TOK_NEWLINE
+    assert crlf[1].len == 2
+    assert crlf[2].line == 2
+    assert crlf[2].column == 1
+
+    let cr = scan("a\rb")
+    assert cr.len() == 3
+    assert cr[1].kind == TOK_NEWLINE
+    assert cr[1].len == 1
+    assert cr[2].line == 2
+    assert cr[2].column == 1
+}
+
+test "scan control symbols and escaped delimiters" {
+    let tokens = scan(r"\{\}\$\%\\\(\)\[\]")
+    assert tokens.len() == 9
+    for i in 0..tokens.len() {
+        assert tokens[i].kind == TOK_COMMAND
+        assert tokens[i].len == 2
+    }
+
+    let br = scan("\\\\{")
+    assert br.len() == 2
+    assert br[0].kind == TOK_COMMAND
+    assert br[0].len == 2
+    assert br[1].kind == TOK_OPEN
+    assert br[1].column == 3
+}
+
+test "scan command stops at non-letter and handles trailing backslash" {
+    let starred = scan("\\section*\\alpha1")
+    assert starred.len() == 4
+    assert starred[0].kind == TOK_COMMAND
+    assert starred[0].len == 8
+    assert starred[1].kind == TOK_TEXT
+    assert starred[2].kind == TOK_COMMAND
+    assert starred[2].len == 6
+    assert starred[3].kind == TOK_TEXT
+
+    let lone = scan("\\")
+    assert lone.len() == 1
+    assert lone[0].kind == TOK_COMMAND
+    assert lone[0].len == 1
+}
+
+test "scan escaped newline updates line and column" {
+    let lf = scan("\\\na")
+    assert lf.len() == 2
+    assert lf[0].kind == TOK_COMMAND
+    assert lf[0].len == 2
+    assert lf[1].line == 2
+    assert lf[1].column == 1
+
+    let crlf = scan("\\\r\na")
+    assert crlf.len() == 2
+    assert crlf[0].kind == TOK_COMMAND
+    assert crlf[0].len == 3
+    assert crlf[1].line == 2
+    assert crlf[1].column == 1
+}
+
+test "scan skips comments and preserves escaped percent" {
+    let commented = scan("a% { $$ \\section\n\\subsection{x}")
+    assert commented.len() == 6
+    assert commented[0].kind == TOK_TEXT
+    assert commented[1].kind == TOK_NEWLINE
+    assert commented[2].kind == TOK_COMMAND
+    assert commented[2].line == 2
+    assert commented[2].column == 1
+    assert commented[2].len == 11
+    assert commented[3].kind == TOK_OPEN
+    assert commented[5].kind == TOK_CLOSE
+
+    let escaped = scan("\\%a")
+    assert escaped.len() == 2
+    assert escaped[0].kind == TOK_COMMAND
+    assert escaped[0].len == 2
+    assert escaped[1].kind == TOK_TEXT
+
+    let eof_comment = scan("x% trailing comment")
+    assert eof_comment.len() == 1
+    assert eof_comment[0].kind == TOK_TEXT
+}
+
+test "scan keeps multi-byte utf8 characters intact" {
+    let word = scan("café")
+    assert word.len() == 4
+    assert word[3].kind == TOK_TEXT
+    assert word[3].start == 3
+    assert word[3].len == 2
+    assert word[3].column == 4
+
+    let cmd = scan("\\é")
+    assert cmd.len() == 1
+    assert cmd[0].kind == TOK_COMMAND
+    assert cmd[0].start == 0
+    assert cmd[0].len == 3
+    assert cmd[0].column == 1
+}

@@ -1,0 +1,19 @@
+\documentclass[11pt]{article}
+\usepackage{hyperref}
+
+\begin{document}
+
+\section{Overview}\label{sec:overview}
+
+Single citation~\cite{lamport1994}, annotated citation~\cite[p.~12]{knuth1984}, and multi-citation~\cite{knuth1984,lamport1994}.
+
+External link: \href{https://example.org/bloodtex}{BloodTex Docs}.
+Raw URL: \url{https://example.org/spec}.
+Internal link: \hyperref[sec:overview]{back to Overview}.
+
+\begin{thebibliography}{9}
+  \bibitem{knuth1984} Donald E. Knuth. \textit{The \TeX book}. Addison-Wesley, 1984.
+  \bibitem{lamport1994} Leslie Lamport. \textit{\LaTeX: A Document Preparation System}. Addison-Wesley, 1994.
+\end{thebibliography}
+
+\end{document}

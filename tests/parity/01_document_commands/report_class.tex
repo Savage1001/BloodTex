@@ -1,0 +1,34 @@
+\documentclass[11pt,twoside,openright]{report}
+
+\title{Report Class Parity Test}
+\author{BloodTex Corpus}
+\date{2026}
+
+\begin{document}
+
+\pagenumbering{roman}
+\pagestyle{empty}
+\maketitle
+
+\pagestyle{plain}
+\tableofcontents
+\listoffigures
+\listoftables
+
+\chapter*{Preface}
+Unnumbered preface in roman-numbered front matter.
+
+\clearpage
+\pagenumbering{arabic}
+\setcounter{page}{1}
+
+\chapter{First Chapter}
+Main body content with arabic page numbering.
+
+\section{Background}
+Section inside the first chapter.
+
+\chapter{Second Chapter}
+Second chapter confirming chapter counter increments.
+
+\end{document}

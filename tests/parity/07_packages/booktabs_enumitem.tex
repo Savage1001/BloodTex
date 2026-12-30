@@ -1,0 +1,29 @@
+\documentclass[11pt]{article}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{multirow}
+
+\begin{document}
+
+\begin{tabular}{lcc}
+\toprule
+Group & Metric A & Metric B \\
+\cmidrule(lr){2-3}
+\multirow{2}{*}{Core} & 10 & 20 \\
+ & 30 & 40 \\
+\midrule
+Total & 40 & 60 \\
+\bottomrule
+\end{tabular}
+
+\begin{enumerate}[label=(\roman*), leftmargin=2em, itemsep=2pt]
+  \item First roman item
+  \item Second roman item
+\end{enumerate}
+
+\begin{itemize}[noitemsep]
+  \item Compact bullet one
+  \item Compact bullet two
+\end{itemize}
+
+\end{document}

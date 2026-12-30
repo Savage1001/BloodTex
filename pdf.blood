@@ -1,0 +1,877 @@
+namespace bloodtex
+
+priv fn push_pdf_escaped_bytes_from(mut out: std.bytes.Bytes, src: [u8], start: u64) {
+    let n = src.len()
+    if start >= n {
+        return
+    }
+    let i = start
+    let _ = out.write_spare((n - i) * 4, |mut w: std.bytes.SpareWriter| {
+        while i < n {
+            let b = src[i]
+            if b >= 128 {
+                w.push('\\')
+                w.push('0' + (b >> 6))
+                w.push('0' + ((b >> 3) & 7))
+                w.push('0' + (b & 7))
+                i += 1
+            } else if b == '(' {
+                w.push('\\')
+                w.push('(')
+                i += 1
+            } else if b == ')' {
+                w.push('\\')
+                w.push(')')
+                i += 1
+            } else if b == '\\' {
+                w.push('\\')
+                w.push('\\')
+                i += 1
+            } else if b == '\r' {
+                w.push('\\')
+                w.push('r')
+                i += 1
+            } else if b == '\n' {
+                w.push('\\')
+                w.push('n')
+                i += 1
+            } else if b == '\t' {
+                w.push('\\')
+                w.push('t')
+                i += 1
+            } else if b < 32 || b == 127 {
+                w.push('\\')
+                w.push('0' + (b >> 6))
+                w.push('0' + ((b >> 3) & 7))
+                w.push('0' + (b & 7))
+                i += 1
+            } else {
+                let run_start = i
+                i += 1
+                while i < n {
+                    let nb = src[i]
+                    if nb < 32 || nb > 126 || nb == '\\' || nb == '(' || nb == ')' {
+                        break
+                    }
+                    i += 1
+                }
+                w.push_bytes(src[run_start..i])
+            }
+        }
+    })
+}
+
+/// Escape raw bytes for a PDF literal string inside parentheses `(...)`.
+priv fn push_pdf_escaped_bytes(mut out: std.bytes.Bytes, src: [u8]) {
+    let n = src.len()
+    if n == 0 {
+        return
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = src[i]
+        if b < 32 || b > 126 || b == '\\' || b == '(' || b == ')' {
+            break
+        }
+        i += 1
+    }
+    if i == n {
+        out.push_bytes(src)
+        return
+    }
+    if i > 0 {
+        out.push_bytes(src[0..i])
+    }
+    push_pdf_escaped_bytes_from(mut out, src, i)
+}
+
+/// Escape bytes of a UTF-8 string for a PDF literal string inside parentheses `(...)`.
+priv fn push_pdf_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    let src: [u8] = s
+    push_pdf_escaped_bytes(mut out, src)
+}
+
+/// Return the ASCII-safe PDF literal-string representation of `s` (without outer parentheses).
+pub fn escape_pdf_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    push_pdf_escaped_str(mut out, s)
+    out.into_str_lossy()
+}
+
+priv fn push_padded_10(mut out: std.bytes.Bytes, value: u64) {
+    let zeros = b"000000000"
+    let pad: u64 = if value < 10 { 9 }
+        else if value < 100 { 8 }
+        else if value < 1000 { 7 }
+        else if value < 10000 { 6 }
+        else if value < 100000 { 5 }
+        else if value < 1000000 { 4 }
+        else if value < 10000000 { 3 }
+        else if value < 100000000 { 2 }
+        else if value < 1000000000 { 1 }
+        else { 0 }
+    if pad > 0 {
+        out.push_bytes(zeros[0..pad])
+    }
+    out.push_u64(value)
+}
+
+priv fn push_obj_header(mut out: std.bytes.Bytes, mut offsets: Vec<u64>, obj_id: u64) {
+    offsets.push(out.len())
+    out.push_u64(obj_id)
+    out.push_str(" 0 obj\n")
+}
+
+priv fn push_pdf_y_small(mut stream: std.bytes.Bytes, y: u64) {
+    if y < 1000 && y >= 100 {
+        let d0 = y / 100
+        let rem = y - d0 * 100
+        let d1 = rem / 10
+        let d2 = rem - d1 * 10
+        let buf: [u8; 3] = ['0' + d0.to_u8(), '0' + d1.to_u8(), '0' + d2.to_u8()]
+        stream.push_bytes(buf[0..3])
+    } else if y < 100 && y >= 10 {
+        let d0 = y / 10
+        let d1 = y - d0 * 10
+        let buf: [u8; 2] = ['0' + d0.to_u8(), '0' + d1.to_u8()]
+        stream.push_bytes(buf[0..2])
+    } else {
+        stream.push_u64(y)
+    }
+}
+
+priv fn push_pdf_line_header(mut stream: std.bytes.Bytes, font_id: u64, font_size: u64, x: u64, y: u64) {
+    if x == MARGIN_LEFT && y >= 100 && y < 1000 {
+        let d0 = y / 100
+        let rem = y - d0 * 100
+        let d1 = rem / 10
+        let d2 = rem - d1 * 10
+        let c0 = '0' + d0.to_u8()
+        let c1 = '0' + d1.to_u8()
+        let c2 = '0' + d2.to_u8()
+        if font_id == FONT_BODY && font_size == BODY_FONT_SIZE {
+            let hdr: [u8; 30] = [
+                '/', 'F', '1', ' ', '1', '1', ' ', 'T', 'f', '\n',
+                '1', ' ', '0', ' ', '0', ' ', '1', ' ', '7', '2', ' ',
+                c0, c1, c2, ' ', 'T', 'm', '\n', '(', '\0',
+            ]
+            stream.push_bytes(hdr[0..29])
+            return
+        }
+        if font_id == FONT_BOLD && font_size == SECTION_FONT_SIZE {
+            let hdr: [u8; 30] = [
+                '/', 'F', '2', ' ', '1', '6', ' ', 'T', 'f', '\n',
+                '1', ' ', '0', ' ', '0', ' ', '1', ' ', '7', '2', ' ',
+                c0, c1, c2, ' ', 'T', 'm', '\n', '(', '\0',
+            ]
+            stream.push_bytes(hdr[0..29])
+            return
+        }
+        if font_id == FONT_BOLD && font_size == SUBSECTION_FONT_SIZE {
+            let hdr: [u8; 30] = [
+                '/', 'F', '2', ' ', '1', '3', ' ', 'T', 'f', '\n',
+                '1', ' ', '0', ' ', '0', ' ', '1', ' ', '7', '2', ' ',
+                c0, c1, c2, ' ', 'T', 'm', '\n', '(', '\0',
+            ]
+            stream.push_bytes(hdr[0..29])
+            return
+        }
+    }
+    if x == MARGIN_LEFT {
+        if font_id == FONT_BODY && font_size == BODY_FONT_SIZE {
+            stream.push_str("/F1 11 Tf\n1 0 0 1 72 ")
+            push_pdf_y_small(mut stream, y)
+            stream.push_str(" Tm\n(")
+            return
+        }
+        if font_id == FONT_BOLD && font_size == SECTION_FONT_SIZE {
+            stream.push_str("/F2 16 Tf\n1 0 0 1 72 ")
+            push_pdf_y_small(mut stream, y)
+            stream.push_str(" Tm\n(")
+            return
+        }
+        if font_id == FONT_BOLD && font_size == SUBSECTION_FONT_SIZE {
+            stream.push_str("/F2 13 Tf\n1 0 0 1 72 ")
+            push_pdf_y_small(mut stream, y)
+            stream.push_str(" Tm\n(")
+            return
+        }
+    }
+    if font_id == FONT_BOLD {
+        stream.push_str("/F2 ")
+    } else {
+        stream.push_str("/F1 ")
+    }
+    stream.push_u64(font_size)
+    stream.push_str(" Tf\n1 0 0 1 ")
+    stream.push_u64(x)
+    stream.push_byte(' ')
+    push_pdf_y_small(mut stream, y)
+    stream.push_str(" Tm\n(")
+}
+
+/// Start positions returned when opening a direct-to-output PDF content stream object.
+@derive(Copy, Eq)
+pub struct PdfStreamStart {
+    pub len_pos: u64,
+    pub stream_start: u64,
+}
+
+/// Begin a page content stream object directly in `out` with a 10-byte patchable `/Length` slot.
+pub fn push_pdf_content_start(
+    mut out: std.bytes.Bytes,
+    mut offsets: Vec<u64>,
+    content_id: u64,
+) -> PdfStreamStart {
+    push_obj_header(mut out, mut offsets, content_id)
+    out.push_str("<< /Length ")
+    let len_pos = out.len()
+    out.push_str("          >>\nstream\n")
+    let stream_start = out.len()
+    out.push_str("BT\n")
+    PdfStreamStart { len_pos, stream_start }
+}
+
+priv fn patch_pdf_length_10(mut out: std.bytes.Bytes, len_pos: u64, value: u64) {
+    if value == 0 {
+        out.set(len_pos + 9, '0')
+        return
+    }
+    let v = value
+    let pos = len_pos + 10
+    while v > 0 && pos > len_pos {
+        pos -= 1
+        let d = v % 10
+        v /= 10
+        out.set(pos, '0' + d.to_u8())
+    }
+}
+
+/// Finish an open direct-to-output page content stream, patch `/Length`, and emit its `/Page` dict.
+pub fn finish_pdf_content_and_page(
+    mut out: std.bytes.Bytes,
+    mut offsets: Vec<u64>,
+    page_idx: u64,
+    page_width: u64,
+    page_height: u64,
+    len_pos: u64,
+    stream_start: u64,
+) {
+    out.push_str("ET\n")
+    let stream_len = out.len() - stream_start
+    patch_pdf_length_10(mut out, len_pos, stream_len)
+    out.push_str("\nendstream\nendobj\n")
+
+    let content_id = 5 + page_idx * 2
+    let page_id = 6 + page_idx * 2
+    push_obj_header(mut out, mut offsets, page_id)
+    out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
+    out.push_u64(page_width)
+    out.push_byte(' ')
+    out.push_u64(page_height)
+    out.push_str("] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ")
+    out.push_u64(content_id)
+    out.push_str(" 0 R >>\nendobj\n")
+}
+
+/// Append a PDF font selection command (`Tf`) for `(font_id, font_size)`.
+pub fn push_pdf_font_cmd(mut stream: std.bytes.Bytes, font_id: u64, font_size: u64) {
+    if font_id == FONT_BODY && font_size == BODY_FONT_SIZE {
+        stream.push_str("/F1 11 Tf\n")
+        return
+    }
+    if font_id == FONT_BOLD && font_size == SECTION_FONT_SIZE {
+        stream.push_str("/F2 16 Tf\n")
+        return
+    }
+    if font_id == FONT_BOLD && font_size == SUBSECTION_FONT_SIZE {
+        stream.push_str("/F2 13 Tf\n")
+        return
+    }
+    if font_id == FONT_BOLD {
+        stream.push_str("/F2 ")
+    } else {
+        stream.push_str("/F1 ")
+    }
+    stream.push_u64(font_size)
+    stream.push_str(" Tf\n")
+}
+
+/// Append `1 0 0 1 x y Tm\n` using the small 2-3 digit formatter for `y`.
+pub fn push_pdf_tm_cmd(mut stream: std.bytes.Bytes, x: u64, y: u64) {
+    if x == MARGIN_LEFT {
+        stream.push_str("1 0 0 1 72 ")
+    } else {
+        stream.push_str("1 0 0 1 ")
+        stream.push_u64(x)
+        stream.push_byte(' ')
+    }
+    push_pdf_y_small(mut stream, y)
+    stream.push_str(" Tm\n")
+}
+
+/// Append `0 -dy Td\n` for a downward relative line step.
+pub fn push_pdf_td_down(mut stream: std.bytes.Bytes, dy: u64) {
+    if dy == 21 {
+        stream.push_str("0 -21 Td\n")
+        return
+    }
+    if dy == 15 {
+        stream.push_str("0 -15 Td\n")
+        return
+    }
+    stream.push_str("0 -")
+    push_pdf_y_small(mut stream, dy)
+    stream.push_str(" Td\n")
+}
+
+/// Append `(<escaped text>) Tj\n` to a PDF content stream without repeating `Tf`/`Tm`.
+pub fn push_pdf_text_show_bytes(mut stream: std.bytes.Bytes, text: [u8]) {
+    let n = text.len()
+    let has_esc = false
+    let k: u64 = 0
+    if n >= 32 {
+        let v_bs = std.simd.u8x32.splat('\\')
+        let v_lp = std.simd.u8x32.splat('(')
+        let v_rp = std.simd.u8x32.splat(')')
+        while k + 32 <= n {
+            let v = std.simd.u8x32.load_slice(text, k)
+            let printable = std.simd.u8x32.in_range(v, 32, 126)
+            let bad = !printable | (v == v_bs) | (v == v_lp) | (v == v_rp)
+            if std.simd.boolx32.bitmask(bad) != 0 {
+                break
+            }
+            k += 32
+        }
+    }
+    while k < n {
+        let b = text[k]
+        if b < 32 || b > 126 || b == '\\' || b == '(' || b == ')' {
+            has_esc = true
+            break
+        }
+        k += 1
+    }
+    stream.push_byte('(')
+    if !has_esc {
+        stream.push_bytes(text)
+    } else {
+        if k > 0 {
+            stream.push_bytes(text[0..k])
+        }
+        push_pdf_escaped_bytes_from(mut stream, text, k)
+    }
+    stream.push_str(") Tj\n")
+}
+
+/// Append `(<text>) Tj\n` when `text` is already proven free of PDF-escaped bytes.
+pub fn push_pdf_text_show_clean(mut stream: std.bytes.Bytes, text: [u8]) {
+    stream.push_byte('(')
+    stream.push_bytes(text)
+    stream.push_str(") Tj\n")
+}
+
+/// Append `T*\n(<text>) Tj\n` when `text` is already proven free of PDF-escaped bytes.
+pub fn push_pdf_tstar_show_clean(mut stream: std.bytes.Bytes, text: [u8]) {
+    stream.push_str("T*\n(")
+    stream.push_bytes(text)
+    stream.push_str(") Tj\n")
+}
+
+/// Append `(<escaped>) Tj\n` when the first byte needing escaping is already known.
+pub fn push_pdf_text_show_from(mut stream: std.bytes.Bytes, text: [u8], first_esc: u64) {
+    stream.push_byte('(')
+    if first_esc > 0 {
+        stream.push_bytes(text[0..first_esc])
+    }
+    push_pdf_escaped_bytes_from(mut stream, text, first_esc)
+    stream.push_str(") Tj\n")
+}
+
+/// Append `T*\n(<escaped>) Tj\n` when the first byte needing escaping is already known.
+pub fn push_pdf_tstar_show_from(mut stream: std.bytes.Bytes, text: [u8], first_esc: u64) {
+    stream.push_str("T*\n(")
+    if first_esc > 0 {
+        stream.push_bytes(text[0..first_esc])
+    }
+    push_pdf_escaped_bytes_from(mut stream, text, first_esc)
+    stream.push_str(") Tj\n")
+}
+
+/// Append one PDF text drawing command using raw UTF-8 line bytes without allocating a `str`.
+pub fn push_pdf_line_bytes(
+    mut stream: std.bytes.Bytes,
+    font_id: u64,
+    font_size: u64,
+    x: u64,
+    y: u64,
+    text: [u8],
+) {
+    let n = text.len()
+    let has_esc = false
+    let k: u64 = 0
+    if n >= 32 {
+        let v_bs = std.simd.u8x32.splat('\\')
+        let v_lp = std.simd.u8x32.splat('(')
+        let v_rp = std.simd.u8x32.splat(')')
+        while k + 32 <= n {
+            let v = std.simd.u8x32.load_slice(text, k)
+            let printable = std.simd.u8x32.in_range(v, 32, 126)
+            let bad = !printable | (v == v_bs) | (v == v_lp) | (v == v_rp)
+            if std.simd.boolx32.bitmask(bad) != 0 {
+                break
+            }
+            k += 32
+        }
+    }
+    while k < n {
+        let b = text[k]
+        if b < 32 || b > 126 || b == '\\' || b == '(' || b == ')' {
+            has_esc = true
+            break
+        }
+        k += 1
+    }
+    push_pdf_line_header(mut stream, font_id, font_size, x, y)
+    if !has_esc {
+        stream.push_bytes(text)
+    } else {
+        if k > 0 {
+            stream.push_bytes(text[0..k])
+        }
+        push_pdf_escaped_bytes_from(mut stream, text, k)
+    }
+    stream.push_str(") Tj\n")
+}
+
+priv fn push_pdf_line(mut stream: std.bytes.Bytes, line: PositionedLine) {
+    let text: [u8] = line.text
+    push_pdf_line_bytes(mut stream, line.font_id, line.font_size, line.x, line.y, text)
+}
+
+priv fn push_pdf_header(mut out: std.bytes.Bytes) {
+    out.push_str("%PDF-1.4\n%")
+    out.push_byte(226)
+    out.push_byte(227)
+    out.push_byte(207)
+    out.push_byte(211)
+    out.push_byte('\n')
+}
+
+priv fn push_pdf_root_objs(
+    mut out: std.bytes.Bytes,
+    mut offsets: Vec<u64>,
+    page_count: u64,
+    write_at_ids: bool,
+) {
+    if write_at_ids {
+        offsets.push(0)
+        push_obj_header(mut out, mut offsets, 1)
+    } else {
+        offsets[1] = out.len()
+        out.push_str("1 0 obj\n")
+    }
+    out.push_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    if write_at_ids {
+        push_obj_header(mut out, mut offsets, 2)
+    } else {
+        offsets[2] = out.len()
+        out.push_str("2 0 obj\n")
+    }
+    out.push_str("<< /Type /Pages /Kids [")
+    let p: u64 = 0
+    while p < page_count {
+        if p > 0 {
+            out.push_byte(' ')
+        }
+        out.push_u64(6 + p * 2)
+        out.push_str(" 0 R")
+        p += 1
+    }
+    out.push_str("] /Count ")
+    out.push_u64(page_count)
+    out.push_str(" >>\nendobj\n")
+
+    if write_at_ids {
+        push_obj_header(mut out, mut offsets, 3)
+    } else {
+        offsets[3] = out.len()
+        out.push_str("3 0 obj\n")
+    }
+    out.push_str("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n")
+
+    if write_at_ids {
+        push_obj_header(mut out, mut offsets, 4)
+    } else {
+        offsets[4] = out.len()
+        out.push_str("4 0 obj\n")
+    }
+    out.push_str("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n")
+}
+
+priv fn push_pdf_preamble(mut out: std.bytes.Bytes, mut offsets: Vec<u64>, page_count: u64) {
+    push_pdf_header(mut out)
+    push_pdf_root_objs(mut out, mut offsets, page_count, true)
+}
+
+/// Write a completed page's content stream and page dictionary directly into `out`.
+pub fn push_pdf_page_objs(
+    mut out: std.bytes.Bytes,
+    mut offsets: Vec<u64>,
+    page_idx: u64,
+    page_width: u64,
+    page_height: u64,
+    stream_bytes: [u8],
+) {
+    let content_id = 5 + page_idx * 2
+    let page_id = 6 + page_idx * 2
+    push_obj_header(mut out, mut offsets, content_id)
+    out.push_str("<< /Length ")
+    out.push_u64(stream_bytes.len())
+    out.push_str(" >>\nstream\n")
+    out.push_bytes(stream_bytes)
+    out.push_str("\nendstream\nendobj\n")
+
+    push_obj_header(mut out, mut offsets, page_id)
+    out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
+    out.push_u64(page_width)
+    out.push_byte(' ')
+    out.push_u64(page_height)
+    out.push_str("] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ")
+    out.push_u64(content_id)
+    out.push_str(" 0 R >>\nendobj\n")
+}
+
+priv fn push_pdf_trailer(mut out: std.bytes.Bytes, offsets: Vec<u64>) {
+    let xref_offset = out.len()
+    let total_entries = offsets.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(total_entries)
+    out.push_str("\n0000000000 65535 f \n")
+    let obj_idx: u64 = 1
+    while obj_idx < total_entries {
+        push_padded_10(mut out, offsets[obj_idx])
+        out.push_str(" 00000 n \n")
+        obj_idx += 1
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(total_entries)
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref_offset)
+    out.push_str("\n%%EOF\n")
+}
+
+/// Serialize a laid-out document into a PDF 1.4 byte vector.
+pub fn write_pdf(doc: DocumentLayout) -> Vec<u8> {
+    let page_count = if doc.page_count == 0 { 1 } else { doc.page_count }
+    let line_count = doc.lines.len()
+    let sorted_by_page = true
+    let prev_page: u64 = 0
+    let li: u64 = 0
+    while li < line_count {
+        let lp = doc.lines[li].page
+        if lp < prev_page {
+            sorted_by_page = false
+        }
+        prev_page = lp
+        if lp >= page_count {
+            page_count = lp + 1
+        }
+        li += 1
+    }
+
+    // For unsorted caller-supplied layouts, bucket line indices per page in O(N + page_count).
+    let bucket_offsets: Vec<u64> = []
+    let bucket_order: Vec<u64> = []
+    if !sorted_by_page {
+        let counts = Vec.filled<u64>(page_count, 0)
+        let k: u64 = 0
+        while k < line_count {
+            let p = doc.lines[k].page
+            counts[p] = counts[p] + 1
+            k += 1
+        }
+        bucket_offsets = Vec.with_capacity<u64>(page_count + 1)
+        let running: u64 = 0
+        let bp: u64 = 0
+        while bp < page_count {
+            bucket_offsets.push(running)
+            running += counts[bp]
+            bp += 1
+        }
+        bucket_offsets.push(running)
+        let write_pos = Vec.with_capacity<u64>(page_count)
+        let wp: u64 = 0
+        while wp < page_count {
+            write_pos.push(bucket_offsets[wp])
+            wp += 1
+        }
+        bucket_order = Vec.filled<u64>(line_count, 0)
+        k = 0
+        while k < line_count {
+            let p = doc.lines[k].page
+            let slot = write_pos[p]
+            bucket_order[slot] = k
+            write_pos[p] = slot + 1
+            k += 1
+        }
+    }
+
+    let est_bytes = line_count * 108 + page_count * 220 + 512
+    let out = std.bytes.Bytes.with_capacity(est_bytes)
+    let offsets = Vec.with_capacity<u64>(5 + page_count * 2)
+    push_pdf_preamble(mut out, mut offsets, page_count)
+
+    let stream = std.bytes.Bytes.with_capacity(4096)
+    let line_cursor: u64 = 0
+    let page_idx: u64 = 0
+    while page_idx < page_count {
+        stream.clear()
+        let started = false
+        if sorted_by_page {
+            while line_cursor < line_count && doc.lines[line_cursor].page == page_idx {
+                if !started {
+                    stream.push_str("BT\n")
+                    started = true
+                }
+                push_pdf_line(mut stream, doc.lines[line_cursor])
+                line_cursor += 1
+            }
+        } else {
+            let b_start = bucket_offsets[page_idx]
+            let b_end = bucket_offsets[page_idx + 1]
+            let bi = b_start
+            while bi < b_end {
+                if !started {
+                    stream.push_str("BT\n")
+                    started = true
+                }
+                push_pdf_line(mut stream, doc.lines[bucket_order[bi]])
+                bi += 1
+            }
+        }
+        if started {
+            stream.push_str("ET\n")
+        }
+        push_pdf_page_objs(mut out, mut offsets, page_idx, doc.page_width, doc.page_height, stream.view_of())
+        page_idx += 1
+    }
+
+    push_pdf_trailer(mut out, offsets)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn estimate_pdf_bytes(tex: str) -> u64 {
+    let src: [u8] = tex
+    let n = src.len()
+    if n == 0 {
+        return 1024
+    }
+    let sample = if n < 512 { n } else { 512 }
+    let non_ascii: u64 = 0
+    let esc: u64 = 0
+    let i: u64 = 0
+    while i < sample {
+        let b = src[i]
+        if b >= 128 {
+            non_ascii += 1
+        } else if b == '(' || b == ')' || b == '\\' {
+            esc += 1
+        }
+        i += 1
+    }
+    // Non-ASCII bytes expand up to 4x as octal escapes, so size up front to avoid 2x reallocs.
+    if non_ascii * 10 >= sample || esc * 8 >= sample {
+        return n * 3 + n / 2 + 1024
+    }
+    n + n / 2 + 1024
+}
+
+/// Output of the fused single-pass parse, layout, and PDF rendering pipeline.
+pub struct DirectPdfOutput {
+    pub pdf: Vec<u8>,
+    pub token_count: u64,
+    pub block_count: u64,
+}
+
+/// Parse, lay out, and render `tex` directly to a PDF 1.4 byte vector in a single fused pass.
+pub fn parse_and_render(tex: str) -> DirectPdfOutput fails { ParseError } {
+    let src_len = tex.len()
+    let out = std.bytes.Bytes.with_capacity(estimate_pdf_bytes(tex))
+    let offsets = Vec.with_capacity<u64>(5 + src_len / 1024 + 8)
+    offsets.push(0)
+    offsets.push(0)
+    offsets.push(0)
+    offsets.push(0)
+    offsets.push(0)
+    push_pdf_header(mut out)
+    let stats = parse_stream_into_pdf(tex, mut out, mut offsets)?
+    push_pdf_root_objs(mut out, mut offsets, stats.page_count, false)
+    push_pdf_trailer(mut out, offsets)
+    DirectPdfOutput {
+        pdf: std.bytes.Bytes.into_vec(move out),
+        token_count: stats.token_count,
+        block_count: stats.block_count,
+    }
+}
+
+/// Lay out parsed blocks directly into a single PDF 1.4 byte vector with a 4 KiB page buffer.
+pub fn render(tex: str, blocks: Vec<Block>) -> Vec<u8> {
+    let src_len = tex.len()
+    let out = std.bytes.Bytes.with_capacity(estimate_pdf_bytes(tex))
+    let offsets = Vec.with_capacity<u64>(5 + src_len / 1024 + 8)
+    // Reserve slots 0..4; Objects 1..4 are emitted after page objects once page_count is known.
+    offsets.push(0)
+    offsets.push(0)
+    offsets.push(0)
+    offsets.push(0)
+    offsets.push(0)
+    push_pdf_header(mut out)
+    let page_count = layout_stream_into_pdf(tex, blocks, mut out, mut offsets)
+    push_pdf_root_objs(mut out, mut offsets, page_count, false)
+    push_pdf_trailer(mut out, offsets)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn contains_ascii(haystack: [u8], needle_str: str) -> bool {
+    let needle = std.bytes.of_str(needle_str)
+    let pos = std.bytes.find(haystack, 0, haystack.len(), needle.view_of())
+    pos < haystack.len()
+}
+
+test "pdf header and eof markers" {
+    let tex = "Hello BloodTex"
+    let blocks = Vec.new<Block>()
+    blocks.push(Block { kind: BLOCK_PARAGRAPH, start: 0, len: tex.len(), line: 1 })
+    let pdf = render(tex, blocks)
+    let view = pdf.view_of()
+    let header = std.bytes.of_str("%PDF-1.4\n")
+    let eof = std.bytes.of_str("%%EOF\n")
+    assert std.bytes.starts_with(view, header.view_of())
+    assert std.bytes.ends_with(view, eof.view_of())
+    assert contains_ascii(view, "/Type /Catalog")
+    assert contains_ascii(view, "/Type /Pages")
+    assert contains_ascii(view, "/Type /Page")
+    assert contains_ascii(view, "xref\n0 7\n0000000000 65535 f \n")
+    assert contains_ascii(view, "startxref\n")
+    assert contains_ascii(view, "(Hello BloodTex) Tj")
+}
+
+test "pdf empty document is still valid single page" {
+    let pdf = render("", Vec.new<Block>())
+    let view = pdf.view_of()
+    let header = std.bytes.of_str("%PDF-1.4\n")
+    let eof = std.bytes.of_str("%%EOF\n")
+    assert std.bytes.starts_with(view, header.view_of())
+    assert std.bytes.ends_with(view, eof.view_of())
+    assert contains_ascii(view, "/Count 1")
+}
+
+test "pdf text escaping handles specials and control bytes" {
+    assert escape_pdf_text("a(b)c\\d") == "a\\(b\\)c\\\\d"
+    assert escape_pdf_text("l1\nl2\rl3\tl4") == "l1\\nl2\\rl3\\tl4"
+    let ctrl = std.bytes.Bytes.new()
+    ctrl.push_byte(0)
+    ctrl.push_byte(1)
+    ctrl.push_byte(255)
+    let escaped = std.bytes.Bytes.new()
+    push_pdf_escaped_bytes(mut escaped, ctrl.view_of())
+    assert escaped.into_str_lossy() == "\\000\\001\\377"
+}
+
+test "pdf render escapes special characters in stream" {
+    let tex = "fn(x) = a\\b"
+    let blocks = Vec.new<Block>()
+    blocks.push(Block { kind: BLOCK_PARAGRAPH, start: 0, len: tex.len(), line: 1 })
+    let pdf = render(tex, blocks)
+    assert contains_ascii(pdf.view_of(), "(fn\\(x\\) = a\\\\b) Tj")
+}
+
+priv fn parse_decimal_at(src: [u8], start: u64) -> u64 {
+    let i = start
+    let val: u64 = 0
+    while i < src.len() && src[i] >= '0' && src[i] <= '9' {
+        val = val * 10 + (src[i] - '0').to_u64()
+        i += 1
+    }
+    val
+}
+
+priv fn assert_valid_xref_and_offsets(view: [u8], expected_obj_count: u64) {
+    let marker = std.bytes.of_str("startxref\n")
+    let sx_pos = std.bytes.find(view, 0, view.len(), marker.view_of())
+    assert sx_pos < view.len()
+    let xref_off = parse_decimal_at(view, sx_pos + marker.len())
+    let xref_hdr = std.bytes.of_str("xref\n")
+    assert xref_off + xref_hdr.len() <= view.len()
+    assert std.bytes.eq(view[xref_off..xref_off + xref_hdr.len()], xref_hdr.view_of())
+    // Advance past "xref\n0 <N>\n" to entry 0.
+    let line_end = std.bytes.find_byte(view, xref_off + xref_hdr.len(), view.len(), '\n')
+    let entry_pos = line_end + 1
+    // Free entry 0 must be exactly 20 bytes.
+    let free_entry = std.bytes.of_str("0000000000 65535 f \n")
+    assert entry_pos + 20 <= view.len()
+    assert std.bytes.eq(view[entry_pos..entry_pos + 20], free_entry.view_of())
+    entry_pos += 20
+    let obj_id: u64 = 1
+    while obj_id <= expected_obj_count {
+        assert entry_pos + 20 <= view.len()
+        assert view[entry_pos + 19] == '\n'
+        let obj_off = parse_decimal_at(view, entry_pos)
+        let hdr = std.bytes.Bytes.new()
+        hdr.push_u64(obj_id)
+        hdr.push_str(" 0 obj\n")
+        assert obj_off + hdr.len() <= view.len()
+        assert std.bytes.eq(view[obj_off..obj_off + hdr.len()], hdr.view_of())
+        entry_pos += 20
+        obj_id += 1
+    }
+    let trailer = std.bytes.Bytes.new()
+    trailer.push_str("trailer\n<< /Size ")
+    trailer.push_u64(expected_obj_count + 1)
+    trailer.push_str(" /Root 1 0 R >>\n")
+    assert std.bytes.find(view, entry_pos, view.len(), trailer.view_of()) == entry_pos
+}
+
+test "pdf write_pdf expands page count to cover highest line page" {
+    let lines = Vec.new<PositionedLine>()
+    lines.push(PositionedLine {
+        page: 2,
+        x: MARGIN_LEFT,
+        y: 700,
+        font_id: FONT_BODY,
+        font_size: BODY_FONT_SIZE,
+        text: "Page three",
+    })
+    let doc = DocumentLayout {
+        page_width: PAGE_WIDTH,
+        page_height: PAGE_HEIGHT,
+        page_count: 1,
+        lines,
+    }
+    let pdf = write_pdf(doc)
+    let view = pdf.view_of()
+    assert contains_ascii(view, "/Count 3")
+    assert contains_ascii(view, "(Page three) Tj")
+    assert_valid_xref_and_offsets(view, 4 + 3 * 2)
+}
+
+test "pdf xref offsets match every object and multi-page structure" {
+    let text = "Line\n\n"
+    let blocks = Vec.new<Block>()
+    let i: u64 = 0
+    while i < 60 {
+        blocks.push(Block { kind: BLOCK_PARAGRAPH, start: 0, len: text.len(), line: i + 1 })
+        i += 1
+    }
+    let doc = layout_blocks(text, blocks)
+    assert doc.page_count >= 2
+    let expected_objects = 4 + doc.page_count * 2
+    let pdf = write_pdf(doc)
+    let view = pdf.view_of()
+    assert std.bytes.starts_with(view, std.bytes.of_str("%PDF-1.4\n").view_of())
+    assert std.bytes.ends_with(view, std.bytes.of_str("%%EOF\n").view_of())
+    assert contains_ascii(view, "/Kids [6 0 R 8 0 R")
+    assert_valid_xref_and_offsets(view, expected_objects)
+}

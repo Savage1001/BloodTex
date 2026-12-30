@@ -1,0 +1,46 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath}
+
+\begin{document}
+
+\begin{align}
+  f(x) &= (x + 1)^2 \label{eq:align-one} \\
+       &= x^2 + 2x + 1 \nonumber \\
+  g(x) &= \frac{1}{x} \tag{$\ast$}
+\end{align}
+
+\begin{align*}
+  a &= b + c \\
+  d &= e - f
+\end{align*}
+
+\begin{gather}
+  x + y = z \\
+  x - y = w
+\end{gather}
+
+\begin{multline}
+  A + B + C + D \\
+  + E + F + G
+\end{multline}
+
+\begin{equation}
+  \begin{split}
+    S &= 1 + 2 + \cdots + n \\
+      &= \frac{n(n+1)}{2}
+  \end{split}
+\end{equation}
+
+Matrices and cases:
+\[
+  \begin{matrix} a & b \\ c & d \end{matrix}\quad
+  \begin{pmatrix} 1 & 0 \\ 0 & 1 \end{pmatrix}\quad
+  \begin{bmatrix} 1 & 2 \\ 3 & 4 \end{bmatrix}\quad
+  \begin{vmatrix} a & b \\ c & d \end{vmatrix}\quad
+  \begin{Vmatrix} x \\ y \end{Vmatrix}\quad
+  \begin{cases} 1 & x > 0 \\ 0 & x \leq 0 \end{cases}
+\]
+
+Ellipses: $1, 2, \dots, n$, $\vdots$, $\ddots$, tight spacing $a\!b\,c\quad d\qquad e$.
+
+\end{document}

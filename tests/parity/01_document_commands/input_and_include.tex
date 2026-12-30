@@ -1,0 +1,24 @@
+\documentclass[11pt]{article}
+
+\newcommand{\greet}[2][Hello]{#1, #2!}
+\providecommand{\fallbacktag}{PROVIDED}
+\newcommand{\tempword}{OLD}
+\renewcommand{\tempword}{NEW}
+
+\newenvironment{noteenv}{\par\noindent\textbf{Note:} }{\par}
+
+\begin{document}
+
+Default optional argument: \greet{World}.
+Explicit optional argument: \greet[Welcome]{Compiler}.
+Provided macro: \fallbacktag.
+Renewed macro: \tempword.
+
+\input{included_fragment}
+\input{included_fragment.tex}
+
+\begin{noteenv}
+Inside a user-defined environment.
+\end{noteenv}
+
+\end{document}

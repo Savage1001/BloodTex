@@ -1,0 +1,1748 @@
+namespace bloodtex
+
+pub const PKG_ERR_NOT_FOUND: u64 = 1
+pub const PKG_ERR_INVALID_NAME: u64 = 2
+pub const PKG_ERR_IO: u64 = 3
+pub const PKG_ERR_MALFORMED_UTF8: u64 = 4
+pub const PKG_ERR_SYNTAX: u64 = 5
+pub const PKG_ERR_CYCLE: u64 = 6
+pub const PKG_ERR_OPTION_CLASH: u64 = 7
+
+pub const PKG_ORIGIN_BUILTIN: u64 = 0
+pub const PKG_ORIGIN_LOCAL_STY: u64 = 1
+
+priv const PKG_DEFAULT_MAX_DEPTH: u64 = 16
+
+pub struct PkgError {
+    pub kind: u64,
+    pub package_name: str,
+    pub line: u64,
+    pub column: u64,
+    pub message: str,
+}
+
+pub struct PkgOption {
+    pub key: str,
+    pub value: str,
+    pub has_value: bool,
+}
+
+pub struct PkgEntry {
+    pub name: str,
+    pub origin: u64,
+    pub options_raw: str,
+    pub version_info: str,
+    pub source_path: str,
+    pub line: u64,
+    pub column: u64,
+}
+
+pub struct PkgMacro {
+    pub name: str,
+    pub arg_count: u64,
+    pub has_default: bool,
+    pub default_arg: str,
+    pub body: str,
+    pub owner: str,
+}
+
+pub struct PkgEnvironment {
+    pub name: str,
+    pub arg_count: u64,
+    pub has_default: bool,
+    pub default_arg: str,
+    pub begin_body: str,
+    pub end_body: str,
+    pub owner: str,
+}
+
+pub struct PkgFlag {
+    pub name: str,
+    pub value: bool,
+}
+
+pub struct PkgDeclaredOption {
+    pub owner: str,
+    pub option_name: str,
+    pub is_default: bool,
+    pub body: str,
+}
+
+pub struct PkgPassedOption {
+    pub package_name: str,
+    pub options_raw: str,
+}
+
+pub struct PkgColorDef {
+    pub name: str,
+    pub model: str,
+    pub spec: str,
+}
+
+pub struct PkgRegistry {
+    pub search_dirs: Vec<str>,
+    pub packages: Vec<PkgEntry>,
+    pub active_stack: Vec<str>,
+    pub macros: Vec<PkgMacro>,
+    pub environments: Vec<PkgEnvironment>,
+    pub flags: Vec<PkgFlag>,
+    pub declared_options: Vec<PkgDeclaredOption>,
+    pub passed_options: Vec<PkgPassedOption>,
+    pub colors: Vec<PkgColorDef>,
+    pub commands: Vec<str>,
+    pub known_envs: Vec<str>,
+    pub warnings: Vec<str>,
+    pub tex_format: str,
+    pub max_depth: u64,
+}
+
+@derive(Copy, Eq)
+priv struct PkgCursor {
+    pos: u64,
+    line: u64,
+    column: u64,
+}
+
+priv struct PkgCmdSpec {
+    name: str,
+    arg_count: u64,
+    has_default: bool,
+    default_arg: str,
+}
+
+priv struct PkgOptArg {
+    found: bool,
+    text: str,
+}
+
+priv struct PkgReadOutcome {
+    status: u64,
+    text: str,
+}
+
+priv struct PkgResolvedSty {
+    path: str,
+    source: str,
+}
+
+@derive(Copy, Eq)
+priv struct PkgIfSpan {
+    found: bool,
+    then_end: u64,
+    else_start: u64,
+    fi_end: u64,
+}
+
+priv fn pkg_trim(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0
+    while lo < n && uni_is_ascii_ws(s.byte(lo)) {
+        lo += 1
+    }
+    let hi = n
+    while hi > lo && uni_is_ascii_ws(s.byte(hi - 1)) {
+        hi -= 1
+    }
+    if lo >= hi {
+        return ""
+    }
+    s[lo..hi].clone()
+}
+
+priv fn pkg_is_cmd_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '@'
+}
+
+priv fn pkg_is_path_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn pkg_has_str(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn pkg_push_unique(mut items: Vec<str>, value: str) {
+    if !pkg_has_str(items, value) {
+        items.push(value.clone())
+    }
+}
+
+priv fn pkg_strip_leading_backslash(name: str) -> str {
+    if name.len() > 0 && name.byte(0) == '\\' {
+        name[1..name.len()].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn pkg_strip_sty_suffix(name: str) -> str {
+    let n = name.len()
+    if n > 4 && name[n - 4..n] == ".sty" {
+        name[0..n - 4].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn pkg_normalize_name(raw: str) -> str {
+    pkg_strip_sty_suffix(pkg_trim(raw))
+}
+
+priv fn pkg_is_valid_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || name == "." || name == ".." {
+        return false
+    }
+    if pkg_is_path_sep(name.byte(0)) {
+        return false
+    }
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if b < 32 || b == 127 { return false }
+        if b == ':' || b == '*' || b == '?' || b == '<' || b == '>' || b == '|' || b == '"' {
+            return false
+        }
+        if pkg_is_path_sep(b) {
+            if i > seg_start && name[seg_start..i] == ".." {
+                return false
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    if n > seg_start && name[seg_start..n] == ".." {
+        return false
+    }
+    true
+}
+
+priv fn pkg_join_sty_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d = pkg_trim(dir)
+    if d.len() > 0 && d != "." {
+        out.push_str(d)
+        if !pkg_is_path_sep(d.byte(d.len() - 1)) {
+            out.push_byte('/')
+        }
+    }
+    out.push_str(name)
+    let n = name.len()
+    if !(n > 4 && name[n - 4..n] == ".sty") {
+        out.push_str(".sty")
+    }
+    out.into_str_lossy()
+}
+
+priv fn pkg_make_error(kind: u64, pkg_name: str, line: u64, column: u64, msg: str) -> PkgError {
+    PkgError {
+        kind,
+        package_name: pkg_name.clone(),
+        line,
+        column,
+        message: msg.clone(),
+    }
+}
+
+priv fn pkg_concat3(a: str, b: str, c: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(a)
+    out.push_str(b)
+    out.push_str(c)
+    out.into_str_lossy()
+}
+
+priv fn pkg_merge_options(base_opts: str, extra_opts: str) -> str {
+    let a = pkg_trim(base_opts)
+    let b = pkg_trim(extra_opts)
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    pkg_concat3(a, ",", b)
+}
+
+priv fn pkg_parse_u64_strict(s: str) -> u64 {
+    let t = pkg_trim(s)
+    if t.is_empty() {
+        return 0
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return 0
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    val
+}
+
+priv fn pkg_ends_with(s: str, suffix: str) -> bool {
+    let sn = s.len()
+    let fn_len = suffix.len()
+    if fn_len > sn {
+        return false
+    }
+    s[sn - fn_len..sn] == suffix
+}
+
+/// Create an empty package registry searching the current directory.
+pub fn pkg_registry_new() -> PkgRegistry {
+    let dirs: Vec<str> = []
+    dirs.push(".")
+    PkgRegistry {
+        search_dirs: dirs,
+        packages: [],
+        active_stack: [],
+        macros: [],
+        environments: [],
+        flags: [],
+        declared_options: [],
+        passed_options: [],
+        colors: [],
+        commands: [],
+        known_envs: [],
+        warnings: [],
+        tex_format: "",
+        max_depth: PKG_DEFAULT_MAX_DEPTH,
+    }
+}
+
+/// Create a package registry searching `base_dir` before the current directory.
+pub fn pkg_registry_with_dir(base_dir: str) -> PkgRegistry {
+    let reg = pkg_registry_new()
+    let d = pkg_trim(base_dir)
+    if !d.is_empty() && d != "." {
+        let dirs: Vec<str> = []
+        dirs.push(d)
+        dirs.push(".")
+        reg.search_dirs = dirs
+    }
+    reg
+}
+
+/// Append a directory to the package search path if not already registered.
+pub fn pkg_add_search_dir(mut reg: PkgRegistry, dir: str) {
+    let d = pkg_trim(dir)
+    if d.is_empty() {
+        return
+    }
+    pkg_push_unique(mut reg.search_dirs, d)
+}
+
+/// Return true when `name` is a built-in LaTeX package supported by BloodTex.
+pub fn pkg_is_builtin(name: str) -> bool {
+    let n = pkg_normalize_name(name)
+    if n.is_empty() { return false }
+    let c0 = n.byte(0)
+    if c0 == 'a' { return n == "amsmath" || n == "amssymb" || n == "amsthm" || n == "array" }
+    if c0 == 'b' { return n == "booktabs" || n == "babel" || n == "bm" }
+    if c0 == 'c' { return n == "color" || n == "caption" || n == "calc" || n == "cite" }
+    if c0 == 'e' { return n == "enumitem" || n == "etoolbox" }
+    if c0 == 'f' { return n == "fancyhdr" || n == "fontenc" || n == "float" }
+    if c0 == 'g' { return n == "geometry" || n == "graphicx" || n == "graphics" }
+    if c0 == 'h' { return n == "hyperref" }
+    if c0 == 'i' { return n == "inputenc" || n == "ifthen" }
+    if c0 == 'l' { return n == "listings" || n == "lmodern" || n == "longtable" || n == "latexsym" }
+    if c0 == 'm' { return n == "multirow" || n == "mathtools" || n == "microtype" }
+    if c0 == 'n' { return n == "natbib" }
+    if c0 == 'p' { return n == "parskip" }
+    if c0 == 's' { return n == "subcaption" || n == "setspace" }
+    if c0 == 't' { return n == "tabularx" || n == "textcomp" }
+    if c0 == 'u' { return n == "url" }
+    if c0 == 'v' { return n == "verbatim" }
+    if c0 == 'x' { return n == "xcolor" || n == "xspace" }
+    false
+}
+
+/// Return the entry index for `name` in `reg`, or `reg.packages.len()` if not loaded.
+pub fn pkg_entry_index(reg: PkgRegistry, name: str) -> u64 {
+    let target = pkg_normalize_name(name)
+    let i: u64 = 0
+    while i < reg.packages.len() {
+        if reg.packages[i].name == target {
+            return i
+        }
+        i += 1
+    }
+    reg.packages.len()
+}
+
+/// Return true when package `name` has already been loaded into `reg`.
+pub fn pkg_is_loaded(reg: PkgRegistry, name: str) -> bool {
+    pkg_entry_index(reg, name) < reg.packages.len()
+}
+
+/// Split a comma-separated list of package names (e.g. `geometry, fancyhdr`) and trim each entry.
+pub fn pkg_split_names(names_raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = names_raw.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if names_raw.byte(i) == ',' {
+            let part = pkg_trim(names_raw[start..i])
+            if !part.is_empty() {
+                out.push(part)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start <= n {
+        let tail = pkg_trim(names_raw[start..n])
+        if !tail.is_empty() {
+            out.push(tail)
+        }
+    }
+    out
+}
+
+/// Parse comma-separated package options (`key` or `key=value`), respecting nested `{...}` braces.
+pub fn pkg_parse_options(options_raw: str) -> Vec<PkgOption> {
+    let out: Vec<PkgOption> = []
+    let n = options_raw.len()
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        let at_split = i == n || (depth == 0 && options_raw.byte(i) == ',')
+        if at_split {
+            let item = pkg_trim(options_raw[start..i])
+            if !item.is_empty() {
+                let eq_pos: u64 = item.len()
+                let bd: u64 = 0
+                let k: u64 = 0
+                while k < item.len() {
+                    let ch = item.byte(k)
+                    if ch == '{' {
+                        bd += 1
+                    } else if ch == '}' && bd > 0 {
+                        bd -= 1
+                    } else if ch == '=' && bd == 0 {
+                        eq_pos = k
+                        break
+                    }
+                    k += 1
+                }
+                if eq_pos < item.len() {
+                    let key = pkg_trim(item[0..eq_pos])
+                    let val = pkg_trim(item[eq_pos + 1..item.len()])
+                    if val.len() >= 2 && val.byte(0) == '{' && val.byte(val.len() - 1) == '}' {
+                        val = val[1..val.len() - 1].clone()
+                    }
+                    out.push(PkgOption { key, value: val, has_value: true })
+                } else {
+                    out.push(PkgOption { key: item, value: "", has_value: false })
+                }
+            }
+            start = i + 1
+        } else {
+            let ch = options_raw.byte(i)
+            if ch == '{' {
+                depth += 1
+            } else if ch == '}' && depth > 0 {
+                depth -= 1
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Return true when `key` appears in `options_raw`.
+pub fn pkg_has_option(options_raw: str, key: str) -> bool {
+    let opts = pkg_parse_options(options_raw)
+    let target = pkg_trim(key)
+    let i: u64 = 0
+    while i < opts.len() {
+        if opts[i].key == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Return the value associated with `key` in `options_raw`, or empty when absent or valueless.
+pub fn pkg_get_option(options_raw: str, key: str) -> str {
+    let opts = pkg_parse_options(options_raw)
+    let target = pkg_trim(key)
+    let i: u64 = opts.len()
+    while i > 0 {
+        i -= 1
+        if opts[i].key == target && opts[i].has_value {
+            return opts[i].value.clone()
+        }
+    }
+    ""
+}
+
+/// Queue pending options for `package_name` (equivalent to `\PassOptionsToPackage`).
+pub fn pkg_pass_options(mut reg: PkgRegistry, package_name: str, options_raw: str) {
+    let target = pkg_normalize_name(package_name)
+    let opts = pkg_trim(options_raw)
+    if target.is_empty() || opts.is_empty() {
+        return
+    }
+    reg.passed_options.push(PkgPassedOption { package_name: target, options_raw: opts })
+}
+
+priv fn pkg_collect_passed_options(reg: PkgRegistry, package_name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < reg.passed_options.len() {
+        if reg.passed_options[i].package_name == package_name {
+            let part = pkg_trim(reg.passed_options[i].options_raw)
+            if !part.is_empty() {
+                if !out.is_empty() {
+                    out.push_byte(',')
+                }
+                out.push_str(part)
+            }
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Set a TeX `\newif` boolean flag in `reg`.
+pub fn pkg_set_flag(mut reg: PkgRegistry, name: str, value: bool) {
+    let clean = pkg_trim(name)
+    if clean.is_empty() {
+        return
+    }
+    reg.flags.push(PkgFlag { name: clean, value })
+}
+
+/// Return true when a `\newif` flag named `name` has been declared in `reg`.
+pub fn pkg_has_flag(reg: PkgRegistry, name: str) -> bool {
+    let clean = pkg_trim(name)
+    let i: u64 = reg.flags.len()
+    while i > 0 {
+        i -= 1
+        if reg.flags[i].name == clean {
+            return true
+        }
+    }
+    false
+}
+
+/// Read the latest value of `\newif` flag `name` (defaults to false if undeclared).
+pub fn pkg_get_flag(reg: PkgRegistry, name: str) -> bool {
+    let clean = pkg_trim(name)
+    let i: u64 = reg.flags.len()
+    while i > 0 {
+        i -= 1
+        if reg.flags[i].name == clean {
+            return reg.flags[i].value
+        }
+    }
+    false
+}
+
+/// Register a named color definition in `reg`.
+pub fn pkg_define_color(mut reg: PkgRegistry, name: str, model: str, spec: str) {
+    let clean = pkg_trim(name)
+    if clean.is_empty() {
+        return
+    }
+    reg.colors.push(PkgColorDef {
+        name: clean,
+        model: pkg_trim(model),
+        spec: pkg_trim(spec),
+    })
+}
+
+/// Return true when color `name` is defined in `reg`.
+pub fn pkg_has_color(reg: PkgRegistry, name: str) -> bool {
+    let clean = pkg_trim(name)
+    let i: u64 = reg.colors.len()
+    while i > 0 {
+        i -= 1
+        if reg.colors[i].name == clean {
+            return true
+        }
+    }
+    false
+}
+
+/// Return the latest color specification string for `name`, or empty when undefined.
+pub fn pkg_get_color_spec(reg: PkgRegistry, name: str) -> str {
+    let clean = pkg_trim(name)
+    let i: u64 = reg.colors.len()
+    while i > 0 {
+        i -= 1
+        if reg.colors[i].name == clean {
+            return reg.colors[i].spec.clone()
+        }
+    }
+    ""
+}
+
+/// Return the latest macro index for `name` (with or without leading `\`), or `reg.macros.len()`.
+pub fn pkg_find_macro(reg: PkgRegistry, name: str) -> u64 {
+    let clean = pkg_strip_leading_backslash(pkg_trim(name))
+    let i: u64 = reg.macros.len()
+    while i > 0 {
+        i -= 1
+        if reg.macros[i].name == clean {
+            return i
+        }
+    }
+    reg.macros.len()
+}
+
+/// Return the latest environment index for `name`, or `reg.environments.len()`.
+pub fn pkg_find_environment(reg: PkgRegistry, name: str) -> u64 {
+    let clean = pkg_trim(name)
+    let i: u64 = reg.environments.len()
+    while i > 0 {
+        i -= 1
+        if reg.environments[i].name == clean {
+            return i
+        }
+    }
+    reg.environments.len()
+}
+
+/// Return true when command `name` (with or without leading `\`) is provided by a loaded package.
+pub fn pkg_has_command(reg: PkgRegistry, name: str) -> bool {
+    let clean = pkg_strip_leading_backslash(pkg_trim(name))
+    if pkg_find_macro(reg, clean) < reg.macros.len() {
+        return true
+    }
+    pkg_has_str(reg.commands, clean)
+}
+
+/// Return true when environment `name` is provided by a loaded package.
+pub fn pkg_has_environment(reg: PkgRegistry, name: str) -> bool {
+    let clean = pkg_trim(name)
+    if pkg_find_environment(reg, clean) < reg.environments.len() {
+        return true
+    }
+    pkg_has_str(reg.known_envs, clean)
+}
+
+priv fn pkg_register_builtin_features(mut reg: PkgRegistry, name: str, options_raw: str) {
+    if name == "geometry" {
+        pkg_push_unique(mut reg.commands, "geometry")
+        pkg_push_unique(mut reg.commands, "newgeometry")
+        pkg_push_unique(mut reg.commands, "restoregeometry")
+    } else if name == "fancyhdr" {
+        pkg_push_unique(mut reg.commands, "pagestyle")
+        pkg_push_unique(mut reg.commands, "thispagestyle")
+        pkg_push_unique(mut reg.commands, "fancyhf")
+        pkg_push_unique(mut reg.commands, "lhead")
+        pkg_push_unique(mut reg.commands, "chead")
+        pkg_push_unique(mut reg.commands, "rhead")
+        pkg_push_unique(mut reg.commands, "lfoot")
+        pkg_push_unique(mut reg.commands, "cfoot")
+        pkg_push_unique(mut reg.commands, "rfoot")
+        pkg_push_unique(mut reg.commands, "fancyhead")
+        pkg_push_unique(mut reg.commands, "fancyfoot")
+        pkg_push_unique(mut reg.commands, "headrulewidth")
+        pkg_push_unique(mut reg.commands, "footrulewidth")
+    } else if name == "booktabs" {
+        pkg_push_unique(mut reg.commands, "toprule")
+        pkg_push_unique(mut reg.commands, "midrule")
+        pkg_push_unique(mut reg.commands, "bottomrule")
+        pkg_push_unique(mut reg.commands, "cmidrule")
+        pkg_push_unique(mut reg.commands, "addlinespace")
+        pkg_push_unique(mut reg.commands, "specialrule")
+    } else if name == "enumitem" {
+        pkg_push_unique(mut reg.commands, "setlist")
+    } else if name == "multirow" {
+        pkg_push_unique(mut reg.commands, "multirow")
+    } else if name == "xcolor" || name == "color" {
+        pkg_push_unique(mut reg.commands, "definecolor")
+        pkg_push_unique(mut reg.commands, "colorlet")
+        pkg_push_unique(mut reg.commands, "textcolor")
+        pkg_push_unique(mut reg.commands, "color")
+        pkg_push_unique(mut reg.commands, "colorbox")
+        pkg_push_unique(mut reg.commands, "fcolorbox")
+        pkg_push_unique(mut reg.commands, "pagecolor")
+        pkg_define_color(mut reg, "black", "gray", "0")
+        pkg_define_color(mut reg, "white", "gray", "1")
+        pkg_define_color(mut reg, "red", "rgb", "1,0,0")
+        pkg_define_color(mut reg, "green", "rgb", "0,1,0")
+        pkg_define_color(mut reg, "blue", "rgb", "0,0,1")
+        pkg_define_color(mut reg, "yellow", "rgb", "1,1,0")
+        pkg_define_color(mut reg, "orange", "rgb", "1,0.5,0")
+        pkg_define_color(mut reg, "gray", "gray", "0.5")
+    } else if name == "graphicx" || name == "graphics" {
+        pkg_push_unique(mut reg.commands, "includegraphics")
+        pkg_push_unique(mut reg.commands, "scalebox")
+        pkg_push_unique(mut reg.commands, "resizebox")
+        pkg_push_unique(mut reg.commands, "rotatebox")
+        pkg_push_unique(mut reg.commands, "reflectbox")
+        pkg_push_unique(mut reg.commands, "graphicspath")
+        if pkg_has_option(options_raw, "demo") {
+            pkg_set_flag(mut reg, "graphicx@demo", true)
+        }
+        if pkg_has_option(options_raw, "draft") {
+            pkg_set_flag(mut reg, "graphicx@draft", true)
+        }
+    } else if name == "listings" {
+        pkg_push_unique(mut reg.commands, "lstinline")
+        pkg_push_unique(mut reg.commands, "lstset")
+        pkg_push_unique(mut reg.commands, "lstinputlisting")
+        pkg_push_unique(mut reg.known_envs, "lstlisting")
+    } else if name == "amsmath" || name == "mathtools" {
+        pkg_push_unique(mut reg.commands, "dfrac")
+        pkg_push_unique(mut reg.commands, "tfrac")
+        pkg_push_unique(mut reg.commands, "binom")
+        pkg_push_unique(mut reg.commands, "dbinom")
+        pkg_push_unique(mut reg.commands, "tbinom")
+        pkg_push_unique(mut reg.commands, "text")
+        pkg_push_unique(mut reg.commands, "intertext")
+        pkg_push_unique(mut reg.commands, "shortintertext")
+        pkg_push_unique(mut reg.commands, "tag")
+        pkg_push_unique(mut reg.commands, "nonumber")
+        pkg_push_unique(mut reg.commands, "eqref")
+        pkg_push_unique(mut reg.commands, "iint")
+        pkg_push_unique(mut reg.commands, "iiint")
+        pkg_push_unique(mut reg.commands, "oint")
+        pkg_push_unique(mut reg.commands, "DeclareMathOperator")
+        pkg_push_unique(mut reg.known_envs, "align")
+        pkg_push_unique(mut reg.known_envs, "align*")
+        pkg_push_unique(mut reg.known_envs, "gather")
+        pkg_push_unique(mut reg.known_envs, "gather*")
+        pkg_push_unique(mut reg.known_envs, "multline")
+        pkg_push_unique(mut reg.known_envs, "multline*")
+        pkg_push_unique(mut reg.known_envs, "split")
+        pkg_push_unique(mut reg.known_envs, "cases")
+        pkg_push_unique(mut reg.known_envs, "matrix")
+        pkg_push_unique(mut reg.known_envs, "pmatrix")
+        pkg_push_unique(mut reg.known_envs, "bmatrix")
+        pkg_push_unique(mut reg.known_envs, "Bmatrix")
+        pkg_push_unique(mut reg.known_envs, "vmatrix")
+        pkg_push_unique(mut reg.known_envs, "Vmatrix")
+    } else if name == "amssymb" {
+        pkg_push_unique(mut reg.commands, "mathbb")
+        pkg_push_unique(mut reg.commands, "mathfrak")
+        pkg_push_unique(mut reg.commands, "leqslant")
+        pkg_push_unique(mut reg.commands, "geqslant")
+        pkg_push_unique(mut reg.commands, "square")
+        pkg_push_unique(mut reg.commands, "blacksquare")
+    } else if name == "amsthm" {
+        pkg_push_unique(mut reg.commands, "newtheorem")
+        pkg_push_unique(mut reg.commands, "theoremstyle")
+        pkg_push_unique(mut reg.commands, "qedhere")
+        pkg_push_unique(mut reg.known_envs, "proof")
+    } else if name == "hyperref" || name == "url" {
+        pkg_push_unique(mut reg.commands, "href")
+        pkg_push_unique(mut reg.commands, "url")
+        pkg_push_unique(mut reg.commands, "hyperref")
+        pkg_push_unique(mut reg.commands, "hypersetup")
+        pkg_push_unique(mut reg.commands, "phantomsection")
+        pkg_push_unique(mut reg.commands, "autoref")
+    } else if name == "verbatim" {
+        pkg_push_unique(mut reg.known_envs, "verbatim")
+        pkg_push_unique(mut reg.known_envs, "comment")
+    }
+}
+
+priv fn pkg_advance_byte(mut cur: PkgCursor, src: str) {
+    let n = src.len()
+    if cur.pos >= n {
+        return
+    }
+    let b = src.byte(cur.pos)
+    if b < 0x80 {
+        if b == '\r' {
+            if cur.pos + 1 < n && src.byte(cur.pos + 1) == '\n' {
+                cur.pos += 2
+            } else {
+                cur.pos += 1
+            }
+            cur.line += 1
+            cur.column = 1
+        } else if b == '\n' {
+            cur.pos += 1
+            cur.line += 1
+            cur.column = 1
+        } else {
+            cur.pos += 1
+            cur.column += 1
+        }
+    } else {
+        let step = uni_utf8_len(src, cur.pos)
+        if step == 0 {
+            cur.pos = n
+        } else {
+            cur.pos += step
+            cur.column += 1
+        }
+    }
+}
+
+priv fn pkg_skip_ws_and_comments(mut cur: PkgCursor, src: str) {
+    let n = src.len()
+    while cur.pos < n {
+        let b = src.byte(cur.pos)
+        if b == ' ' || b == '\t' {
+            cur.pos += 1
+            cur.column += 1
+        } else if b == '\n' {
+            cur.pos += 1
+            cur.line += 1
+            cur.column = 1
+        } else if b == '\r' {
+            if cur.pos + 1 < n && src.byte(cur.pos + 1) == '\n' {
+                cur.pos += 2
+            } else {
+                cur.pos += 1
+            }
+            cur.line += 1
+            cur.column = 1
+        } else if b == '%' {
+            cur.pos += 1
+            while cur.pos < n {
+                let c = src.byte(cur.pos)
+                if c == '\r' || c == '\n' {
+                    pkg_advance_byte(mut cur, src)
+                    break
+                }
+                cur.pos += 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn pkg_read_command_name(mut cur: PkgCursor, src: str) -> str {
+    let n = src.len()
+    if cur.pos >= n || src.byte(cur.pos) != '\\' {
+        return ""
+    }
+    pkg_advance_byte(mut cur, src)
+    if cur.pos >= n {
+        return ""
+    }
+    let start = cur.pos
+    if pkg_is_cmd_char(src.byte(cur.pos)) {
+        while cur.pos < n && pkg_is_cmd_char(src.byte(cur.pos)) {
+            pkg_advance_byte(mut cur, src)
+        }
+        return src[start..cur.pos].clone()
+    }
+    pkg_advance_byte(mut cur, src)
+    src[start..cur.pos].clone()
+}
+
+priv fn pkg_read_braced_group(mut cur: PkgCursor, src: str, pkg_name: str) -> str fails { PkgError } {
+    pkg_skip_ws_and_comments(mut cur, src)
+    let n = src.len()
+    if cur.pos >= n || src.byte(cur.pos) != '{' {
+        fail pkg_make_error(PKG_ERR_SYNTAX, pkg_name, cur.line, cur.column, pkg_concat3("expected '{' in package '", pkg_name, "'"))
+    }
+    let open_line = cur.line
+    let open_col = cur.column
+    pkg_advance_byte(mut cur, src)
+    let depth: u64 = 1
+    let out = std.bytes.Bytes.new()
+    while cur.pos < n && depth > 0 {
+        let b = src.byte(cur.pos)
+        if b == '\\' && cur.pos + 1 < n {
+            let next = src.byte(cur.pos + 1)
+            out.push_byte(b)
+            pkg_advance_byte(mut cur, src)
+            if next == '\r' && cur.pos + 1 < n && src.byte(cur.pos + 1) == '\n' {
+                out.push_byte('\r')
+                out.push_byte('\n')
+                pkg_advance_byte(mut cur, src)
+            } else {
+                let step = uni_utf8_len(src, cur.pos)
+                let k: u64 = 0
+                while k < step && cur.pos + k < n {
+                    out.push_byte(src.byte(cur.pos + k))
+                    k += 1
+                }
+                pkg_advance_byte(mut cur, src)
+            }
+        } else if b == '%' {
+            // Strip TeX comments through end-of-line and following horizontal indentation.
+            while cur.pos < n {
+                let c = src.byte(cur.pos)
+                if c == '\r' || c == '\n' {
+                    pkg_advance_byte(mut cur, src)
+                    break
+                }
+                pkg_advance_byte(mut cur, src)
+            }
+            while cur.pos < n && (src.byte(cur.pos) == ' ' || src.byte(cur.pos) == '\t') {
+                pkg_advance_byte(mut cur, src)
+            }
+        } else if b == '{' {
+            depth += 1
+            out.push_byte(b)
+            pkg_advance_byte(mut cur, src)
+        } else if b == '}' {
+            depth -= 1
+            if depth > 0 {
+                out.push_byte(b)
+            }
+            pkg_advance_byte(mut cur, src)
+        } else if b < 0x80 && b != '\r' && b != '\n' {
+            let run_start = cur.pos
+            cur.pos += 1
+            cur.column += 1
+            while cur.pos < n {
+                let nb = src.byte(cur.pos)
+                if nb >= 0x80 || nb == '\\' || nb == '%' || nb == '{' || nb == '}' || nb == '\r' || nb == '\n' {
+                    break
+                }
+                cur.pos += 1
+                cur.column += 1
+            }
+            out.push_str(src[run_start..cur.pos])
+        } else {
+            let step: u64 = if b < 0x80 { 1 } else { uni_utf8_len(src, cur.pos) }
+            let k: u64 = 0
+            while k < step && cur.pos + k < n {
+                out.push_byte(src.byte(cur.pos + k))
+                k += 1
+            }
+            pkg_advance_byte(mut cur, src)
+        }
+    }
+    if depth != 0 {
+        fail pkg_make_error(PKG_ERR_SYNTAX, pkg_name, open_line, open_col, pkg_concat3("unclosed '{' in package '", pkg_name, "'"))
+    }
+    out.into_str_lossy()
+}
+
+priv fn pkg_read_optional_bracket(mut cur: PkgCursor, src: str, pkg_name: str) -> PkgOptArg fails { PkgError } {
+    pkg_skip_ws_and_comments(mut cur, src)
+    let n = src.len()
+    if cur.pos >= n || src.byte(cur.pos) != '[' {
+        return PkgOptArg { found: false, text: "" }
+    }
+    let open_line = cur.line
+    let open_col = cur.column
+    pkg_advance_byte(mut cur, src)
+    let bdepth: u64 = 0
+    let out = std.bytes.Bytes.new()
+    while cur.pos < n {
+        let b = src.byte(cur.pos)
+        if b == '\\' && cur.pos + 1 < n {
+            let next = src.byte(cur.pos + 1)
+            out.push_byte(b)
+            pkg_advance_byte(mut cur, src)
+            if next == '\r' && cur.pos + 1 < n && src.byte(cur.pos + 1) == '\n' {
+                out.push_byte('\r')
+                out.push_byte('\n')
+                pkg_advance_byte(mut cur, src)
+            } else {
+                let step: u64 = if next < 0x80 { 1 } else { uni_utf8_len(src, cur.pos) }
+                let k: u64 = 0
+                while k < step && cur.pos + k < n {
+                    out.push_byte(src.byte(cur.pos + k))
+                    k += 1
+                }
+                pkg_advance_byte(mut cur, src)
+            }
+        } else if b == '{' {
+            bdepth += 1
+            out.push_byte(b)
+            pkg_advance_byte(mut cur, src)
+        } else if b == '}' && bdepth > 0 {
+            bdepth -= 1
+            out.push_byte(b)
+            pkg_advance_byte(mut cur, src)
+        } else if b == ']' && bdepth == 0 {
+            pkg_advance_byte(mut cur, src)
+            return PkgOptArg { found: true, text: out.into_str_lossy() }
+        } else if b < 0x80 && b != '\r' && b != '\n' {
+            let run_start = cur.pos
+            cur.pos += 1
+            cur.column += 1
+            while cur.pos < n {
+                let nb = src.byte(cur.pos)
+                if nb >= 0x80 || nb == '\\' || nb == '{' || nb == '}' || nb == ']' || nb == '\r' || nb == '\n' {
+                    break
+                }
+                cur.pos += 1
+                cur.column += 1
+            }
+            out.push_str(src[run_start..cur.pos])
+        } else {
+            let step: u64 = if b < 0x80 { 1 } else { uni_utf8_len(src, cur.pos) }
+            let k: u64 = 0
+            while k < step && cur.pos + k < n {
+                out.push_byte(src.byte(cur.pos + k))
+                k += 1
+            }
+            pkg_advance_byte(mut cur, src)
+        }
+    }
+    fail pkg_make_error(PKG_ERR_SYNTAX, pkg_name, open_line, open_col, pkg_concat3("unclosed '[' in package '", pkg_name, "'"))
+}
+
+priv fn pkg_skip_optional_star(mut cur: PkgCursor, src: str) {
+    pkg_skip_ws_and_comments(mut cur, src)
+    if cur.pos < src.len() && src.byte(cur.pos) == '*' {
+        pkg_advance_byte(mut cur, src)
+    }
+}
+
+priv fn pkg_read_cmd_spec(mut cur: PkgCursor, src: str, pkg_name: str, is_env: bool) -> PkgCmdSpec fails { PkgError } {
+    pkg_skip_optional_star(mut cur, src)
+    pkg_skip_ws_and_comments(mut cur, src)
+    let raw_name = ""
+    if is_env {
+        raw_name = pkg_read_braced_group(mut cur, src, pkg_name)?
+    } else if cur.pos < src.len() && src.byte(cur.pos) == '{' {
+        raw_name = pkg_read_braced_group(mut cur, src, pkg_name)?
+    } else {
+        raw_name = pkg_read_command_name(mut cur, src)
+    }
+    let clean_name = pkg_strip_leading_backslash(pkg_trim(raw_name))
+    let count_opt = pkg_read_optional_bracket(mut cur, src, pkg_name)?
+    let arg_count: u64 = if count_opt.found { pkg_parse_u64_strict(count_opt.text) } else { 0 }
+    let def_opt = pkg_read_optional_bracket(mut cur, src, pkg_name)?
+    PkgCmdSpec {
+        name: clean_name,
+        arg_count,
+        has_default: def_opt.found,
+        default_arg: def_opt.text,
+    }
+}
+
+priv fn pkg_replace_current_option(body: str, opt_text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let target = "\\CurrentOption"
+    let tlen = target.len()
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        if i + tlen <= n && body[i..i + tlen] == target {
+            let next_is_letter = i + tlen < n && pkg_is_cmd_char(body.byte(i + tlen))
+            if !next_is_letter {
+                out.push_str(opt_text)
+                i += tlen
+                continue
+            }
+        }
+        out.push_byte(body.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn pkg_try_apply_flag_toggle(mut reg: PkgRegistry, cmd: str) -> bool {
+    if pkg_ends_with(cmd, "true") && cmd.len() > 4 {
+        let base = cmd[0..cmd.len() - 4]
+        if pkg_has_flag(reg, base) {
+            pkg_set_flag(mut reg, base, true)
+            return true
+        }
+    }
+    if pkg_ends_with(cmd, "false") && cmd.len() > 5 {
+        let base = cmd[0..cmd.len() - 5]
+        if pkg_has_flag(reg, base) {
+            pkg_set_flag(mut reg, base, false)
+            return true
+        }
+    }
+    false
+}
+
+priv fn pkg_exec_option_body(mut reg: PkgRegistry, owner: str, body: str) fails { PkgError } {
+    let cur = PkgCursor { pos: 0, line: 1, column: 1 }
+    let n = body.len()
+    while cur.pos < n {
+        pkg_skip_ws_and_comments(mut cur, body)
+        if cur.pos >= n { break }
+        if body.byte(cur.pos) != '\\' {
+            pkg_advance_byte(mut cur, body)
+            continue
+        }
+        let cmd = pkg_read_command_name(mut cur, body)
+        if cmd == "PassOptionsToPackage" {
+            let opts = pkg_read_braced_group(mut cur, body, owner)?
+            let target = pkg_read_braced_group(mut cur, body, owner)?
+            pkg_pass_options(mut reg, target, opts)
+        } else if cmd == "definecolor" {
+            let cname = pkg_read_braced_group(mut cur, body, owner)?
+            let model = pkg_read_braced_group(mut cur, body, owner)?
+            let spec = pkg_read_braced_group(mut cur, body, owner)?
+            pkg_define_color(mut reg, cname, model, spec)
+        } else if cmd == "colorlet" {
+            let cname = pkg_read_braced_group(mut cur, body, owner)?
+            let spec = pkg_read_braced_group(mut cur, body, owner)?
+            pkg_define_color(mut reg, cname, "let", spec)
+        } else if !pkg_try_apply_flag_toggle(mut reg, cmd) {
+            let _ = cmd
+        }
+    }
+}
+
+priv fn pkg_process_declared_options(mut reg: PkgRegistry, owner: str, options_raw: str) fails { PkgError } {
+    let opts = pkg_parse_options(options_raw)
+    let i: u64 = 0
+    while i < opts.len() {
+        let opt = opts[i]
+        let matched = false
+        let j: u64 = reg.declared_options.len()
+        while j > 0 {
+            j -= 1
+            let is_match = reg.declared_options[j].owner == owner
+                && !reg.declared_options[j].is_default
+                && reg.declared_options[j].option_name == opt.key
+            if is_match {
+                let handler_body = reg.declared_options[j].body.clone()
+                pkg_exec_option_body(mut reg, owner, handler_body)?
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            let raw_text = if opt.has_value { pkg_concat3(opt.key, "=", opt.value) } else { opt.key.clone() }
+            let ran_default = false
+            let k: u64 = reg.declared_options.len()
+            while k > 0 {
+                k -= 1
+                let is_def = reg.declared_options[k].owner == owner
+                    && reg.declared_options[k].is_default
+                if is_def {
+                    let def_body = reg.declared_options[k].body.clone()
+                    let expanded = pkg_replace_current_option(def_body, raw_text)
+                    pkg_exec_option_body(mut reg, owner, expanded)?
+                    ran_default = true
+                    break
+                }
+            }
+            if !ran_default {
+                reg.warnings.push(pkg_concat3(pkg_concat3("package '", owner, "': unknown option '"), opt.key, "'"))
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn pkg_read_local_sty(reg: PkgRegistry, name: str, call_line: u64, call_col: u64) -> PkgResolvedSty needs { std.sys.Fs } fails { PkgError } {
+    let i: u64 = 0
+    while i < reg.search_dirs.len() {
+        let candidate = pkg_join_sty_path(reg.search_dirs[i], name)
+        let outcome = try {
+            let text = std.sys.Fs.read_text(candidate)?
+            PkgReadOutcome { status: 0, text }
+        } catch {
+            std.sys.IoError { .. } => PkgReadOutcome { status: 1, text: "" },
+            std.Malformed { .. } => PkgReadOutcome { status: 2, text: "" },
+        }
+        if outcome.status == 0 {
+            return PkgResolvedSty { path: candidate, source: outcome.text }
+        }
+        if outcome.status == 2 {
+            fail pkg_make_error(
+                PKG_ERR_MALFORMED_UTF8,
+                name,
+                call_line,
+                call_col,
+                pkg_concat3("package file '", candidate, "' is not valid UTF-8"),
+            )
+        }
+        i += 1
+    }
+    fail pkg_make_error(
+        PKG_ERR_NOT_FOUND,
+        name,
+        call_line,
+        call_col,
+        pkg_concat3("package '", name, "' not found"),
+    )
+}
+
+priv fn pkg_load_core(
+    mut reg: PkgRegistry,
+    raw_name: str,
+    options_raw: str,
+    has_inline_source: bool,
+    inline_source: str,
+    inline_path: str,
+    call_line: u64,
+    call_col: u64,
+) needs { std.sys.Fs } fails { PkgError } {
+    let name = pkg_normalize_name(raw_name)
+    if !pkg_is_valid_name(name) {
+        fail pkg_make_error(
+            PKG_ERR_INVALID_NAME,
+            name,
+            call_line,
+            call_col,
+            pkg_concat3("invalid package name '", raw_name, "'"),
+        )
+    }
+
+    let passed = pkg_collect_passed_options(reg, name)
+    let eff_opts = pkg_merge_options(passed, options_raw)
+
+    let existing = pkg_entry_index(reg, name)
+    if existing < reg.packages.len() {
+        let loaded_opts = reg.packages[existing].options_raw
+        if eff_opts.is_empty() || eff_opts == loaded_opts {
+            return
+        }
+        fail pkg_make_error(
+            PKG_ERR_OPTION_CLASH,
+            name,
+            call_line,
+            call_col,
+            pkg_concat3("option clash for package '", name, "'"),
+        )
+    }
+
+    if pkg_has_str(reg.active_stack, name) {
+        fail pkg_make_error(
+            PKG_ERR_CYCLE,
+            name,
+            call_line,
+            call_col,
+            pkg_concat3("cyclic dependency while loading package '", name, "'"),
+        )
+    }
+    if reg.active_stack.len() >= reg.max_depth {
+        fail pkg_make_error(
+            PKG_ERR_CYCLE,
+            name,
+            call_line,
+            call_col,
+            pkg_concat3("package include depth exceeded while loading '", name, "'"),
+        )
+    }
+
+    if !has_inline_source && pkg_is_builtin(name) {
+        pkg_register_builtin_features(mut reg, name, eff_opts)
+        reg.packages.push(PkgEntry {
+            name: name.clone(),
+            origin: PKG_ORIGIN_BUILTIN,
+            options_raw: eff_opts,
+            version_info: "builtin",
+            source_path: "<builtin>",
+            line: call_line,
+            column: call_col,
+        })
+        return
+    }
+
+    let resolved = if has_inline_source {
+        PkgResolvedSty { path: inline_path.clone(), source: inline_source.clone() }
+    } else {
+        pkg_read_local_sty(reg, name, call_line, call_col)?
+    }
+    let source_path = resolved.path
+    let sty_source = uni_strip_bom(resolved.source)
+
+    let saved_stack_len = reg.active_stack.len()
+    reg.active_stack.push(name.clone())
+
+    let version_info = try {
+        let ver_acc = ""
+        let cur = PkgCursor { pos: 0, line: 1, column: 1 }
+        let n = sty_source.len()
+        while cur.pos < n {
+            pkg_skip_ws_and_comments(mut cur, sty_source)
+            if cur.pos >= n { break }
+            if sty_source.byte(cur.pos) != '\\' {
+                pkg_advance_byte(mut cur, sty_source)
+                continue
+            }
+            let cmd_line = cur.line
+            let cmd_col = cur.column
+            let cmd = pkg_read_command_name(mut cur, sty_source)
+            if cmd == "NeedsTeXFormat" {
+                let fmt = pkg_read_braced_group(mut cur, sty_source, name)?
+                let _ = pkg_read_optional_bracket(mut cur, sty_source, name)?
+                reg.tex_format = pkg_trim(fmt)
+            } else if cmd == "ProvidesPackage" {
+                let _ = pkg_read_braced_group(mut cur, sty_source, name)?
+                let ver_opt = pkg_read_optional_bracket(mut cur, sty_source, name)?
+                if ver_opt.found {
+                    ver_acc = pkg_trim(ver_opt.text)
+                }
+            } else if cmd == "RequirePackage" || cmd == "usepackage" {
+                let req_opt = pkg_read_optional_bracket(mut cur, sty_source, name)?
+                let req_names_raw = pkg_read_braced_group(mut cur, sty_source, name)?
+                let req_names = pkg_split_names(req_names_raw)
+                let ri: u64 = 0
+                while ri < req_names.len() {
+                    pkg_load_core(mut reg, req_names[ri], req_opt.text, false, "", "", cmd_line, cmd_col)?
+                    ri += 1
+                }
+            } else if cmd == "PassOptionsToPackage" {
+                let pass_opts = pkg_read_braced_group(mut cur, sty_source, name)?
+                let pass_target = pkg_read_braced_group(mut cur, sty_source, name)?
+                pkg_pass_options(mut reg, pass_target, pass_opts)
+            } else if cmd == "newif" {
+                pkg_skip_ws_and_comments(mut cur, sty_source)
+                let if_cmd = pkg_read_command_name(mut cur, sty_source)
+                if if_cmd.len() > 2 && if_cmd[0..2] == "if" {
+                    pkg_set_flag(mut reg, if_cmd[2..if_cmd.len()], false)
+                }
+            } else if cmd == "DeclareOption" {
+                pkg_skip_ws_and_comments(mut cur, sty_source)
+                if cur.pos < n && sty_source.byte(cur.pos) == '*' {
+                    pkg_advance_byte(mut cur, sty_source)
+                    let body = pkg_read_braced_group(mut cur, sty_source, name)?
+                    reg.declared_options.push(PkgDeclaredOption {
+                        owner: name.clone(),
+                        option_name: "*",
+                        is_default: true,
+                        body,
+                    })
+                } else {
+                    let opt_name = pkg_trim(pkg_read_braced_group(mut cur, sty_source, name)?)
+                    let body = pkg_read_braced_group(mut cur, sty_source, name)?
+                    reg.declared_options.push(PkgDeclaredOption {
+                        owner: name.clone(),
+                        option_name: opt_name,
+                        is_default: false,
+                        body,
+                    })
+                }
+            } else if cmd == "ProcessOptions" {
+                pkg_skip_optional_star(mut cur, sty_source)
+                pkg_skip_ws_and_comments(mut cur, sty_source)
+                let is_relax = cur.pos + 6 <= n
+                    && sty_source[cur.pos..cur.pos + 6] == "\\relax"
+                    && (cur.pos + 6 == n || !pkg_is_cmd_char(sty_source.byte(cur.pos + 6)))
+                if is_relax {
+                    let _ = pkg_read_command_name(mut cur, sty_source)
+                }
+                pkg_process_declared_options(mut reg, name, eff_opts)?
+            } else if cmd == "newcommand" || cmd == "renewcommand" || cmd == "providecommand" {
+                let spec = pkg_read_cmd_spec(mut cur, sty_source, name, false)?
+                let body = pkg_read_braced_group(mut cur, sty_source, name)?
+                let exists = pkg_find_macro(reg, spec.name) < reg.macros.len()
+                if cmd != "providecommand" || !exists {
+                    pkg_push_unique(mut reg.commands, spec.name)
+                    reg.macros.push(PkgMacro {
+                        name: spec.name.clone(),
+                        arg_count: spec.arg_count,
+                        has_default: spec.has_default,
+                        default_arg: spec.default_arg.clone(),
+                        body,
+                        owner: name.clone(),
+                    })
+                }
+            } else if cmd == "newenvironment" || cmd == "renewenvironment" || cmd == "provideenvironment" {
+                let spec = pkg_read_cmd_spec(mut cur, sty_source, name, true)?
+                let begin_body = pkg_read_braced_group(mut cur, sty_source, name)?
+                let end_body = pkg_read_braced_group(mut cur, sty_source, name)?
+                let exists = pkg_find_environment(reg, spec.name) < reg.environments.len()
+                if cmd != "provideenvironment" || !exists {
+                    pkg_push_unique(mut reg.known_envs, spec.name)
+                    reg.environments.push(PkgEnvironment {
+                        name: spec.name.clone(),
+                        arg_count: spec.arg_count,
+                        has_default: spec.has_default,
+                        default_arg: spec.default_arg.clone(),
+                        begin_body,
+                        end_body,
+                        owner: name.clone(),
+                    })
+                }
+            } else if cmd == "definecolor" {
+                let cname = pkg_read_braced_group(mut cur, sty_source, name)?
+                let model = pkg_read_braced_group(mut cur, sty_source, name)?
+                let spec = pkg_read_braced_group(mut cur, sty_source, name)?
+                pkg_define_color(mut reg, cname, model, spec)
+            } else if cmd == "colorlet" {
+                let cname = pkg_read_braced_group(mut cur, sty_source, name)?
+                let spec = pkg_read_braced_group(mut cur, sty_source, name)?
+                pkg_define_color(mut reg, cname, "let", spec)
+            } else if !pkg_try_apply_flag_toggle(mut reg, cmd) {
+                let _ = cmd
+            }
+        }
+        ver_acc
+    } catch {
+        PkgError { kind, package_name, line, column, message } => {
+            reg.active_stack.truncate(saved_stack_len)
+            fail PkgError { kind, package_name, line, column, message }
+        },
+    }
+    reg.active_stack.truncate(saved_stack_len)
+
+    reg.packages.push(PkgEntry {
+        name: name.clone(),
+        origin: PKG_ORIGIN_LOCAL_STY,
+        options_raw: eff_opts,
+        version_info,
+        source_path,
+        line: call_line,
+        column: call_col,
+    })
+}
+
+/// Load a built-in package or local `.sty` file by name into `reg`.
+pub fn pkg_load(mut reg: PkgRegistry, name: str, options_raw: str, line: u64, column: u64) needs { std.sys.Fs } fails { PkgError } {
+    pkg_load_core(mut reg, name, options_raw, false, "", "", line, column)?
+}
+
+/// Load a comma-separated list of package names sharing `options_raw`.
+pub fn pkg_load_list(mut reg: PkgRegistry, names_raw: str, options_raw: str, line: u64, column: u64) needs { std.sys.Fs } fails { PkgError } {
+    let names = pkg_split_names(names_raw)
+    let i: u64 = 0
+    while i < names.len() {
+        pkg_load_core(mut reg, names[i], options_raw, false, "", "", line, column)?
+        i += 1
+    }
+}
+
+/// Load a `.sty` package directly from an in-memory source string (nested `\RequirePackage` uses `Fs`).
+pub fn pkg_load_sty_source(
+    mut reg: PkgRegistry,
+    name: str,
+    options_raw: str,
+    sty_source: str,
+    source_path: str,
+    line: u64,
+    column: u64,
+) needs { std.sys.Fs } fails { PkgError } {
+    pkg_load_core(mut reg, name, options_raw, true, sty_source, source_path, line, column)?
+}
+
+priv fn pkg_skip_ascii_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && uni_is_ascii_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn pkg_find_matching_if_end(tex: str, start: u64) -> PkgIfSpan {
+    let n = tex.len()
+    let i = start
+    let depth: u64 = 1
+    let has_else = false
+    let else_pos: u64 = 0
+    let else_body: u64 = 0
+    while i < n {
+        let b = tex.byte(i)
+        if b == '\\' && i + 1 < n {
+            let j = i + 1
+            if pkg_is_cmd_char(tex.byte(j)) {
+                j += 1
+                while j < n && pkg_is_cmd_char(tex.byte(j)) {
+                    j += 1
+                }
+                let clen = j - (i + 1)
+                let c0 = tex.byte(i + 1)
+                if clen == 2 && c0 == 'f' && tex.byte(i + 2) == 'i' {
+                    depth -= 1
+                    if depth == 0 {
+                        if !has_else {
+                            return PkgIfSpan { found: true, then_end: i, else_start: i, fi_end: j }
+                        }
+                        return PkgIfSpan { found: true, then_end: else_pos, else_start: else_body, fi_end: j }
+                    }
+                } else if clen == 4 && c0 == 'e' && depth == 1 && !has_else && tex[i + 1..j] == "else" {
+                    has_else = true
+                    else_pos = i
+                    else_body = pkg_skip_ascii_ws(tex, j)
+                } else if clen > 2 && c0 == 'i' && tex.byte(i + 2) == 'f' {
+                    depth += 1
+                }
+                i = j
+            } else {
+                i += if tex.byte(i + 1) < 0x80 { 2 } else { 1 + uni_utf8_len(tex, i + 1) }
+            }
+        } else if b < 0x80 {
+            i += 1
+        } else {
+            i += uni_utf8_len(tex, i)
+        }
+    }
+    PkgIfSpan { found: false, then_end: n, else_start: n, fi_end: n }
+}
+
+/// Evaluate `\ifFLAG ... \else ... \fi` blocks in `tex` for flags registered in `reg`.
+pub fn pkg_eval_conditionals(reg: PkgRegistry, tex: str) -> str {
+    let src: [u8] = tex
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let next_bs = std.bytes.find_byte(src, i, n, '\\')
+        if next_bs > i {
+            out.push_bytes(src[i..next_bs])
+            if next_bs >= n { break }
+        }
+        i = next_bs
+        if i + 1 < n && pkg_is_cmd_char(src[i + 1]) {
+            let j = i + 1
+            while j < n && pkg_is_cmd_char(src[j]) {
+                j += 1
+            }
+            let cmd = tex[i + 1..j]
+            if cmd.len() > 2 && src[i + 1] == 'i' && src[i + 2] == 'f' {
+                let flag_name = cmd[2..cmd.len()]
+                if pkg_has_flag(reg, flag_name) {
+                    let info = pkg_find_matching_if_end(tex, pkg_skip_ascii_ws(tex, j))
+                    if info.found {
+                        let then_start = pkg_skip_ascii_ws(tex, j)
+                        let branch = if pkg_get_flag(reg, flag_name) {
+                            pkg_trim(tex[then_start..info.then_end])
+                        } else if info.else_start < info.fi_end {
+                            let fi_pos = info.fi_end - 3
+                            pkg_trim(tex[info.else_start..fi_pos])
+                        } else {
+                            ""
+                        }
+                        let evaluated = pkg_eval_conditionals(reg, branch)
+                        out.push_str(evaluated)
+                        i = info.fi_end
+                        continue
+                    }
+                }
+            }
+            out.push_bytes(src[i..j])
+            i = j
+        } else if i + 1 < n {
+            let step: u64 = if src[i + 1] < 0x80 { 2 } else { 1 + utf8_char_len_bytes(src, i + 1, n) }
+            out.push_bytes(src[i..i + step])
+            i += step
+        } else {
+            out.push_byte('\\')
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn pkg_substitute_args(body: str, arg_count: u64, has_default: bool, default_arg: str, args: Vec<str>) -> str {
+    let use_default = has_default && arg_count > 0 && args.len() + 1 == arg_count
+    let src: [u8] = body
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let next_h = std.bytes.find_byte(src, i, n, '#')
+        if next_h > i {
+            out.push_bytes(src[i..next_h])
+            if next_h >= n { break }
+        }
+        i = next_h
+        if i + 1 < n {
+            let next = src[i + 1]
+            if next == '#' {
+                out.push_byte('#')
+                i += 2
+                continue
+            }
+            if next >= '1' && next <= '9' {
+                let idx = (next - '1').to_u64()
+                if use_default {
+                    if idx == 0 {
+                        out.push_str(default_arg)
+                    } else if idx - 1 < args.len() {
+                        out.push_str(args[idx - 1])
+                    }
+                } else if idx < args.len() {
+                    out.push_str(args[idx])
+                }
+                i += 2
+                continue
+            }
+        }
+        out.push_byte('#')
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Expand a macro registered by a loaded package, substituting `#1..#9` and evaluating `\if...` flags.
+pub fn pkg_expand_macro(reg: PkgRegistry, name: str, args: Vec<str>) -> str {
+    let idx = pkg_find_macro(reg, name)
+    if idx >= reg.macros.len() {
+        return ""
+    }
+    let m = reg.macros[idx]
+    let sub = pkg_substitute_args(m.body, m.arg_count, m.has_default, m.default_arg, args)
+    pkg_trim(pkg_eval_conditionals(reg, sub))
+}
+
+/// Expand the begin body of an environment registered by a loaded package.
+pub fn pkg_expand_env_begin(reg: PkgRegistry, name: str, args: Vec<str>) -> str {
+    let idx = pkg_find_environment(reg, name)
+    if idx >= reg.environments.len() {
+        return ""
+    }
+    let env = reg.environments[idx]
+    let sub = pkg_substitute_args(env.begin_body, env.arg_count, env.has_default, env.default_arg, args)
+    pkg_trim(pkg_eval_conditionals(reg, sub))
+}
+
+/// Expand the end body of an environment registered by a loaded package.
+pub fn pkg_expand_env_end(reg: PkgRegistry, name: str) -> str {
+    let idx = pkg_find_environment(reg, name)
+    if idx >= reg.environments.len() {
+        return ""
+    }
+    pkg_trim(pkg_eval_conditionals(reg, reg.environments[idx].end_body))
+}
+
+/// Format a `PkgError` as a source-aware compiler diagnostic line.
+pub fn pkg_format_error(err: PkgError, file_path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(file_path)
+    out.push_byte(':')
+    out.push_u64(err.line)
+    out.push_byte(':')
+    out.push_u64(err.column)
+    out.push_str(": error: ")
+    out.push_str(err.message)
+    out.into_str_lossy()
+}
+
+test "pkg option parsing and name splitting" {
+    let names = pkg_split_names("geometry, fancyhdr , booktabs")
+    assert names.len() == 3
+    assert names[0] == "geometry"
+    assert names[1] == "fancyhdr"
+    assert names[2] == "booktabs"
+
+    let raw = "margin=1in, headheight=14pt, demo, label={(\\roman*)}"
+    let opts = pkg_parse_options(raw)
+    assert opts.len() == 4
+    assert pkg_has_option(raw, "demo")
+    assert pkg_get_option(raw, "margin") == "1in"
+    assert pkg_get_option(raw, "headheight") == "14pt"
+    assert pkg_get_option(raw, "label") == "(\\roman*)"
+}
+
+test "pkg loads builtins and registers commands and colors" {
+    provide { std.sys.MemFs } {
+        let reg = pkg_registry_new()
+        let ok = try {
+            pkg_load(mut reg, "geometry", "margin=1in,headheight=14pt", 2, 1)?
+            pkg_load_list(mut reg, "fancyhdr, booktabs, xcolor, listings", "", 3, 1)?
+            pkg_load(mut reg, "graphicx", "demo", 4, 1)?
+            true
+        } catch {
+            PkgError { .. } => false,
+        }
+        assert ok
+        assert pkg_is_loaded(reg, "geometry")
+        assert pkg_has_command(reg, "\\lhead")
+        assert pkg_has_command(reg, "toprule")
+        assert pkg_has_command(reg, "includegraphics")
+        assert pkg_has_environment(reg, "lstlisting")
+        assert pkg_has_color(reg, "orange")
+        assert pkg_get_flag(reg, "graphicx@demo")
+    }
+}
+
+test "pkg loads local sty package with options RequirePackage macro and environment" {
+    provide { std.sys.MemFs } {
+        let sty = "\\NeedsTeXFormat{LaTeX2e}\n"
+        sty.push("\\ProvidesPackage{bloodtexdemo}[2026/12/24 Local test]\n")
+        sty.push("\\RequirePackage{xcolor}\n")
+        sty.push("\\newif\\ifbloodtex@draft\n")
+        sty.push("\\bloodtex@draftfalse\n")
+        sty.push("\\DeclareOption{draft}{\\bloodtex@drafttrue}\n")
+        sty.push("\\ProcessOptions\\relax\n")
+        sty.push("\\newcommand{\\badge}[1]{%\n")
+        sty.push("  \\ifbloodtex@draft\n")
+        sty.push("    \\fcolorbox{orange}{yellow!20}{\\textbf{DRAFT: #1}}%\n")
+        sty.push("  \\else\n")
+        sty.push("    \\fcolorbox{blue}{blue!10}{\\textbf{#1}}%\n")
+        sty.push("  \\fi\n")
+        sty.push("}\n")
+        sty.push("\\newenvironment{notebox}{BEGIN}{END}\n")
+        std.sys.Fs.make_dir_all("pkgdir")?
+        std.sys.write_text("pkgdir/bloodtexdemo.sty", sty)?
+
+        let reg = pkg_registry_with_dir("pkgdir")
+        let ok = try {
+            pkg_load(mut reg, "bloodtexdemo", "draft", 2, 1)?
+            true
+        } catch {
+            PkgError { .. } => false,
+        }
+        assert ok
+        assert pkg_is_loaded(reg, "bloodtexdemo")
+        assert pkg_is_loaded(reg, "xcolor")
+        assert pkg_get_flag(reg, "bloodtex@draft")
+        assert pkg_has_command(reg, "badge")
+        assert pkg_has_environment(reg, "notebox")
+        let args: Vec<str> = []
+        args.push("Alpha")
+        assert pkg_expand_macro(reg, "badge", args) == "\\fcolorbox{orange}{yellow!20}{\\textbf{DRAFT: Alpha}}"
+        assert pkg_expand_env_begin(reg, "notebox", []) == "BEGIN"
+        assert pkg_expand_env_end(reg, "notebox") == "END"
+
+        let reg_release = pkg_registry_with_dir("pkgdir")
+        let ok2 = try {
+            pkg_load(mut reg_release, "bloodtexdemo", "", 2, 1)?
+            true
+        } catch {
+            PkgError { .. } => false,
+        }
+        assert ok2
+        assert !pkg_get_flag(reg_release, "bloodtex@draft")
+        assert pkg_expand_macro(reg_release, "badge", args) == "\\fcolorbox{blue}{blue!10}{\\textbf{Alpha}}"
+    }
+}
+
+test "pkg rejects missing package cycles invalid names and option clashes" {
+    provide { std.sys.MemFs } {
+        let reg = pkg_registry_new()
+        let missing_err = try {
+            pkg_load(mut reg, "bloodtex_nonexistent_package", "", 2, 1)?
+            ""
+        } catch {
+            PkgError { kind, package_name, line, column, message } => {
+                assert kind == PKG_ERR_NOT_FOUND
+                assert package_name == "bloodtex_nonexistent_package"
+                assert line == 2 && column == 1
+                pkg_format_error(PkgError { kind, package_name, line, column, message }, "missing_package.tex")
+            },
+        }
+        assert missing_err.contains("missing_package.tex:2:1: error:")
+        assert missing_err.contains("bloodtex_nonexistent_package")
+
+        std.sys.write_text("cycle_a.sty", "\\RequirePackage{cycle_b}\n")?
+        std.sys.write_text("cycle_b.sty", "\\RequirePackage{cycle_a}\n")?
+        let reg2 = pkg_registry_new()
+        let cycle_kind = try {
+            pkg_load(mut reg2, "cycle_a", "", 1, 1)?
+            0
+        } catch {
+            PkgError { kind, .. } => kind,
+        }
+        assert cycle_kind == PKG_ERR_CYCLE
+        assert reg2.active_stack.len() == 0
+
+        let clash_kind = try {
+            pkg_load(mut reg, "graphicx", "demo", 1, 1)?
+            pkg_load(mut reg, "graphicx", "draft", 2, 1)?
+            0
+        } catch {
+            PkgError { kind, .. } => kind,
+        }
+        assert clash_kind == PKG_ERR_OPTION_CLASH
+
+        let bad_kind = try {
+            pkg_load(mut reg, "../escape", "", 1, 1)?
+            0
+        } catch {
+            PkgError { kind, .. } => kind,
+        }
+        assert bad_kind == PKG_ERR_INVALID_NAME
+    }
+}

@@ -1,0 +1,821 @@
+namespace bloodtex
+
+priv const CLI_ERR_PARSE: u64 = 1
+priv const CLI_ERR_USAGE: u64 = 2
+priv const CLI_ERR_IO: u64 = 3
+
+priv const DIAG_MATH_NONE: u64 = 0
+priv const DIAG_MATH_INLINE_DOLLAR: u64 = 1
+priv const DIAG_MATH_DISPLAY_DOLLAR: u64 = 2
+priv const DIAG_MATH_INLINE_PAREN: u64 = 3
+priv const DIAG_MATH_DISPLAY_BRACKET: u64 = 4
+
+priv struct CliArgs {
+    input_path: str,
+    output_path: str,
+    show_help: bool,
+}
+
+priv struct CliError {
+    kind: u64,
+    message: str,
+}
+
+priv struct Diagnostic {
+    path: str,
+    line: u64,
+    column: u64,
+    message: str,
+    source_line: str,
+}
+
+@derive(Copy, Eq)
+priv struct DiagBraceFrame {
+    line: u64,
+    column: u64,
+    saved_math: u64,
+    saved_math_line: u64,
+    saved_math_column: u64,
+    expect_math: u64,
+}
+
+priv struct CompileResult {
+    pdf: Vec<u8>,
+    token_count: u64,
+    block_count: u64,
+}
+
+priv struct CompileSummary {
+    input_path: str,
+    output_path: str,
+    token_count: u64,
+    block_count: u64,
+    pdf_bytes: u64,
+}
+
+priv fn usage_text() -> str {
+    "Usage: bloodtex [options] <input.tex>\n\nOptions:\n  -o, --output <path>  Write PDF output to <path>\n  -h, --help           Show this help message\n"
+}
+
+priv fn is_ascii_eq_ci(c: u8, lower: u8) -> bool {
+    c == lower || (c >= 'A' && c <= 'Z' && c + 32 == lower)
+}
+
+priv fn is_path_sep(c: u8) -> bool {
+    c == '/' || c == '\\'
+}
+
+priv fn cli_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn span_matches(s: str, start: u64, len: u64, lit: str) -> bool {
+    if len != lit.len() { return false }
+    for i in 0..len {
+        if s.byte(start + i) != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_text_box_cmd(tex: str, start: u64, len: u64) -> bool {
+    if span_matches(tex, start, len, "\\text") { return true }
+    if span_matches(tex, start, len, "\\textrm") { return true }
+    if span_matches(tex, start, len, "\\textbf") { return true }
+    if span_matches(tex, start, len, "\\textit") { return true }
+    if span_matches(tex, start, len, "\\texttt") { return true }
+    if span_matches(tex, start, len, "\\textsf") { return true }
+    if span_matches(tex, start, len, "\\mbox") { return true }
+    if span_matches(tex, start, len, "\\hbox") { return true }
+    if span_matches(tex, start, len, "\\intertext") { return true }
+    if span_matches(tex, start, len, "\\shortintertext") { return true }
+    false
+}
+
+priv fn has_tex_extension(path: str) -> bool {
+    let n = path.len()
+    let base_start: u64 = 0
+    for i in 0..n {
+        if is_path_sep(path.byte(i)) {
+            base_start = i + 1
+        }
+    }
+    if n - base_start <= 4 {
+        return false
+    }
+    path.byte(n - 4) == '.'
+        && is_ascii_eq_ci(path.byte(n - 3), 't')
+        && is_ascii_eq_ci(path.byte(n - 2), 'e')
+        && is_ascii_eq_ci(path.byte(n - 1), 'x')
+}
+
+/// Derive the default PDF path beside the input file, replacing a trailing .tex suffix in its basename.
+priv fn default_output_path(input_path: str) -> str {
+    if has_tex_extension(input_path) {
+        "${input_path[0..input_path.len() - 4]}.pdf"
+    } else {
+        "${input_path}.pdf"
+    }
+}
+
+/// Parse user CLI arguments (std.os.args(), where index 0 is already the first user argument).
+priv fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
+    let input_path = ""
+    let output_path = ""
+    let has_input = false
+    let has_output = false
+    let show_help = false
+    let options_done = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if !options_done && arg == "--" {
+            options_done = true
+            i += 1
+        } else if !options_done && (arg == "-h" || arg == "--help") {
+            show_help = true
+            i += 1
+        } else if !options_done && (arg == "-o" || arg == "--output") {
+            if has_output {
+                fail CliError {
+                    kind: CLI_ERR_USAGE,
+                    message: "output path specified more than once",
+                }
+            }
+            if i + 1 >= args.len() {
+                fail CliError {
+                    kind: CLI_ERR_USAGE,
+                    message: "missing output path after $arg",
+                }
+            }
+            let out = args[i + 1]
+            if out.is_empty() {
+                fail CliError {
+                    kind: CLI_ERR_USAGE,
+                    message: "output path cannot be empty",
+                }
+            }
+            output_path = out.clone()
+            has_output = true
+            i += 2
+        } else if !options_done && arg.starts_with("--output=") {
+            if has_output {
+                fail CliError {
+                    kind: CLI_ERR_USAGE,
+                    message: "output path specified more than once",
+                }
+            }
+            let out = arg[9..arg.len()]
+            if out.is_empty() {
+                fail CliError {
+                    kind: CLI_ERR_USAGE,
+                    message: "output path cannot be empty",
+                }
+            }
+            output_path = out.clone()
+            has_output = true
+            i += 1
+        } else if !options_done && !arg.is_empty() && arg.byte(0) == '-' {
+            fail CliError {
+                kind: CLI_ERR_USAGE,
+                message: "unknown option: $arg",
+            }
+        } else {
+            if has_input {
+                fail CliError {
+                    kind: CLI_ERR_USAGE,
+                    message: "unexpected extra argument: $arg",
+                }
+            }
+            if arg.is_empty() {
+                fail CliError {
+                    kind: CLI_ERR_USAGE,
+                    message: "input path cannot be empty",
+                }
+            }
+            input_path = arg.clone()
+            has_input = true
+            i += 1
+        }
+    }
+    if show_help {
+        return CliArgs { input_path: "", output_path: "", show_help: true }
+    }
+    if !has_input {
+        fail CliError {
+            kind: CLI_ERR_USAGE,
+            message: "missing input .tex file",
+        }
+    }
+    if !has_output {
+        output_path = default_output_path(input_path)
+    }
+    CliArgs { input_path, output_path, show_help: false }
+}
+
+/// Extract a single 1-indexed source line without trailing CR or LF (matching lexer LF/CRLF/CR rules).
+priv fn source_line_at(tex: str, target_line: u64) -> str {
+    if target_line == 0 {
+        return ""
+    }
+    let n = tex.len()
+    let line: u64 = 1
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n && line < target_line {
+        let b = tex.byte(i)
+        if b == '\r' {
+            let step: u64 = if i + 1 < n && tex.byte(i + 1) == '\n' { 2 } else { 1 }
+            line += 1
+            i += step
+            start = i
+        } else if b == '\n' {
+            line += 1
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if line != target_line {
+        return ""
+    }
+    let end = start
+    while end < n {
+        let b = tex.byte(end)
+        if b == '\n' || b == '\r' { break }
+        end += 1
+    }
+    tex[start..end].clone()
+}
+
+priv fn unclosed_math_message(mode: u64) -> str {
+    if mode == DIAG_MATH_DISPLAY_DOLLAR {
+        r"unmatched display math delimiter '$$'"
+    } else if mode == DIAG_MATH_INLINE_PAREN {
+        "unmatched inline math delimiter '\\('"
+    } else if mode == DIAG_MATH_DISPLAY_BRACKET {
+        "unmatched display math delimiter '\\['"
+    } else {
+        r"unmatched math delimiter '$'"
+    }
+}
+
+priv fn make_diagnostic(path: str, tex: str, line: u64, column: u64, message: str) -> Diagnostic {
+    Diagnostic {
+        path: path.clone(),
+        line,
+        column,
+        message: message.clone(),
+        source_line: source_line_at(tex, line),
+    }
+}
+
+/// Explain a ParseError using scanned tokens to describe the exact delimiter mismatch.
+priv fn diagnose_parse_error(path: str, tex: str, tokens: Vec<Token>, err: ParseError) -> Diagnostic {
+    let brace_stack: Vec<DiagBraceFrame> = []
+    let i: u64 = 0
+    let math_mode: u64 = DIAG_MATH_NONE
+    let math_line: u64 = 0
+    let math_column: u64 = 0
+    let pending_text_box = false
+
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.kind == TOK_OPEN {
+            let expect_math = if pending_text_box { DIAG_MATH_NONE } else { math_mode }
+            brace_stack.push(DiagBraceFrame {
+                line: t.line,
+                column: t.column,
+                saved_math: math_mode,
+                saved_math_line: math_line,
+                saved_math_column: math_column,
+                expect_math,
+            })
+            math_mode = expect_math
+            if pending_text_box {
+                math_line = 0
+                math_column = 0
+            }
+            pending_text_box = false
+            i += 1
+        } else if t.kind == TOK_CLOSE {
+            pending_text_box = false
+            if brace_stack.len() == 0 {
+                return make_diagnostic(path, tex, err.line, err.column, "unmatched closing brace '}'")
+            }
+            let top = brace_stack.len() - 1
+            let frame = brace_stack[top]
+            brace_stack.truncate(top)
+            if math_mode != frame.expect_math {
+                if math_mode != DIAG_MATH_NONE {
+                    return make_diagnostic(path, tex, err.line, err.column, unclosed_math_message(math_mode))
+                }
+                return make_diagnostic(path, tex, err.line, err.column, "math delimiter closed before closing brace '}'")
+            }
+            math_mode = frame.saved_math
+            math_line = frame.saved_math_line
+            math_column = frame.saved_math_column
+            i += 1
+        } else if t.kind == TOK_MATH {
+            pending_text_box = false
+            let is_double = i + 1 < tokens.len() && tokens[i + 1].kind == TOK_MATH && tokens[i + 1].start == t.start + t.len
+            if math_mode == DIAG_MATH_NONE {
+                if is_double {
+                    math_mode = DIAG_MATH_DISPLAY_DOLLAR
+                    math_line = t.line
+                    math_column = t.column
+                    i += 2
+                } else {
+                    math_mode = DIAG_MATH_INLINE_DOLLAR
+                    math_line = t.line
+                    math_column = t.column
+                    i += 1
+                }
+            } else if math_mode == DIAG_MATH_INLINE_DOLLAR {
+                math_mode = DIAG_MATH_NONE
+                math_line = 0
+                math_column = 0
+                i += 1
+            } else if math_mode == DIAG_MATH_DISPLAY_DOLLAR {
+                if is_double {
+                    math_mode = DIAG_MATH_NONE
+                    math_line = 0
+                    math_column = 0
+                    i += 2
+                } else {
+                    return make_diagnostic(path, tex, err.line, err.column, r"mismatched math delimiter: expected '$$' to close display math")
+                }
+            } else {
+                return make_diagnostic(path, tex, err.line, err.column, r"unexpected '$' inside math mode")
+            }
+        } else if t.kind == TOK_COMMAND {
+            if span_matches(tex, t.start, t.len, "\\(") {
+                pending_text_box = false
+                if math_mode != DIAG_MATH_NONE {
+                    return make_diagnostic(path, tex, err.line, err.column, "unexpected '\\(' inside math mode")
+                }
+                math_mode = DIAG_MATH_INLINE_PAREN
+                math_line = t.line
+                math_column = t.column
+            } else if span_matches(tex, t.start, t.len, "\\)") {
+                pending_text_box = false
+                if math_mode != DIAG_MATH_INLINE_PAREN {
+                    return make_diagnostic(path, tex, err.line, err.column, "unmatched closing math delimiter '\\)'")
+                }
+                math_mode = DIAG_MATH_NONE
+                math_line = 0
+                math_column = 0
+            } else if span_matches(tex, t.start, t.len, "\\[") {
+                pending_text_box = false
+                if math_mode != DIAG_MATH_NONE {
+                    return make_diagnostic(path, tex, err.line, err.column, "unexpected '\\[' inside math mode")
+                }
+                math_mode = DIAG_MATH_DISPLAY_BRACKET
+                math_line = t.line
+                math_column = t.column
+            } else if span_matches(tex, t.start, t.len, "\\]") {
+                pending_text_box = false
+                if math_mode != DIAG_MATH_DISPLAY_BRACKET {
+                    return make_diagnostic(path, tex, err.line, err.column, "unmatched closing math delimiter '\\]'")
+                }
+                math_mode = DIAG_MATH_NONE
+                math_line = 0
+                math_column = 0
+            } else {
+                pending_text_box = is_text_box_cmd(tex, t.start, t.len)
+            }
+            i += 1
+        } else if t.kind == TOK_TEXT || t.kind == TOK_NEWLINE {
+            let all_ws = cli_is_ascii_ws(tex.byte(t.start))
+            while i + 1 < tokens.len() && (tokens[i + 1].kind == TOK_TEXT || tokens[i + 1].kind == TOK_NEWLINE) {
+                i += 1
+                if !cli_is_ascii_ws(tex.byte(tokens[i].start)) {
+                    all_ws = false
+                }
+            }
+            if !all_ws {
+                pending_text_box = false
+            }
+            i += 1
+        } else {
+            pending_text_box = false
+            i += 1
+        }
+    }
+
+    if brace_stack.len() != 0 {
+        let top = brace_stack[brace_stack.len() - 1]
+        if math_mode != top.expect_math && math_mode != DIAG_MATH_NONE {
+            return make_diagnostic(path, tex, err.line, err.column, unclosed_math_message(math_mode))
+        }
+        return make_diagnostic(path, tex, err.line, err.column, "unmatched opening brace '{'")
+    }
+    if math_mode != DIAG_MATH_NONE {
+        return make_diagnostic(path, tex, err.line, err.column, unclosed_math_message(math_mode))
+    }
+    make_diagnostic(path, tex, err.line, err.column, "invalid LaTeX syntax")
+}
+
+priv fn caret_line(column: u64) -> str {
+    let col = if column == 0 { 1 } else { column }
+    if col > 256 {
+        return ""
+    }
+    let pad = "  "
+    for _ in 1..col {
+        pad.push(" ")
+    }
+    pad.push("^")
+    pad
+}
+
+/// Format a source-aware diagnostic message with source snippet and caret line when available.
+priv fn format_diagnostic(diag: Diagnostic) -> str {
+    let header = "${diag.path}:${diag.line}:${diag.column}: error: ${diag.message}"
+    if diag.source_line.is_empty() {
+        return header
+    }
+    let caret = caret_line(diag.column)
+    if caret.is_empty() {
+        return "$header\n  ${diag.source_line}"
+    }
+    "$header\n  ${diag.source_line}\n$caret"
+}
+
+priv fn exit_code_for_error(kind: u64) -> u8 {
+    if kind == CLI_ERR_USAGE {
+        2
+    } else {
+        1
+    }
+}
+
+/// Run the fused single-pass parse -> layout -> PDF pipeline with source-aware parse diagnostics.
+priv fn compile_source(input_path: str, tex: str) -> CompileResult fails { CliError } {
+    let rendered = try {
+        bloodtex.parse_and_render(tex)?
+    } catch {
+        ParseError { line, column } => {
+            let tokens = bloodtex.scan(tex)
+            let diag = diagnose_parse_error(input_path, tex, tokens, ParseError { line, column })
+            fail CliError {
+                kind: CLI_ERR_PARSE,
+                message: format_diagnostic(diag),
+            }
+        },
+    }
+    let token_count = rendered.token_count
+    let block_count = rendered.block_count
+    if rendered.pdf.len() == 0 {
+        fail CliError {
+            kind: CLI_ERR_IO,
+            message: "$input_path: error: renderer produced empty PDF output",
+        }
+    }
+    CompileResult {
+        pdf: rendered.pdf,
+        token_count,
+        block_count,
+    }
+}
+
+priv fn read_input_text(input_path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    try {
+        std.sys.Fs.read_text(input_path)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError {
+            kind: CLI_ERR_IO,
+            message: "$input_path: error: could not read input file",
+        },
+        std.Malformed { .. } => fail CliError {
+            kind: CLI_ERR_IO,
+            message: "$input_path: error: input file is not valid UTF-8",
+        },
+    }
+}
+
+priv fn write_output_pdf(output_path: str, pdf: Vec<u8>) needs { std.sys.Fs } fails { CliError } {
+    try {
+        std.sys.Fs.write(output_path, pdf)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError {
+            kind: CLI_ERR_IO,
+            message: "$output_path: error: could not write PDF output file",
+        },
+    }
+}
+
+/// Compile a .tex file on the active Fs service and write the resulting PDF.
+priv fn compile_file(input_path: str, output_path: str) -> CompileSummary needs { std.sys.Fs } fails { CliError } {
+    let tex = read_input_text(input_path)?
+    let result = compile_source(input_path, tex)?
+    let pdf_bytes = result.pdf.len()
+    let token_count = result.token_count
+    let block_count = result.block_count
+    write_output_pdf(output_path, result.pdf)?
+    CompileSummary {
+        input_path: input_path.clone(),
+        output_path: output_path.clone(),
+        token_count,
+        block_count,
+        pdf_bytes,
+    }
+}
+
+/// Execute the CLI against user arguments (matching std.os.args()) and return the process exit status.
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let parsed = parse_args(args)?
+        if parsed.show_help {
+            std.sys.Stdio.write_out(usage_text())?
+            0
+        } else {
+            let summary = compile_file(parsed.input_path, parsed.output_path)?
+            std.sys.Stdio.write_out(
+                "wrote ${summary.output_path} (${summary.pdf_bytes} bytes, ${summary.block_count} blocks, ${summary.token_count} tokens)\n"
+            )?
+            0
+        }
+    } catch {
+        CliError { kind, message } => {
+            let err_text = if kind == CLI_ERR_USAGE {
+                "bloodtex: error: $message\n\n${usage_text()}"
+            } else {
+                "$message\n"
+            }
+            try {
+                std.sys.Stdio.write_err_bytes(err_text)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    // Best-effort diagnostic output; preserve the original CLI exit code.
+                    let _ = kind
+                },
+            }
+            exit_code_for_error(kind)
+        },
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+test "default output path replaces .tex extension in basename only" {
+    assert default_output_path("paper.tex") == "paper.pdf"
+    assert default_output_path("PAPER.TEX") == "PAPER.pdf"
+    assert default_output_path("dir/sub/doc.tex") == "dir/sub/doc.pdf"
+    assert default_output_path("C:\\docs\\paper.tex") == "C:\\docs\\paper.pdf"
+    assert default_output_path("dir.tex/notes") == "dir.tex/notes.pdf"
+    assert default_output_path("notes") == "notes.pdf"
+    assert default_output_path(".tex") == ".tex.pdf"
+    assert default_output_path("a.tex/") == "a.tex/.pdf"
+}
+
+test "parse args handles default output and explicit output flags" {
+    let a = parse_args(["doc.tex"])?
+    assert a.input_path == "doc.tex"
+    assert a.output_path == "doc.pdf"
+    assert !a.show_help
+
+    let b = parse_args(["doc.tex", "-o", "out.pdf"])?
+    assert b.input_path == "doc.tex"
+    assert b.output_path == "out.pdf"
+
+    let c = parse_args(["-o", "out.pdf", "doc.tex"])?
+    assert c.input_path == "doc.tex"
+    assert c.output_path == "out.pdf"
+
+    let d = parse_args(["doc.tex", "--output", "build/out.pdf"])?
+    assert d.input_path == "doc.tex"
+    assert d.output_path == "build/out.pdf"
+
+    let e = parse_args(["doc.tex", "--output=build/eq.pdf"])?
+    assert e.input_path == "doc.tex"
+    assert e.output_path == "build/eq.pdf"
+
+    let f = parse_args(["--", "-weird.tex"])?
+    assert f.input_path == "-weird.tex"
+    assert f.output_path == "-weird.pdf"
+
+    let h = parse_args(["--help"])?
+    assert h.show_help
+}
+
+test "parse args rejects invalid invocations" {
+    assert (try {
+        let _ = parse_args([])?
+        false
+    } catch {
+        CliError { kind, .. } => kind == CLI_ERR_USAGE,
+    })
+
+    assert (try {
+        let _ = parse_args(["-o", "out.pdf"])?
+        false
+    } catch {
+        CliError { kind, .. } => kind == CLI_ERR_USAGE,
+    })
+
+    assert (try {
+        let _ = parse_args(["doc.tex", "-o"])?
+        false
+    } catch {
+        CliError { kind, .. } => kind == CLI_ERR_USAGE,
+    })
+
+    assert (try {
+        let _ = parse_args(["doc.tex", "--output="])?
+        false
+    } catch {
+        CliError { kind, .. } => kind == CLI_ERR_USAGE,
+    })
+
+    assert (try {
+        let _ = parse_args(["doc.tex", "-o", "a.pdf", "-o", "b.pdf"])?
+        false
+    } catch {
+        CliError { kind, .. } => kind == CLI_ERR_USAGE,
+    })
+
+    assert (try {
+        let _ = parse_args(["a.tex", "b.tex"])?
+        false
+    } catch {
+        CliError { kind, .. } => kind == CLI_ERR_USAGE,
+    })
+
+    assert (try {
+        let _ = parse_args(["--unknown"])?
+        false
+    } catch {
+        CliError { kind, .. } => kind == CLI_ERR_USAGE,
+    })
+}
+
+test "diagnose unmatched close brace reports line column and caret" {
+    let tex = "ok\na }b"
+    let tokens = bloodtex.scan(tex)
+    let formatted = try {
+        let _ = bloodtex.parse(tex)?
+        ""
+    } catch {
+        ParseError { line, column } => {
+            let diag = diagnose_parse_error("sample.tex", tex, tokens, ParseError { line, column })
+            assert diag.line == 2
+            assert diag.column == 3
+            assert diag.source_line == "a }b"
+            format_diagnostic(diag)
+        },
+    }
+    assert formatted.contains("sample.tex:2:3: error: unmatched closing brace '}'")
+    assert formatted.contains("\n  a }b\n    ^")
+}
+
+test "diagnose unmatched open brace pinpoints nested unclosed delimiter" {
+    let tex = "\\section{a}\n\\subsection{b\ntext"
+    let tokens = bloodtex.scan(tex)
+    let formatted = try {
+        let _ = bloodtex.parse(tex)?
+        ""
+    } catch {
+        ParseError { line, column } => {
+            let diag = diagnose_parse_error("nested.tex", tex, tokens, ParseError { line, column })
+            assert diag.line == 2
+            assert diag.column == 12
+            assert diag.source_line == "\\subsection{b"
+            format_diagnostic(diag)
+        },
+    }
+    assert formatted.contains("nested.tex:2:12: error: unmatched opening brace '{'")
+
+    let outer = "{\n  {ok}\n"
+    let outer_tokens = bloodtex.scan(outer)
+    let outer_diag = try {
+        let _ = bloodtex.parse(outer)?
+        ""
+    } catch {
+        ParseError { line, column } => {
+            let d = diagnose_parse_error("outer.tex", outer, outer_tokens, ParseError { line, column })
+            assert d.line == 1
+            assert d.column == 1
+            d.message
+        },
+    }
+    assert outer_diag.contains("unmatched opening brace")
+}
+
+test "diagnose math delimiter mismatches and line endings" {
+    let cases: Vec<(str, u64, u64, str)> = [
+        ("ok\r\n$$x + y\r\n", 2, 1, r"unmatched math delimiter '$'"),
+        ("a\r$$$$x", 2, 1, r"unmatched display math delimiter '$$'"),
+        ("$$$$x$$", 1, 4, r"expected '$$'"),
+        ("\\(x\\]", 1, 4, "unmatched closing math delimiter '\\]'"),
+        (r"{$x}", 1, 2, r"unmatched math delimiter '$'"),
+        (r"$$\text{x$}$$", 1, 10, r"unmatched math delimiter '$'"),
+        (r"$$\text{x", 1, 8, "unmatched opening brace '{'"),
+        (r"\(x$", 1, 4, r"unexpected '$' inside math mode"),
+        (r"${x$}", 1, 5, "math delimiter closed before closing brace '}'"),
+    ]
+    for c in cases {
+        let (tex, want_line, want_col, want_msg) = c
+        let tokens = bloodtex.scan(tex)
+        let msg = try {
+            let _ = bloodtex.parse(tex)?
+            ""
+        } catch {
+            ParseError { line, column } => {
+                let diag = diagnose_parse_error("math.tex", tex, tokens, ParseError { line, column })
+                assert diag.line == want_line
+                assert diag.column == want_col
+                diag.message
+            },
+        }
+        assert msg.contains(want_msg)
+    }
+    assert source_line_at("one\rtwo\r\nthree\nfour", 2) == "two"
+    assert source_line_at("one\rtwo\r\nthree\nfour", 3) == "three"
+    assert source_line_at("one\rtwo\r\nthree\nfour", 4) == "four"
+}
+
+test "compile_file compiles .tex to PDF with MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("paper.tex", "\\section{Intro}\nHello from BloodTex.")?
+        let summary = compile_file("paper.tex", "paper.pdf")?
+        assert summary.input_path == "paper.tex"
+        assert summary.output_path == "paper.pdf"
+        assert summary.token_count > 0
+        assert summary.block_count > 0
+        assert summary.pdf_bytes >= 5
+        let written = std.sys.Fs.read("paper.pdf")?
+        let view = written.view_of()
+        assert written.len() == summary.pdf_bytes
+        assert std.bytes.starts_with(view, std.bytes.of_str("%PDF-1.4\n").view_of())
+        assert std.bytes.ends_with(view, std.bytes.of_str("%%EOF\n").view_of())
+    }
+}
+
+test "run_cli prints help and rejects invalid usage with Capture" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run_cli(["--help"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: bloodtex")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run_cli([]) == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("missing input .tex file")
+        assert err.contains("Usage: bloodtex")
+    }
+}
+
+test "run_cli compiles default and explicit paths with MemFs and Capture" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("dir")?
+        std.sys.write_text("dir/doc.tex", "\\section{Title}\nBody")?
+        assert run_cli(["dir/doc.tex"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("wrote dir/doc.pdf")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let pdf = std.sys.Fs.read("dir/doc.pdf")?
+        let view = pdf.view_of()
+        assert std.bytes.starts_with(view, std.bytes.of_str("%PDF-1.4\n").view_of())
+        assert std.bytes.ends_with(view, std.bytes.of_str("%%EOF\n").view_of())
+
+        assert run_cli(["dir/doc.tex", "-o", "dir/custom.pdf"]) == 0
+        assert std.sys.Fs.read("dir/custom.pdf")?.len() > 0
+    }
+}
+
+test "run_cli reports missing, invalid utf8, and parse errors with MemFs and Capture" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run_cli(["missing.tex"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("missing.tex")
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let invalid: Vec<u8> = [0xFF, 0xFE]
+        std.sys.Fs.write("invalid.tex", invalid)?
+        assert run_cli(["invalid.tex"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("not valid UTF-8")
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("bad.tex", "\\section{Intro\nbody")?
+        assert run_cli(["bad.tex"]) == 1
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("bad.tex:1:9: error: unmatched opening brace '{'")
+        assert err.contains("\\section{Intro")
+        assert err.contains("^")
+    }
+}
+
+test "compile_source integrates scan parse layout and pdf omitting comments" {
+    let tex = "\\section{Intro}\n% secret-comment-token\nHello \\$5 \\{world\\}.\n"
+    let result = compile_source("integration.tex", tex)?
+    assert result.token_count > 0
+    assert result.block_count > 0
+    let view = result.pdf.view_of()
+    let header = std.bytes.of_str("%PDF-1.4\n")
+    let eof = std.bytes.of_str("%%EOF\n")
+    assert std.bytes.starts_with(view, header.view_of())
+    assert std.bytes.ends_with(view, eof.view_of())
+    let intro = std.bytes.of_str("(Intro) Tj")
+    assert std.bytes.find(view, 0, view.len(), intro.view_of()) < view.len()
+    let secret = std.bytes.of_str("secret-comment-token")
+    assert std.bytes.find(view, 0, view.len(), secret.view_of()) == view.len()
+}

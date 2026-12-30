@@ -1,0 +1,130 @@
+# BloodTex Verification Guide and Status
+
+Status: **UNVERIFIED — NOT AT PARITY**. All 42 cases in [manifest.json](../tests/parity/manifest.json) remain `pending_unverified` for BloodTex. A 42-case reference LaTeX oracle run has completed (28 passed; 14 non-passed), but no BloodTex corpus parity or full Blood `0.0.22` project verification is claimed; `parity_claimed` remains `false`.
+
+## Current baseline and prior findings
+
+- **Pinned toolchain target**: [package.blood](../package.blood) pins `anomalyco/blood` toolchain `"0.0.22"`, entry `bloodtex.main`, capabilities `[.Fs, .Env, .Stdio]`.
+- **Prior isolated Blood `0.0.21` findings (not `0.0.22` verification)**:
+  - An initial isolated Blood `0.0.21` scratch check reported duplicate `bloodtex.is_ascii_ws` in [cli.blood](../cli.blood) and [layout.blood](../layout.blood), and an unterminated string at [parser.blood](../parser.blood#L321).
+  - After renaming the helpers (`cli_is_ascii_ws` in [cli.blood](../cli.blood), `layout_is_ascii_ws` in [layout.blood](../layout.blood)) and changing line 321 in [parser.blood](../parser.blood#L321) to `r"${x"`, the next isolated `0.0.21` check reported a `syntax_error` at [parser.blood](../parser.blood#L316) for `"${x$}"`.
+  - Do **not** claim Blood `0.0.22` verification from any `0.0.21` result.
+- **Observed CLI contract** (static inspection of [cli.blood](../cli.blood)):
+  - `bloodtex [options] <input.tex>`
+  - Options: `-o, --output <path>`, `-h, --help`, and `--` end-of-options marker.
+  - Exit codes: `0` on success/help, `1` on parse or I/O error, `2` on CLI usage error.
+  - Parse diagnostics format: `<path>:<line>:<column>: error: <message>` followed by the source line and caret line when available.
+- **Observed PDF writer behavior** (static inspection of [pdf.blood](../pdf.blood)):
+  - Emits PDF 1.4 (`%PDF-1.4\n` ... `%%EOF\n`), uncompressed content streams, Type1 `/Helvetica` and `/Helvetica-Bold` with `/Encoding /WinAnsiEncoding`, and a traditional 20-byte `xref` table.
+  - Note for Unicode cases (`uni-01`..`uni-04`): `pdf.blood` currently octal-escapes raw UTF-8 bytes inside `/WinAnsiEncoding` literal strings. Under PDF WinAnsiEncoding (Windows-1252), multi-byte UTF-8 sequences (e.g., `caf\303\251`) decode as mojibake (`cafÃ©`) rather than `é`. [run_parity.ps1](../tests/parity/run_parity.ps1) intentionally decodes single-byte PDF strings strictly as WinAnsi (unless UTF-16BE BOM or `pdftotext` is used) so this encoding gap is exposed instead of masked.
+- **Observed host environment**:
+  - Windows PowerShell `5.1.26100.10248`
+  - Python `3.11` (`$env:LOCALAPPDATA\Programs\Python\Python311\python.exe`)
+  - `pdftotext`, `pdfinfo`, `qpdf`, `pdftoppm`, `pdflatex`, `xelatex`: all `NOT_FOUND` on `PATH` during runner authoring.
+
+## Parity runner usage
+
+Runner script: [tests/parity/run_parity.ps1](../tests/parity/run_parity.ps1) (pure ASCII, compatible with Windows PowerShell 5.1 and PowerShell 7+). It never modifies [manifest.json](../tests/parity/manifest.json), corpus `.tex`/`.sty` fixtures, Blood sources, or git state, and always writes `parity_claimed: false` in its reports.
+
+### 1. Validate manifest integrity only
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\parity\run_parity.ps1 -ValidateManifestOnly
+```
+
+Checks `total_cases` (42), unique safe IDs, `expected_exit`, `passes_required`, category totals, primary `.tex` files, declared `auxiliary_files`/`auxiliary_fixtures`, and external tool availability.
+
+### 2. Dry run (inspect planned commands without executing BloodTex)
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\parity\run_parity.ps1 -DryRun
+# Optional filters:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\parity\run_parity.ps1 -DryRun -Milestone 1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\parity\run_parity.ps1 -DryRun -Category errors
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\parity\run_parity.ps1 -DryRun -CaseId doc-01-minimal-article,err-01-unclosed-brace
+```
+
+### 3. Execute against a built BloodTex binary
+
+Once the Blood `0.0.22` build produces `bloodtex.exe`, run:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\parity\run_parity.ps1 -BloodTexPath <path\to\bloodtex.exe>
+```
+
+Useful flags:
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `-BloodTexPath` | *(required to execute)* | Path to built `bloodtex` CLI executable. |
+| `-OutputRoot` | `.\out\parity` | Root directory for per-case isolated artifacts and reports. |
+| `-CaseId` / `-Category` / `-Milestone` | *(all 42 cases)* | Filter subset of cases to execute. |
+| `-UseSourceWorkingDir` | `false` | Run with cwd set to the source `.tex` parent directory instead of the staged `out/parity/<id>/work/` directory (output PDF still goes to `out/parity/<id>/`). |
+| `-NoExternalTools` | `false` | Force built-in PowerShell PDF validation and stream text extraction even if `pdftotext`/`pdfinfo`/`qpdf` are installed. |
+| `-QpdfPath` | `""` | Explicit existing `qpdf.exe` path; validated without PATH fallback, recorded as `qpdf_source=explicit`, and ignored with a warning when `-NoExternalTools` is set. |
+| `-TimeoutSeconds` | `60` | Per-pass process timeout before killing and failing the case. |
+| `-ReportPath` / `-MarkdownReportPath` | `<OutputRoot>\results.json` / `results.md` | Explicit output paths for structured JSON and Markdown summary reports. |
+
+Per-case artifacts written under `<OutputRoot>\<case-id>\`:
+
+- `work\` (when staged): isolated copy of the case `.tex` file and its declared `auxiliary_files` so relative `\input` / `.sty` resolve and generated `.aux`/`.toc`/`.lof`/`.lot` files persist across passes without polluting `tests/parity/`.
+- `pass<N>.stdout.txt`, `pass<N>.stderr.txt`: captured UTF-8 streams for each pass.
+- `<stem>.pdf` (positive cases): output PDF artifact.
+- `extracted_text.txt` (positive cases): text extracted by `pdftotext` or the built-in content-stream extractor.
+
+## What `run_parity.ps1` verifies
+
+1. **Exit status and pass handling**:
+   - `expected_exit: "zero"`: every pass (`passes_required`: 1 or 2) must exit `0` without timing out.
+   - `expected_exit: "nonzero"`: exit code must be nonzero and no output PDF may remain at the target path.
+2. **Diagnostics and source locations**:
+   - Checks every string in `assertions.required_diagnostics` (on both error cases and warning-only exit-`0` case `ref-03-undefined-and-duplicate`).
+   - Checks `assertions.expected_line` and `assertions.expected_column` when specified (matching `:<line>:<column>` or `line <line> ... col[umn] <column>`).
+3. **PDF markers and `xref` structure** (positive cases):
+   - Non-empty file starting with `%PDF-<x.y>` and ending with `%%EOF`.
+   - Parses the final `startxref <offset>` and validates traditional `xref` tables: subsection headers, exact 20-byte entry format, `n`/`f` flag, in-use byte offsets pointing directly to `<obj> <gen> obj`, `trailer` `/Size` and `/Root`, and `/Type /Catalog` -> `/Pages` `/Count` consistency with traversed `/Page` objects.
+   - Detects PDF 1.5+ `/Type /XRef` streams and marks structural xref validation incomplete unless `qpdf --check` is available and exits `0`.
+   - Runs `qpdf --check` and `pdfinfo` automatically when found on `PATH`.
+   - Records informational `has_link_annotations` (`/Subtype /Link`) and `has_outlines` (`/Type /Outlines`) flags (useful when reviewing `ref-02-citations-and-hyperref`).
+4. **Page geometry and text assertions**:
+   - Checks `assertions.min_pages` against traversed `/Page` count (or `/Count` / `pdfinfo`).
+   - Checks `assertions.page_size` against `/MediaBox` (`letter`: 612 x 792 pt, `a4`: 595.28 x 841.89 pt, tolerance ±2 pt).
+   - Extracts text via `pdftotext -enc UTF-8 <pdf> -` when available, otherwise via the built-in PDF content-stream tokenizer (`BT`/`ET`, case-sensitive `Tf`/`Tm`/`Td`/`TD`/`T*`/`Tj`/`TJ`/`'`/`"`, nested literal parens, octal/escape decoding, hex strings including UTF-16BE BOM, single `/FlateDecode` zlib decompression, and WinAnsi single-byte decoding).
+   - Checks every string in `assertions.required_text` (exact match; notes whitespace-collapsed matches as failures with explanation) and rejects any string in `assertions.absent_text`.
+
+## Limitations and remaining gates before declaring parity
+
+Passing `run_parity.ps1` alone does **not** establish LaTeX parity. All of the following remain required per [docs/PARITY.md](./PARITY.md):
+
+1. **Blood `0.0.22` toolchain gate**: record actual `blood --version` (`0.0.22`), `blood check`, `blood lint`, `blood test`, and `blood build` outputs once the `0.0.22` toolchain is ready.
+2. **Real corpus execution**: run `run_parity.ps1 -BloodTexPath <built bloodtex.exe>` across all 42 cases and inspect `results.json`, `results.md`, stderr logs, and PDF artifacts. Keep cases `pending_unverified` in `manifest.json` until verified against real output.
+3. **External PDF validation**: `qpdf` 12.4.4 is now installed per-user and verified; use its explicit bin path or `-AdditionalSearchPaths` for PDF 1.5+ XRef streams and deep syntax checks. `pdfinfo` and `pdftotext` remain available. BloodTex PDF validation is still pending; the built-in extractor intentionally does not decode `/ToUnicode` CMaps or FlateDecode predictors > 1 and emits warnings when encountered.
+4. **Reference LaTeX oracle comparison**: run `pdflatex` (and `xelatex` for `uni-01`..`uni-04`) with `-interaction=nonstopmode -halt-on-error` into an isolated `out/reference/<case-id>/` directory when a TeX distribution is available.
+5. **Visual rendering inspection**: rasterize pages (e.g., `pdftoppm -png`) and visually verify font sizes (`sty-02`), style scoping/reversion (`sty-04`), math layout, table rules, headers/footers, float placement, link annotations, and complex/RTL script shaping (`uni-03`).
+
+## Executed verification log (this session)
+
+Runner validation and synthetic self-tests were delegate-reported; the parent independently parsed the PowerShell scripts and ran manifest/dry-run validation. The parent also ran isolated Blood 0.0.21 scratch checks and a CLI smoke compilation; these are preliminary only and do not verify Blood 0.0.22. The 42-case reference LaTeX oracle run has now completed with real output (28 passed; 14 non-passed), and the parent independently validated its runner/report and all 31 PDFs/55 PNGs with Poppler and byte checks. **No BloodTex corpus execution or parity claim occurred; direct visual inspection remains pending because vision is disabled.**
+
+| Command / Check | Result | Notes |
+| --- | --- | --- |
+| ASCII check on `tests/parity/run_parity.ps1` | `non_ascii_bytes=0` | Safe on Windows PowerShell 5.1 without BOM. |
+| `run_parity.ps1 -ValidateManifestOnly` | Exit `0` (`MANIFEST_OK`) | 42 cases, 0 warnings, `parity_claimed=false`; all 6 external PDF/TeX tools reported `NOT_FOUND`. |
+| `run_parity.ps1 -DryRun` | Exit `0` (`DRY_RUN_OK`) | `selected=42/42`, `executed=0`, `pending_unverified=42`, `parity_claimed=false`. |
+| `run_parity.ps1 -DryRun -Milestone 1` | Exit `0` (`DRY_RUN_OK`) | `selected=15/42`, `executed=0`, `pending_unverified=15`, `parity_claimed=false`. |
+| Scratch self-test (`stub_bloodtex.exe` in agent scratch dir) | `SELF_TEST_ALL_PASSED` (12/12 expected outcomes, runner exit `1` due to intentional `fail-*` cases) | Verified Letter 3-page PDF, `TJ` kerning spacing, UTF-16BE hex string, A4 `/FlateDecode` PDF, 2-pass `.aux` staging without source-dir leakage, warning-only exit-`0` case, WinAnsi rejection of raw UTF-8 `\303\251`, corrupt `xref` offset detection, leaked `absent_text` detection, missing `%%EOF`, PDF 1.5 XRef stream flagging, `:4:16:` match/mismatch, leftover-PDF rejection on negative case, and unchanged `manifest.json` SHA-256. Caught and fixed two PowerShell 5.1 bugs during self-testing (`@($genericList)` inside `[PSCustomObject]` and case-insensitive `-eq` colliding `Tj`/`TJ`). |
+| Parent AST parse of `run_parity.ps1` and `verify-blood-022.ps1` | `PARSE_OK`, `errors=0` | `run_parity.ps1`: 12,706 tokens; `verify-blood-022.ps1`: 2,378 tokens. |
+| Parent `run_parity.ps1 -ValidateManifestOnly` | Exit `0`, `MANIFEST_OK` | 42 cases, 0 warnings, `parity_claimed=false`; all six external PDF/TeX tools remained `NOT_FOUND`. |
+| Parent `run_parity.ps1 -DryRun` with temporary output/report paths | Exit `0`, `DRY_RUN_OK` | `selected=42/42`, `executed=0`, `pending_unverified=42`, `parity_claimed=false`; no case was executed. |
+| Parent full isolated Blood 0.0.21 `check`/`test`/`build` | `ok: check`; `passed=62 failed=0`; build succeeded | All current `.blood` files were copied to an isolated scratch package; preliminary only. |
+| Parent full isolated Blood 0.0.21 `lint --all-errors` | Exit `1` | `unwired_export` findings for environment/math/package/Unicode APIs plus `large_copy_struct` and `swappable_str_params` advice; production integration is required. |
+| Parent CLI smoke on `inspect.tex` | `PROCESS_EXIT=0`, `SMOKE_OK` | Inspected an 800-byte PDF: `%PDF-1.4`, `(Intro) Tj`, `(Hello world.) Tj`, `%%EOF`, and `startxref` present; no comment-token leak. |
+| Parent `verify-blood-022.ps1` negative version test with explicit Blood 0.0.21 | `VERIFIER_PROCESS_EXIT=3` | `summary.json` recorded `status=failed` and `version_matched=false`; it aborted before `check`/`lint`/`test`/`build` and did not poll the extraction. |
+| Parent safe per-user QPDF extraction and explicit verifier | `SAFE_EXTRACTION_OK`; `qpdf version 12.4.4`, exit `0`; discovery `FOUND=6/6` | 243 files and nine companion DLLs extracted with path checks; archive and executable hashes recorded; no PATH/registry/machine-scope changes. |
+| Parent `qpdf --check` across reference PDFs | `QPDF_REFERENCE_CHECKS_OK`: `passed=31 warnings=0 failures=0` | Syntactic structure only; no content, visual, Blood 0.0.22 full-project, or parity claim. |
+| Parent reference diagnostic hardening self-test | `SELFTEST_SUMMARY: passed=37 failed=0`; both scripts AST-clean and ASCII-only | Bare numeric tokens now require expected line/column context; conservative 79-column wrap handling prevents unrelated-line joins. |
+| Parent hardened three-case reference subset | `selected=3 executed=3 passed=0 assertion_mismatch=2 unexpected_exit=1`; runner exit `1` expected | `err-01` unexpected exit; `err-03`/`err-06` each emit one line/column mismatch without duplicate bare-digit errors; manifest unchanged and no parity claim. |
+| Parent parity-runner explicit QPDF path self-test | `SELFTEST_SUMMARY: passed=40 failed=0`; both scripts AST-clean and ASCII-only | Explicit path validation, `-NoExternalTools` precedence, report source metadata, manifest/dry-run behavior, and missing-path process exit `2` verified; no Blood binary or corpus executed. |
+| Parent QPDF-path correctness hardening | `SELFTEST_SUMMARY: passed=87 failed=0`; both scripts AST-clean and ASCII-only; direct CLI/dry-run checks passed | Root-relative/extended-path rejection, application-only command discovery, single resolution with exit `2`, report metadata, and the case-insensitive variable collision were repaired; explicit override, disabled tools, missing-path exit `2`, and no dry-run output root verified; no Blood binary or corpus executed. |
+| Parent explicit-path full 42-case reference rerun | `selected=42 executed=42 passed=28 assertion_mismatch=9 missing_package=4 unexpected_exit=1`; runner exit `1` expected | Explicit MiKTeX/Poppler paths and isolated temp output; independent `qpdf --check` passed 31/31 PDFs and PNG signature/IHDR checks passed 55/55; manifest hash unchanged; no installs, visual inspection, Blood 0.0.22 full verification, or parity claim. |
+| Parent reference tool-path self-test | `SELFTEST_SUMMARY: passed=22 failed=0`; both scripts AST-clean and ASCII-only | Explicit path/candidate/PATH discovery, application-only shadowing, QPDF-disabled policy, missing-explicit exit `2` with stderr, dry-run side-effect checks, and unchanged manifest verified; real `sty-03` subset compiled with QPDF/PNG checks passing; no parity claim. |

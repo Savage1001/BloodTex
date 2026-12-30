@@ -1,0 +1,26 @@
+\documentclass[11pt]{article}
+
+\setcounter{secnumdepth}{2}
+\setcounter{tocdepth}{2}
+
+\begin{document}
+
+\tableofcontents
+
+\section*{Executive Summary}
+\addcontentsline{toc}{section}{Executive Summary}
+Unnumbered section explicitly added to the table of contents.
+
+\section{Visible Section}
+Numbered at depth 1.
+
+\subsection{Visible Subsection}
+Numbered at depth 2.
+
+\subsubsection{Hidden Subsubsection}
+Should be unnumbered and excluded from the table of contents.
+
+\subsection*{Unnumbered Subsection}
+Does not increment the subsection counter.
+
+\end{document}

@@ -1,0 +1,24 @@
+\documentclass[11pt]{article}
+\usepackage{xcolor}
+\usepackage[demo]{graphicx}
+\usepackage{listings}
+
+\definecolor{brandblue}{RGB}{24,90,157}
+
+\begin{document}
+
+Colors: \textcolor{brandblue}{Brand Blue}, \textcolor{red!70!black}{Dark Red}, \colorbox{yellow!30}{Highlighted}, \fcolorbox{black}{gray!15}{Boxed}.
+
+Transforms: \scalebox{1.2}{Scaled}, \resizebox{3cm}{!}{Resized}, \rotatebox{15}{Rotated}.
+
+Demo graphic placeholder:
+\includegraphics[width=4cm,height=2cm]{placeholder.png}
+
+Inline listing: \lstinline|let x = 42;|
+
+\begin{lstlisting}[language=Python,basicstyle=\ttfamily\small]
+def greet(name):
+    return f"Hello, {name}"
+\end{lstlisting}
+
+\end{document}

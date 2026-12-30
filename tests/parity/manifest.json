@@ -1,0 +1,1365 @@
+{
+  "schema_version": 1,
+  "corpus_name": "bloodtex-parity",
+  "toolchain_target": "anomalyco/blood 0.0.22",
+  "parity_claimed": false,
+  "corpus_verified": false,
+  "total_cases": 42,
+  "auxiliary_fixtures": [
+    "tests/parity/01_document_commands/included_fragment.tex",
+    "tests/parity/07_packages/bloodtexdemo.sty"
+  ],
+  "categories": {
+    "document_commands": 5,
+    "sectioning": 4,
+    "text_styles": 4,
+    "environments": 5,
+    "math": 5,
+    "labels_references": 3,
+    "packages": 4,
+    "unicode": 4,
+    "errors": 8
+  },
+  "notes": [
+    "Zero cases have been executed against BloodTex or a reference LaTeX compiler yet.",
+    "Run commands with working directory set to the test file parent directory so relative \\input and local .sty files resolve.",
+    "Reference LaTeX runs must pass -interaction=nonstopmode -halt-on-error."
+  ],
+  "cases": [
+    {
+      "id": "doc-01-minimal-article",
+      "category": "document_commands",
+      "title": "Minimal article, comments, escapes, breaks, and pagination",
+      "file": "tests/parity/01_document_commands/minimal_article.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 1,
+      "features": [
+        "\\documentclass[11pt,letterpaper]{article}",
+        "\\begin{document}...\\end{document}",
+        "% comments containing unmatched delimiters",
+        "escaped specials (\\%, \\$, \\&, \\#, \\_, \\{, \\})",
+        "\\textbackslash, \\textasciitilde, \\textasciicircum",
+        "~ non-breaking space, smart quotes, -- and --- dashes",
+        "\\\\, \\newline, \\par, \\noindent, \\indent, \\newpage, \\clearpage"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 3,
+        "page_size": "letter",
+        "required_text": [
+          "% $ & # _ { }",
+          "page two",
+          "page three"
+        ],
+        "absent_text": [
+          "\\undefined",
+          "Comment containing",
+          "\\newpage",
+          "\\clearpage"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "doc-02-title-metadata",
+      "category": "document_commands",
+      "title": "Title, author thanks, date, abstract, TOC, and logos",
+      "file": "tests/parity/01_document_commands/title_metadata.tex",
+      "expected_exit": "zero",
+      "passes_required": 2,
+      "reference_engine": "pdflatex",
+      "milestone": 1,
+      "features": [
+        "\\documentclass[12pt,a4paper]{article}",
+        "\\title, \\author, \\and, \\thanks, \\date, \\maketitle",
+        "abstract environment",
+        "\\tableofcontents",
+        "\\LaTeX, \\TeX, \\today"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "page_size": "a4",
+        "required_text": [
+          "BloodTex Title Metadata Test",
+          "Ada Lovelace",
+          "Analytical Engine Lab",
+          "Alan Turing",
+          "December 24, 2026",
+          "Overview",
+          "Follow-up"
+        ],
+        "absent_text": [
+          "\\maketitle",
+          "\\tableofcontents",
+          "\\thanks"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "doc-03-report-class",
+      "category": "document_commands",
+      "title": "Report class, chapters, lists of floats, and page numbering",
+      "file": "tests/parity/01_document_commands/report_class.tex",
+      "expected_exit": "zero",
+      "passes_required": 2,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "\\documentclass[11pt,twoside,openright]{report}",
+        "\\chapter, \\chapter*",
+        "\\tableofcontents, \\listoffigures, \\listoftables",
+        "\\pagenumbering{roman}, \\pagenumbering{arabic}, \\setcounter{page}{1}",
+        "\\pagestyle{empty}, \\pagestyle{plain}"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 3,
+        "required_text": [
+          "Preface",
+          "First Chapter",
+          "Background",
+          "Second Chapter"
+        ],
+        "absent_text": [
+          "\\pagenumbering",
+          "\\setcounter"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "doc-04-input-and-include",
+      "category": "document_commands",
+      "title": "File inclusion and user-defined commands/environments",
+      "file": "tests/parity/01_document_commands/input_and_include.tex",
+      "auxiliary_files": [
+        "tests/parity/01_document_commands/included_fragment.tex"
+      ],
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "\\input without and with .tex extension",
+        "\\newcommand with optional default argument",
+        "\\providecommand, \\renewcommand",
+        "\\newenvironment"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Hello, World!",
+          "Welcome, Compiler!",
+          "PROVIDED",
+          "NEW",
+          "Hello, BloodTex!",
+          "Note:",
+          "Inside a user-defined environment."
+        ],
+        "absent_text": [
+          "OLD",
+          "\\greet",
+          "\\input"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "doc-05-footnotes-and-margins",
+      "category": "document_commands",
+      "title": "Footnotes, margin notes, lengths, rules, boxes, and alignment",
+      "file": "tests/parity/01_document_commands/footnotes_and_notes.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "\\footnote, \\footnotemark, \\footnotetext, \\marginpar",
+        "\\hspace, \\vspace, \\hfill, \\rule",
+        "\\mbox, \\fbox, \\parbox with \\textwidth",
+        "\\centering, \\raggedright, \\raggedleft",
+        "units em, cm, pt"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "First footnote text.",
+          "Deferred footnote body.",
+          "Margin",
+          "unbreakable box",
+          "framed text",
+          "Centered line.",
+          "Left-aligned line.",
+          "Right-aligned line."
+        ],
+        "absent_text": [
+          "\\footnote",
+          "\\parbox",
+          "\\rule"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "sec-01-article-hierarchy",
+      "category": "sectioning",
+      "title": "Full article sectioning hierarchy and counter resets",
+      "file": "tests/parity/02_sectioning/article_hierarchy.tex",
+      "expected_exit": "zero",
+      "passes_required": 2,
+      "reference_engine": "pdflatex",
+      "milestone": 1,
+      "features": [
+        "\\part, \\section, \\subsection, \\subsubsection, \\paragraph, \\subparagraph",
+        "optional short TOC title \\section[Short]{Long}",
+        "hierarchical counter reset (1.1 -> 2.1)",
+        "\\tableofcontents"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Core Foundations",
+          "Short Intro",
+          "Full Introduction Title for Body",
+          "1.1",
+          "1.1.1",
+          "Named Paragraph",
+          "Subparagraph Heading",
+          "2.1",
+          "Reset Check"
+        ],
+        "absent_text": [
+          "\\section",
+          "\\subsection"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "sec-02-unnumbered-and-toc",
+      "category": "sectioning",
+      "title": "Starred sections, manual TOC entries, and depth counters",
+      "file": "tests/parity/02_sectioning/unnumbered_and_toc.tex",
+      "expected_exit": "zero",
+      "passes_required": 2,
+      "reference_engine": "pdflatex",
+      "milestone": 1,
+      "features": [
+        "\\section*, \\subsection*",
+        "\\addcontentsline{toc}{section}{...}",
+        "\\setcounter{secnumdepth}{2}, \\setcounter{tocdepth}{2}"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Executive Summary",
+          "Visible Section",
+          "Visible Subsection",
+          "Hidden Subsubsection",
+          "Unnumbered Subsection"
+        ],
+        "absent_text": [
+          "1.1.1",
+          "\\addcontentsline"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "sec-03-appendix-numbering",
+      "category": "sectioning",
+      "title": "Appendix alphabetic numbering and cross-references",
+      "file": "tests/parity/02_sectioning/appendix_numbering.tex",
+      "expected_exit": "zero",
+      "passes_required": 2,
+      "reference_engine": "pdflatex",
+      "milestone": 1,
+      "features": [
+        "\\appendix",
+        "alphabetic section labels A, A.1, B",
+        "\\label and \\ref into appendix"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Main Results",
+          "Proofs",
+          "A.1",
+          "Auxiliary Lemma",
+          "Additional Data",
+          "Appendix A"
+        ],
+        "absent_text": [
+          "??",
+          "\\appendix"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "sec-04-book-divisions",
+      "category": "sectioning",
+      "title": "Book frontmatter, mainmatter, and backmatter divisions",
+      "file": "tests/parity/02_sectioning/book_divisions.tex",
+      "expected_exit": "zero",
+      "passes_required": 2,
+      "reference_engine": "pdflatex",
+      "milestone": 3,
+      "features": [
+        "\\documentclass[11pt]{book}",
+        "\\frontmatter, \\mainmatter, \\backmatter",
+        "roman vs arabic pagination and chapter numbering toggling"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 4,
+        "required_text": [
+          "Book Divisions Test",
+          "Acknowledgments",
+          "Foundations",
+          "Getting Started",
+          "Glossary"
+        ],
+        "absent_text": [
+          "\\frontmatter",
+          "\\mainmatter",
+          "\\backmatter"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "sty-01-font-series-shape-family",
+      "category": "text_styles",
+      "title": "Font families, series, shapes, nested emph, scripts, and case",
+      "file": "tests/parity/03_text_styles/font_styles.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 1,
+      "features": [
+        "\\textrm, \\textsf, \\texttt",
+        "\\textbf, \\textmd, \\textit, \\textsl, \\textsc, \\textup",
+        "nested \\emph toggling",
+        "\\underline, \\textsubscript, \\textsuperscript",
+        "\\MakeUppercase, \\MakeLowercase",
+        "declaration forms \\bfseries, \\itshape, \\ttfamily, \\sffamily, \\scshape, \\slshape, \\normalfont"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Roman",
+          "Sans",
+          "Monospace",
+          "Bold",
+          "Italic",
+          "outer inner outer again",
+          "UPPER",
+          "lower"
+        ],
+        "absent_text": [
+          "\\textbf",
+          "\\emph",
+          "\\MakeUppercase"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "sty-02-font-sizes",
+      "category": "text_styles",
+      "title": "All standard LaTeX font size declarations",
+      "file": "tests/parity/03_text_styles/font_sizes.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 1,
+      "features": [
+        "\\tiny through \\Huge scoped in groups",
+        "font size restoration after group close"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "tiny",
+          "scriptsize",
+          "footnotesize",
+          "small",
+          "normalsize",
+          "large",
+          "Large",
+          "LARGE",
+          "huge",
+          "Huge",
+          "Back to default normal size."
+        ],
+        "absent_text": [
+          "\\Huge",
+          "\\tiny"
+        ],
+        "notes": "Verify rendered/PDF font metrics strictly increase from \\tiny to \\Huge and return to 10pt afterward."
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "sty-03-spacing-ligatures-breaks",
+      "category": "text_styles",
+      "title": "Ligatures, micro-spacing, dashes, hyphenation, and text symbols",
+      "file": "tests/parity/03_text_styles/spacing_and_breaks.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "standard ligatures (fi, fl, ff, ffi, ffl)",
+        "italic correction \\/",
+        "\\ , \\,, \\quad, \\qquad, \\@",
+        "\\hyphenation, \\-, --, ---",
+        "\\ldots, \\dots, \\copyright, \\dag, \\ddag, \\S, \\P, \\pounds"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "office",
+          "baffle",
+          "waffle",
+          "filament",
+          "Next sentence."
+        ],
+        "absent_text": [
+          "\\quad",
+          "\\copyright",
+          "\\pounds"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "sty-04-nesting-and-grouping",
+      "category": "text_styles",
+      "title": "Group scoping, combined styles, and styles in headings/footnotes",
+      "file": "tests/parity/03_text_styles/nesting_and_grouping.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 1,
+      "features": [
+        "style scoping inside braces",
+        "nested \\textbf{\\textit{\\texttt{...}}}",
+        "\\textup inside \\textit",
+        "styles inside \\section and \\footnote"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "InsideBold",
+          "OutsideNormal",
+          "BoldItalicMono",
+          "italic upright italic"
+        ],
+        "absent_text": [
+          "\\bfseries",
+          "\\textup"
+        ],
+        "notes": "Confirm PDF font dictionary/spans revert to upright medium weight for OutsideNormal and body text after the footnote."
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "env-01-lists",
+      "category": "environments",
+      "title": "Nested itemize, enumerate, and description lists",
+      "file": "tests/parity/04_environments/lists.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "3-level nested itemize with custom \\item[label]",
+        "3-level nested enumerate (1., (a), i.)",
+        "description environment"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Top item one",
+          "Second level item",
+          "Third level item",
+          "Custom",
+          "First numbered item",
+          "Nested alpha item",
+          "Nested roman item",
+          "Lexer",
+          "Parser"
+        ],
+        "absent_text": [
+          "\\begin{itemize}",
+          "\\item"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "env-02-tabular",
+      "category": "environments",
+      "title": "Tabular alignment, column widths, rules, and multicolumn",
+      "file": "tests/parity/04_environments/tabular.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "tabular with l, c, r, p{3cm}, and vertical bars",
+        "\\hline, \\cline{2-3}, \\multicolumn{2}{c|}{...}",
+        "escaped \\& in cell and empty trailing cell"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Name",
+          "Metrics",
+          "Score",
+          "Rank",
+          "R&D",
+          "95",
+          "Alpha",
+          "82"
+        ],
+        "absent_text": [
+          "\\multicolumn",
+          "\\cline",
+          "\\hline"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "env-03-verbatim-and-quotes",
+      "category": "environments",
+      "title": "Verbatim, inline verb, quotes, verse, and alignment blocks",
+      "file": "tests/parity/04_environments/verbatim_and_quotes.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "verbatim preserving literals and whitespace",
+        "\\verb with | and + delimiters",
+        "quote, quotation, verse",
+        "center, flushleft, flushright"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "\\textbf{not bold}",
+          "$ % _ & # ^ ~",
+          "a + b = $c",
+          "\\section{raw}",
+          "Short single-paragraph block quotation.",
+          "Centered environment block.",
+          "Flush right environment block."
+        ],
+        "absent_text": [
+          "\\begin{verbatim}",
+          "\\end{verbatim}"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "env-04-floats",
+      "category": "environments",
+      "title": "Figure and table floats with captions, labels, and lists",
+      "file": "tests/parity/04_environments/floats.tex",
+      "expected_exit": "zero",
+      "passes_required": 2,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "figure[htbp] and table[htbp]",
+        "\\caption[Short]{Long}",
+        "\\listoffigures, \\listoftables",
+        "float cross-references"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Short Figure Caption",
+          "Full Figure Caption with Detail",
+          "Short Table Caption",
+          "Full Table Caption Summary",
+          "Figure 1",
+          "Table 1"
+        ],
+        "absent_text": [
+          "??",
+          "\\caption"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "env-05-theorems-and-custom",
+      "category": "environments",
+      "title": "Titlepage, side-by-side minipages, custom environment, and bibliography",
+      "file": "tests/parity/04_environments/theorems_and_custom.tex",
+      "expected_exit": "zero",
+      "passes_required": 2,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "titlepage",
+        "side-by-side minipage[t]{0.45\\textwidth}",
+        "custom \\newenvironment{callout}[1]",
+        "thebibliography, \\bibitem, \\cite"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 2,
+        "required_text": [
+          "Custom Title Page",
+          "Left minipage column",
+          "Right minipage column",
+          "Important Callout",
+          "[1]",
+          "Donald E. Knuth"
+        ],
+        "absent_text": [
+          "[?]",
+          "\\bibitem"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "math-01-inline-and-display",
+      "category": "math",
+      "title": "Inline and display math delimiters, scripts, and basic operators",
+      "file": "tests/parity/05_math/inline_and_display.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "$...$, \\(...\\), \\[...\\], $$...$$",
+        "equation and equation* environments",
+        "subscripts, superscripts, primes",
+        "\\neq, \\leq, \\geq, \\approx, \\equiv, \\pm, \\mp, \\times, \\cdot, \\div",
+        "\\text and \\mathrm inside math"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Inline math",
+          "speed",
+          "(1)"
+        ],
+        "absent_text": [
+          "\\neq",
+          "\\mathrm",
+          "\\begin{equation}"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "math-02-fractions-roots-delims",
+      "category": "math",
+      "title": "Nested fractions, binomials, roots, and sized delimiters",
+      "file": "tests/parity/05_math/fractions_roots_delims.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "\\frac, \\dfrac, \\tfrac, \\binom",
+        "\\sqrt, \\sqrt[3]",
+        "\\left/\\right with (), [], \\{\\}, ||, and empty dot delimiter",
+        "array inside math mode",
+        "\\big, \\Big, \\bigg, \\Bigg"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Nested fractions",
+          "Roots",
+          "Explicit delimiter sizes"
+        ],
+        "absent_text": [
+          "\\dfrac",
+          "\\binom",
+          "\\left"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "math-03-symbols-greek-operators",
+      "category": "math",
+      "title": "Greek letters, big operators, arrows, logic, math fonts, and accents",
+      "file": "tests/parity/05_math/symbols_greek_operators.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "amsmath and amssymb",
+        "Greek letters and variants",
+        "\\sum, \\prod, \\int, \\iint, \\oint, \\lim, trig/log operators",
+        "arrows, set and logic relations",
+        "\\mathbf, \\mathit, \\mathcal, \\mathbb, \\mathfrak",
+        "\\hat, \\bar, \\tilde, \\vec, \\dot, \\ddot, \\overline, \\underline, \\widehat"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Greek",
+          "Big operators",
+          "Arrows and logic",
+          "Accents"
+        ],
+        "absent_text": [
+          "\\alpha",
+          "\\mathbb",
+          "\\widehat"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "math-04-matrices-and-alignment",
+      "category": "math",
+      "title": "amsmath alignment environments, matrices, cases, and ellipses",
+      "file": "tests/parity/05_math/matrices_and_alignment.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "align, align*, gather, multline, split",
+        "\\nonumber, \\tag, \\label inside align",
+        "matrix, pmatrix, bmatrix, vmatrix, Vmatrix, cases",
+        "\\dots, \\cdots, \\vdots, \\ddots, math spacing"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Matrices and cases",
+          "Ellipses"
+        ],
+        "absent_text": [
+          "\\begin{align}",
+          "\\begin{pmatrix}",
+          "\\cdots"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "math-05-theorem-proof-math",
+      "category": "math",
+      "title": "amsthm theorems, shared counters, proofs, and math in headings",
+      "file": "tests/parity/05_math/theorem_proof_math.tex",
+      "expected_exit": "zero",
+      "passes_required": 2,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "amsthm \\newtheorem with parent and shared counters, \\newtheorem*",
+        "proof environment with \\qedhere",
+        "\\eqref, \\ref to theorem/lemma",
+        "inline math inside \\section"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Theorem 1.1",
+          "Lemma 1.2",
+          "Proof",
+          "Remark",
+          "(1)"
+        ],
+        "absent_text": [
+          "??",
+          "\\qedhere",
+          "\\eqref"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "ref-01-forward-and-backward",
+      "category": "labels_references",
+      "title": "Two-pass forward/backward label, pageref, and eqref resolution",
+      "file": "tests/parity/06_labels_references/forward_and_backward.tex",
+      "expected_exit": "zero",
+      "passes_required": 2,
+      "reference_engine": "pdflatex",
+      "milestone": 1,
+      "features": [
+        "forward and backward \\label/\\ref",
+        "\\pageref across \\clearpage",
+        "\\eqref, figure/table/item labels"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 2,
+        "required_text": [
+          "Section 2",
+          "Subsection 2.1",
+          "Equation (1)",
+          "Figure 1",
+          "Table 1",
+          "Item 2",
+          "page 2",
+          "Section 1"
+        ],
+        "absent_text": [
+          "??",
+          "\\ref",
+          "\\pageref"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "ref-02-citations-and-hyperref",
+      "category": "labels_references",
+      "title": "Citations, bibliography keys, and hyperref links",
+      "file": "tests/parity/06_labels_references/citations_and_hyperref.tex",
+      "expected_exit": "zero",
+      "passes_required": 2,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "\\cite single, optional page note, and comma-separated keys",
+        "thebibliography and \\bibitem",
+        "hyperref \\href, \\url, \\hyperref[label]"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "BloodTex Docs",
+          "https://example.org/spec",
+          "back to Overview",
+          "Leslie Lamport",
+          "Donald E. Knuth"
+        ],
+        "absent_text": [
+          "[?]",
+          "\\href",
+          "\\hyperref"
+        ],
+        "notes": "Also inspect PDF link annotations (/Annots /Subtype /Link) and document outline bookmarks."
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "ref-03-undefined-and-duplicate",
+      "category": "labels_references",
+      "title": "Undefined references, citations, and duplicate labels warn but exit zero",
+      "file": "tests/parity/06_labels_references/undefined_and_duplicate.tex",
+      "expected_exit": "zero",
+      "passes_required": 2,
+      "reference_engine": "pdflatex",
+      "milestone": 1,
+      "features": [
+        "unresolved \\ref and \\pageref placeholder ??",
+        "unresolved \\cite placeholder [?]",
+        "duplicate \\label warning"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "??",
+          "[?]"
+        ],
+        "required_diagnostics": [
+          "missing:label",
+          "missing:page",
+          "missing:key",
+          "dup:id"
+        ],
+        "notes": "Standard LaTeX emits warnings and exits 0; strict fail-on-warning mode must remain opt-in."
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "pkg-01-geometry-fancyhdr",
+      "category": "packages",
+      "title": "geometry margins and fancyhdr running headers/footers",
+      "file": "tests/parity/07_packages/geometry_fancyhdr.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "\\usepackage[margin=1in,headheight=14pt]{geometry}",
+        "\\usepackage{fancyhdr}",
+        "\\lhead, \\rhead, \\cfoot{\\thepage}, \\headrulewidth, \\footrulewidth"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 2,
+        "required_text": [
+          "BloodTex Parity",
+          "Geometry and Fancyhdr",
+          "First page",
+          "Second page"
+        ],
+        "absent_text": [
+          "\\lhead",
+          "\\fancyhf"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "pkg-02-booktabs-enumitem",
+      "category": "packages",
+      "title": "booktabs rules, multirow cells, and enumitem customization",
+      "file": "tests/parity/07_packages/booktabs_enumitem.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "booktabs \\toprule, \\midrule, \\bottomrule, \\cmidrule(lr)",
+        "multirow \\multirow",
+        "enumitem custom label and spacing options"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Group",
+          "Core",
+          "Total",
+          "(i)",
+          "(ii)",
+          "First roman item",
+          "Compact bullet one"
+        ],
+        "absent_text": [
+          "\\toprule",
+          "\\multirow"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "pkg-03-listings-xcolor",
+      "category": "packages",
+      "title": "xcolor, graphicx transforms/demo box, and listings",
+      "file": "tests/parity/07_packages/listings_xcolor.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "xcolor \\definecolor, \\textcolor, \\colorbox, \\fcolorbox, color mixing",
+        "graphicx [demo], \\scalebox, \\resizebox, \\rotatebox, \\includegraphics",
+        "listings \\lstinline and lstlisting environment"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Brand Blue",
+          "Dark Red",
+          "Highlighted",
+          "Boxed",
+          "Scaled",
+          "Resized",
+          "Rotated",
+          "let x = 42;",
+          "def greet(name):"
+        ],
+        "absent_text": [
+          "\\definecolor",
+          "\\lstinline",
+          "\\includegraphics"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "pkg-04-local-sty-package",
+      "category": "packages",
+      "title": "Custom local .sty package with options and RequirePackage",
+      "file": "tests/parity/07_packages/local_sty_package.tex",
+      "auxiliary_files": [
+        "tests/parity/07_packages/bloodtexdemo.sty"
+      ],
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 3,
+      "features": [
+        "\\NeedsTeXFormat, \\ProvidesPackage",
+        "\\RequirePackage{xcolor}",
+        "\\DeclareOption, \\ProcessOptions\\relax, conditional \\newif",
+        "relative .sty resolution"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "DRAFT: Alpha",
+          "Content styled by the notebox environment from bloodtexdemo.sty."
+        ],
+        "absent_text": [
+          "\\badge",
+          "\\bloodtex@draft"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "uni-01-latin-diacritics",
+      "category": "unicode",
+      "title": "UTF-8 Latin diacritics and classic accent macros",
+      "file": "tests/parity/08_unicode/latin_diacritics.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "xelatex",
+      "milestone": 3,
+      "features": [
+        "direct UTF-8 Latin extended characters",
+        "classic accent commands (\\', \\\", \\`, \\^, \\~, \\c)",
+        "\\ss, \\ae, \\oe, \\o, \\l, \\AA"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "café",
+          "naïve",
+          "résumé",
+          "Straße",
+          "piñata",
+          "façade",
+          "Łódź",
+          "Žižek",
+          "Ångström",
+          "œuvre",
+          "Æther"
+        ],
+        "absent_text": [
+          "\\AA"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "uni-02-punctuation-and-symbols",
+      "category": "unicode",
+      "title": "UTF-8 typographic punctuation, currency, arrows, and NBSP",
+      "file": "tests/parity/08_unicode/punctuation_and_symbols.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "xelatex",
+      "milestone": 3,
+      "features": [
+        "curly quotes, en/em dashes, ellipsis",
+        "§, ¶, †, ‡, ©, ®, ™",
+        "€, £, ¥, ₹",
+        "°, ±, ×, ÷, →, ←",
+        "U+00A0 non-breaking space"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "“double quotes”",
+          "‘single quotes’",
+          "en–dash",
+          "em—dash",
+          "ellipsis…",
+          "€ £ ¥ ₹",
+          "25° C"
+        ],
+        "absent_text": [
+          "\\u00A0"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "uni-03-multilingual-scripts",
+      "category": "unicode",
+      "title": "Greek, Cyrillic, Hebrew, Arabic, Devanagari, and CJK scripts",
+      "file": "tests/parity/08_unicode/multilingual_scripts.tex",
+      "expected_exit": "zero",
+      "passes_required": 1,
+      "reference_engine": "xelatex",
+      "milestone": 3,
+      "features": [
+        "Greek and Cyrillic LTR",
+        "Hebrew and Arabic RTL",
+        "Devanagari complex shaping",
+        "Japanese, Chinese, Korean (CJK)"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Ελληνικά",
+          "Кириллица",
+          "שלום עולם",
+          "مرحبا بالعالم",
+          "नमस्ते दुनिया",
+          "日本語・中文・한국어"
+        ],
+        "notes": "Reference xelatex run requires Unicode fonts (e.g. via fontspec wrapper) to avoid missing-glyph warnings; BloodTex must preserve code points and render RTL/complex scripts cleanly."
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "uni-04-utf8-columns-and-identifiers",
+      "category": "unicode",
+      "title": "Multi-byte UTF-8 mixed with commands, comments, math, and labels",
+      "file": "tests/parity/08_unicode/utf8_columns_and_identifiers.tex",
+      "expected_exit": "zero",
+      "passes_required": 2,
+      "reference_engine": "xelatex",
+      "milestone": 3,
+      "features": [
+        "multi-byte UTF-8 boundary slicing safety",
+        "UTF-8 heading text with ASCII label",
+        "UTF-8 inside % comment containing stray {"
+      ],
+      "assertions": {
+        "pdf_valid": true,
+        "min_pages": 1,
+        "required_text": [
+          "Überblick — 概要",
+          "café",
+          "résumé",
+          "Section 1",
+          "日本語 end token."
+        ],
+        "absent_text": [
+          "comment: naïve",
+          "??"
+        ],
+        "notes": "If running reference xelatex without unicode-math, raw α/β in math mode may log missing-glyph warnings; test BloodTex UTF-8 math handling directly."
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "err-01-unclosed-brace",
+      "category": "errors",
+      "title": "Reject unclosed opening brace with opener line/column",
+      "file": "tests/parity/09_errors/unclosed_brace.tex",
+      "expected_exit": "nonzero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 1,
+      "features": [
+        "unclosed { error detection",
+        "source-aware line and column reporting"
+      ],
+      "assertions": {
+        "pdf_valid": false,
+        "expected_line": 4,
+        "expected_column": 16,
+        "required_diagnostics": [
+          "unclosed_brace.tex",
+          "4"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "err-02-unexpected-close-brace",
+      "category": "errors",
+      "title": "Reject stray closing brace with exact source location",
+      "file": "tests/parity/09_errors/unexpected_close_brace.tex",
+      "expected_exit": "nonzero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 1,
+      "features": [
+        "unexpected } error detection",
+        "source-aware line and column reporting"
+      ],
+      "assertions": {
+        "pdf_valid": false,
+        "expected_line": 4,
+        "expected_column": 19,
+        "required_diagnostics": [
+          "unexpected_close_brace.tex",
+          "4"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "err-03-unmatched-math-delimiter",
+      "category": "errors",
+      "title": "Reject unclosed inline math delimiter $",
+      "file": "tests/parity/09_errors/unmatched_math_delimiter.tex",
+      "expected_exit": "nonzero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 1,
+      "features": [
+        "unclosed $ math mode detection",
+        "opener line and column reporting"
+      ],
+      "assertions": {
+        "pdf_valid": false,
+        "expected_line": 4,
+        "expected_column": 22,
+        "required_diagnostics": [
+          "unmatched_math_delimiter.tex",
+          "4"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "err-04-mismatched-environment",
+      "category": "errors",
+      "title": "Reject mismatched begin/end environment pair",
+      "file": "tests/parity/09_errors/mismatched_environment.tex",
+      "expected_exit": "nonzero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "environment nesting stack check",
+        "diagnostic naming both itemize and enumerate"
+      ],
+      "assertions": {
+        "pdf_valid": false,
+        "expected_line": 6,
+        "expected_column": 1,
+        "required_diagnostics": [
+          "itemize",
+          "enumerate",
+          "6"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "err-05-undefined-control-sequence",
+      "category": "errors",
+      "title": "Reject undefined control sequence",
+      "file": "tests/parity/09_errors/undefined_control_sequence.tex",
+      "expected_exit": "nonzero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 1,
+      "features": [
+        "undefined macro rejection",
+        "diagnostic naming the unknown command"
+      ],
+      "assertions": {
+        "pdf_valid": false,
+        "expected_line": 4,
+        "expected_column": 11,
+        "required_diagnostics": [
+          "thiscommanddoesnotexist",
+          "4"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "err-06-missing-package",
+      "category": "errors",
+      "title": "Reject missing package .sty file",
+      "file": "tests/parity/09_errors/missing_package.tex",
+      "expected_exit": "nonzero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "missing package resolution error"
+      ],
+      "assertions": {
+        "pdf_valid": false,
+        "expected_line": 2,
+        "expected_column": 1,
+        "required_diagnostics": [
+          "bloodtex_nonexistent_package",
+          "2"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "err-07-missing-begin-document",
+      "category": "errors",
+      "title": "Reject body output before or without begin document",
+      "file": "tests/parity/09_errors/missing_begin_document.tex",
+      "expected_exit": "nonzero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 1,
+      "features": [
+        "document structure check requiring \\begin{document}"
+      ],
+      "assertions": {
+        "pdf_valid": false,
+        "expected_line": 3,
+        "expected_column": 1,
+        "required_diagnostics": [
+          "missing_begin_document.tex",
+          "document"
+        ]
+      },
+      "status": "pending_unverified"
+    },
+    {
+      "id": "err-08-missing-input-file",
+      "category": "errors",
+      "title": "Reject missing \\input target file",
+      "file": "tests/parity/09_errors/missing_input_file.tex",
+      "expected_exit": "nonzero",
+      "passes_required": 1,
+      "reference_engine": "pdflatex",
+      "milestone": 2,
+      "features": [
+        "missing \\input file diagnostic"
+      ],
+      "assertions": {
+        "pdf_valid": false,
+        "expected_line": 4,
+        "expected_column": 1,
+        "required_diagnostics": [
+          "does_not_exist_fragment",
+          "4"
+        ]
+      },
+      "status": "pending_unverified"
+    }
+  ]
+}
