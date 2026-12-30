@@ -1553,6 +1553,9 @@ priv fn push_page_stream(
     font: PdfUnicodeFont,
     embed_unicode_font: bool,
 ) {
+    for index in page.rules {
+        if doc.rules[index].background { push_pdf_rule_stream(mut stream, doc.rules[index]) }
+    }
     for im_i in page.images {
         let im = doc.images[im_i]
         stream.push_str("q\n")
@@ -1561,7 +1564,9 @@ priv fn push_page_stream(
         stream.push_u64(im_i + 1)
         stream.push_str(" Do\nQ\n")
     }
-    for index in page.rules { push_pdf_rule_stream(mut stream, doc.rules[index]) }
+    for index in page.rules {
+        if !doc.rules[index].background { push_pdf_rule_stream(mut stream, doc.rules[index]) }
+    }
     for index in page.vectors { push_pdf_vector_stream(mut stream, doc.vectors[index]) }
     let started = false
     let cur_r: u64 = 0

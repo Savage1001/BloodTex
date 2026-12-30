@@ -590,7 +590,7 @@ priv struct CliPkgState {
 }
 
 pub fn cli_is_known_control_word(name: str) -> bool {
-    let known = " bloodbibitem tabularnewline tabcolsep arraystretch extracolsep arrayrulewidth doublerulesep makebox tablename thetable figurename thefigure discretionary allowbreak nobreakspace hyphenation showhyphens selectlanguage foreignlanguage babelhyphenation lefthyphenmin righthyphenmin uchyph hyphenpenalty exhyphenpenalty newtheorem theoremstyle swapnumbers AA Alph Big Bigg Biggl Biggm Biggr Bigl Bigm Bigr DeclareMathOperator DeclareOption Huge LARGE LaTeX Large MakeLowercase MakeUppercase NeedsTeXFormat P ProcessOptions ProvidesPackage RequirePackage Roman S TeX acute addcontentsline addtocounter ae alph and appendix arabic at author autopageref autoref backmatter bar baselineskip begin bfseries mdseries upshape frenchspacing nonfrenchspacing nocorr bibitem bibliography bibliographystyle big bigg biggl biggm biggr bigl bigm bigr bigskip binom bloodfloatentry bloodlistheading bloodref bloodsep bloodtitle bloodtitlenote bloodtocentry bm boldsymbol bottomrule boxed breve c caption captionof centering cfoot cfrac chapter check cite cleardoublepage clearpage cline cmidrule columnwidth dimexpr numexpr paperwidth paperheight vsize colorbox coordinate copyright counterwithin counterwithout csname dag date dbinom ddag dddot ddot def definecolor dfrac displaylimits displaystyle documentclass dot draw edef else emph end endcsname enspace eqref expandafter fancyhf fbox fcolorbox fi fill flushbottom footnote footnotemark footnotesize footnotetext footrulewidth frac frontmatter gdef grave hat hbox headrulewidth hfill hline hphantom href hspace hsize huge hyperref hypersetup hyphenation ifnum include includegraphics includeonly indent input intertext item itshape l label large lbrack left leftmark let lhead limits linewidth listoffigures listoftables lstinline mainmatter maketitle marginpar markboth markright mathbb mathbf mathbin mathcal mathclose mathfrak mathinner mathit mathop mathopen mathord mathpunct mathrel mathrm mathsf mathtt mbox medskip medspace midrule multicolumn multirow nameref negmedspace negthickspace negthinspace newcommand newcounter newenvironment newif newline newpage newtheorem nocite node noindent nolimits nonumber normalfont normalsize notag numberwithin o oe operatorname overbrace overleftarrow overline overrightarrow overset pagenumbering pageref pagestyle par paragraph parbox parindent parskip part path phantom phantomsection pounds providecommand qedhere qquad quad raggedbottom raggedleft raggedright rbrack rectangle ref refstepcounter relax renewcommand resizebox rhead right rightmark rmfamily roman rotatebox rule scalebox scriptscriptstyle scriptsize scriptstyle scshape section setcounter setlength sffamily shortintertext slshape small smallskip smash sqrt ss stackrel stepcounter stretch subparagraph subsection substack subsubsection tableofcontents tag tbinom texorpdfstring text textasciicircum textasciitilde textbackslash textbf textcolor textit textmd textrm textsc textsf textnormal textsl textstyle textsubscript textsuperscript texttt textup textwidth textheight tfrac thanks thepage thickspace thinspace thispagestyle tilde tiny title today toprule ttfamily underbrace underline underset url usepackage value vec verb vfil vfill vphantom vspace widehat widetilde "
+    let known = " bloodbibitem bloodcolorbox tabularnewline tabcolsep arraystretch extracolsep arrayrulewidth doublerulesep makebox tablename thetable figurename thefigure discretionary allowbreak nobreakspace hyphenation showhyphens selectlanguage foreignlanguage babelhyphenation lefthyphenmin righthyphenmin uchyph hyphenpenalty exhyphenpenalty newtheorem theoremstyle swapnumbers AA Alph Big Bigg Biggl Biggm Biggr Bigl Bigm Bigr DeclareMathOperator DeclareOption Huge LARGE LaTeX Large MakeLowercase MakeUppercase NeedsTeXFormat P ProcessOptions ProvidesPackage RequirePackage Roman S TeX acute addcontentsline addtocounter ae alph and appendix arabic at author autopageref autoref backmatter bar baselineskip begin bfseries mdseries upshape frenchspacing nonfrenchspacing nocorr bibitem bibliography bibliographystyle big bigg biggl biggm biggr bigl bigm bigr bigskip binom bloodfloatentry bloodlistheading bloodref bloodsep bloodtitle bloodtitlenote bloodtocentry bm boldsymbol bottomrule boxed breve c caption captionof centering cfoot cfrac chapter check cite cleardoublepage clearpage cline cmidrule columnwidth dimexpr numexpr paperwidth paperheight vsize colorbox coordinate copyright counterwithin counterwithout csname dag date dbinom ddag dddot ddot def definecolor dfrac displaylimits displaystyle documentclass dot draw edef else emph end endcsname enspace eqref expandafter fancyhf fbox fboxsep fcolorbox fontsize hbadness selectfont fi fill flushbottom footnote footnotemark footnotesize footnotetext footrulewidth frac frontmatter gdef grave hat hbox headrulewidth hfill hline hphantom href hspace hsize huge hyperref hypersetup hyphenation ifnum include includegraphics includeonly indent input intertext item itshape l label large lbrack left leftmark let lhead limits linewidth listoffigures listoftables lstinline mainmatter maketitle marginpar markboth markright mathbb mathbf mathbin mathcal mathclose mathfrak mathinner mathit mathop mathopen mathord mathpunct mathrel mathrm mathsf mathtt mbox medskip medspace midrule multicolumn multirow nameref negmedspace negthickspace negthinspace newcommand newcounter newenvironment newif newline newpage newtheorem nocite node noindent nolimits nonumber normalfont normalsize notag numberwithin o oe operatorname overbrace overleftarrow overline overrightarrow overset pagenumbering pageref pagestyle par paragraph parbox parindent parskip part path phantom phantomsection pounds providecommand qedhere qquad quad raggedbottom raggedleft raggedright rbrack rectangle ref refstepcounter relax renewcommand resizebox rhead right rightmark rmfamily roman rotatebox rule scalebox scriptscriptstyle scriptsize scriptstyle scshape section setcounter setlength sffamily shortintertext slshape small smallskip smash sqrt ss stackrel stepcounter stretch subparagraph subsection substack subsubsection tableofcontents tag tbinom texorpdfstring text textasciicircum textasciitilde textbackslash textbf textcolor textit textmd textrm textsc textsf textnormal textsl textstyle textsubscript textsuperscript texttt textup textwidth textheight tfrac thanks thepage thickspace thinspace thispagestyle tilde tiny title today toprule ttfamily underbrace underline underset url usepackage value vec verb vfil vfill vphantom vspace widehat widetilde "
     math_known_symbol(name) || known.contains(" $name ")
         || (name.starts_with("text") && !uni_resolve_text_symbol("\\$name").is_empty())
 }
@@ -1914,15 +1914,18 @@ priv fn cli_expand_pkg_invocations(input_path: str, reg: PkgRegistry, tex: str, 
                 j += 1
             }
             let cmd = tex[i + 1..j]
-            if cmd == "DeclareMathOperator" {
-                let pos = cli_skip_ws_comments(tex, j)
-                if pos < n && tex.byte(pos) == '*' { pos += 1 }
-                let (arg, _, after) = cli_read_braced(tex, pos)
-                let (valid, _, finish) = cli_read_braced(tex, after)
-                if arg && valid { i = finish; changed = true; continue }
-                out.push_str(tex[i..j])
-                i = j
-            } else if (cmd == "textcolor" || cmd == "colorbox") && pkg_has_command(reg, cmd) {
+            let definition_end = pkg_definition_end(tex, cmd, j)
+            if definition_end > j {
+                // Retain the definition's line breaks and separate adjacent tokens.
+                for k in i..definition_end {
+                    let b = tex.byte(k)
+                    out.push_byte(if b == '\r' || b == '\n' { b } else { ' ' })
+                }
+                i = definition_end
+                changed = true
+                continue
+            }
+            if (cmd == "textcolor" || cmd == "colorbox") && pkg_has_command(reg, cmd) {
                 let (ok_c, cname, _) = cli_read_braced(tex, j)
                 if ok_c && !cname.is_empty() && pkg_has_color(reg, cname) {
                     out.push_str(tex[i..j])
@@ -2803,6 +2806,63 @@ priv fn cli_process_chrome_commands(
     }
 }
 
+priv fn cli_read_title_styles(tex: str, mut styles: Vec<SectionStyle>) -> str {
+    if !tex.contains("\\titleformat") && !tex.contains("\\titlespacing") { return tex.clone() }
+    let masked = std.bytes.of_str(tex)
+    let skip: u64 = 0
+    for tok in scan(tex) {
+        if tok.kind != TOK_COMMAND || tok.start < skip { continue }
+        let end = tok.start + tok.len
+        let cmd = tex[tok.start..end]
+        if cmd == "\\begin" {
+            let (ok, name, _) = cli_read_braced(tex, end)
+            if ok && name == "document" { break }
+        }
+        if cmd != "\\titleformat" && cmd != "\\titlespacing" { continue }
+        let pos = cli_skip_ws_comments(tex, end)
+        let star = pos < tex.len() && tex.byte(pos) == '*'
+        let (ok, name, after) = cli_read_braced(tex, if star { pos + 1 } else { pos })
+        if !ok { continue }
+        let target = cli_trim_reference(name)
+        let rank = if target.starts_with("\\") { division_rank(target[1..target.len()]) } else { 7 }
+        if rank < 2 || rank > 4 { continue }
+        let slot = rank - 2
+        if cmd == "\\titleformat" {
+            let (_, _, shape_end) = cli_read_opt_bracket(tex, after)
+            let (ok_format, format, a) = cli_read_braced(tex, shape_end)
+            let (ok_label, label, b) = cli_read_braced(tex, a)
+            let (ok_sep, sep, c) = cli_read_braced(tex, b)
+            let (ok_before, before, d) = cli_read_braced(tex, c)
+            if !ok_format || !ok_label || !ok_sep || !ok_before { continue }
+            let (_, after_code, finish) = cli_read_opt_bracket(tex, d)
+            styles[slot].formatted = true
+            styles[slot].format = format
+            styles[slot].label = label
+            styles[slot].sep = sep
+            styles[slot].before_code = before
+            styles[slot].after_code = after_code
+            skip = finish
+        } else {
+            let (ok_left, left, a) = cli_read_braced(tex, after)
+            let (ok_before, before, b) = cli_read_braced(tex, a)
+            let (ok_after, after_space, c) = cli_read_braced(tex, b)
+            if !ok_left || !ok_before || !ok_after { continue }
+            let (_, right, finish) = cli_read_opt_bracket(tex, c)
+            styles[slot].spacing = true
+            styles[slot].suppress_indent = star
+            styles[slot].left = left
+            styles[slot].right = right
+            styles[slot].before_space = before
+            styles[slot].after_space = after_space
+            skip = finish
+        }
+        for i in tok.start..skip {
+            if masked[i] != '\n' && masked[i] != '\r' { masked[i] = ' ' }
+        }
+    }
+    if skip == 0 { tex.clone() } else { std.text.from_utf8(masked) ?? tex.clone() }
+}
+
 priv fn process_packages_with_aux(
     input_path: str,
     base_dir: str,
@@ -2821,11 +2881,13 @@ priv fn process_packages_with_aux(
     }
     if !cli_has_pkg_directives(tex) {
         let inputs = cli_expand_inputs(input_path, base_dir, tex, envs)?
-        let expanded = cli_expand_checked(input_path, inputs)?
-        let input_modified = expanded != tex
-        if input_modified && cli_has_macro_definitions(expanded) {
-            cli_process_main_definitions(input_path, mut reg, expanded)?
+        if inputs != tex && cli_has_macro_definitions(inputs) {
+            cli_process_main_definitions(input_path, mut reg, inputs)?
         }
+        let input_envs = if inputs == tex { envs } else { try { env_match(inputs)? } catch { EnvError { .. } => [], } }
+        let (invoked, _) = cli_expand_pkg_invocations(input_path, reg, inputs, input_envs)?
+        let expanded = cli_expand_checked(input_path, invoked)?
+        let input_modified = expanded != tex
         let anchors: Vec<CliLabelValue> = []
         let reference_source = cli_reference_source(expanded)
         let referenced = cli_expand_references_record(expanded, reference_source, aux_labels, [], mut anchors, mut refs)
@@ -2863,6 +2925,8 @@ priv fn process_packages_with_aux(
                 j += 1
             }
             let cmd = tex[i + 1..j]
+            let definition_end = pkg_definition_end(tex, cmd, j)
+            if definition_end > j { i = definition_end; continue }
             if cmd == "begin" {
                 let (ok_e, ename, after_e) = cli_read_braced(tex, j)
                 if ok_e && ename == "document" {
@@ -3047,6 +3111,11 @@ priv fn process_packages_with_aux(
     if tex_prim != eff_tex {
         eff_tex = tex_prim
         modified = true
+    }
+    if pkg_is_loaded(reg, "titlesec") {
+        chrome.section_styles = [SectionStyle {}, SectionStyle {}, SectionStyle {}]
+        let without_styles = cli_read_title_styles(eff_tex, mut chrome.section_styles)
+        if without_styles != eff_tex { modified = true; eff_tex = without_styles }
     }
     let anchors: Vec<CliLabelValue> = []
     let graphic_searches: Vec<CliGraphicSearch> = []

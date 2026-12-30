@@ -1,6 +1,6 @@
 namespace bloodtex
 
-priv fn tex_substitute(body: str, args: Vec<str>) -> str {
+pub fn tex_substitute(body: str, args: Vec<str>) -> str {
     let out = std.bytes.Bytes.new()
     let n = body.len()
     let i: u64 = 0
@@ -603,6 +603,39 @@ priv fn tex_cat_assignment(mut m: TexMachine, src: str, after: u64) -> TexStep {
     TexStep { next: v.next }
 }
 
+// A layout length may depend on the current column or box. Scan the
+// expression with placeholders only to find its end, then freeze any
+// user registers while leaving the layout lengths for the typesetter.
+priv fn tex_layout_dimexpr(store: TexStore, src: str, start: u64, after: u64) -> TexStep {
+    let scan = store.clone()
+    for name in ["linewidth", "columnwidth", "textwidth", "hsize", "textheight", "vsize", "paperwidth", "paperheight", "baselineskip"] {
+        tex_assign(mut scan, TexBinding { kind: TEX_DIMEN, name: name.clone(), value: 65536 }, true)
+    }
+    let expr = tex_read_number(scan, src, start, true, 0)
+    if expr.error != 0 { return TexStep {} }
+    let out = std.bytes.Bytes.new()
+    out.push_str(src[start..after])
+    let i = after
+    while i < expr.next {
+        if src.byte(i) == '\\' {
+            let (kind, key, next) = tex_operand(store, src, i)
+            if (kind == TEX_DIMEN || kind == TEX_GLUE) && next <= expr.next {
+                let reg = tex_value(store, kind, key)
+                // The nested length remains a unit when preceded by a factor.
+                out.push_str("\\dimexpr ")
+                out.push_str(tex_format_dimen(reg.value))
+                out.push_str("\\relax")
+                i = next
+                continue
+            }
+        }
+        let n = uni_utf8_len(src, i)
+        out.push_str(src[i..i + n])
+        i += n
+    }
+    TexStep { next: expr.next, text: out.into_str_lossy() }
+}
+
 priv fn tex_command(mut m: TexMachine, src: str, at: u64, after: u64, name: str, depth: u64, expand_only: bool) -> TexStep {
     let cmd = name.clone()
     let end = after
@@ -693,6 +726,11 @@ priv fn tex_command(mut m: TexMachine, src: str, at: u64, after: u64, name: str,
         if ci < m.store.rows.len() { return TexStep { next: end, text: tex_format_counter_val(m.store.rows[ci].value, "arabic") } }
     }
     if expand_only { return TexStep {} }
+    if cmd == "dimexpr" { return tex_layout_dimexpr(m.store, src, at, end) }
+    if cmd == "colorbox" {
+        let pad = tex_format_dimen(tex_value(m.store, TEX_DIMEN, "fboxsep").value)
+        if pad != "3.0pt" { return TexStep { next: end, text: "\\bloodcolorbox{$pad}" } }
+    }
     if cmd == "newif" {
         let (flag, next) = tex_name_at(m.store, src, end)
         if !flag.starts_with("if") || flag.len() <= 2 { return tex_error(mut m, "Expected a conditional after newif") }
@@ -885,12 +923,15 @@ pub fn tex_needs_expansion(src: str) -> bool {
         || src.contains("\\newcounter") || src.contains("\\setcounter") || src.contains("\\addtocounter")
         || src.contains("\\unexpanded") || src.contains("\\noexpand") || src.contains("\\string")
         || src.contains("\\space") || src.contains("\\bgroup") || src.contains("\\egroup")
+        || src.contains("\\fboxsep") || src.contains("\\hbadness")
 }
 
 pub fn tex_expand_source(tex: str) -> TexExpansion {
     if !tex_needs_expansion(tex) { return TexExpansion { text: tex.clone() } }
     let options = layout_parse_preamble_options(tex, tex.len())
     let m = TexMachine {}
+    tex_assign(mut m.store, TexBinding { kind: TEX_DIMEN, name: "fboxsep", value: 3 * 65536 }, true)
+    tex_assign(mut m.store, TexBinding { kind: TEX_COUNT, name: "hbadness", value: 1000 }, true)
     if options.base_size == 11 { m.store.em = 717621; m.store.ex = 308974 }
     if options.base_size == 12 { m.store.em = 770040; m.store.ex = 338603 }
     let text = tex_expand_run(mut m, tex, 0, false)

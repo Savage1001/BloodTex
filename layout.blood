@@ -67,6 +67,7 @@ pub struct PositionedLine {
 }
 
 pub struct PageRule {
+    pub background: bool = false,
     pub page: u64,
     pub x_x100: u64,
     pub y_x100: u64,
@@ -172,7 +173,23 @@ pub struct DocumentLayout {
     pub doc_author: str,
 }
 
+pub struct SectionStyle {
+    pub formatted: bool = false,
+    pub format: str = "",
+    pub label: str = "",
+    pub sep: str = "",
+    pub before_code: str = "",
+    pub after_code: str = "",
+    pub spacing: bool = false,
+    pub suppress_indent: bool = false,
+    pub left: str = "",
+    pub right: str = "",
+    pub before_space: str = "",
+    pub after_space: str = "",
+}
+
 pub struct PageChrome {
+    pub section_styles: Vec<SectionStyle> = [],
     pub fonts: FontMetrics = FontMetrics {},
     pub graphics: Vec<GraphicSize> = [],
     pub times: bool = false,
@@ -233,6 +250,9 @@ priv struct StyleState {
     french_spacing: bool = false,
     underline: bool,
     font_size: u64,
+    leading_x100: u64 = 0,
+    pending_size: u64 = 0,
+    pending_leading_x100: u64 = 0,
     color: ColorRgb,
     sup_sub: u64,     // 0=normal, 1=sup, 2=sub
     bg_enabled: bool,
@@ -259,6 +279,7 @@ priv struct InlinePiece {
     text: str,
     font_id: u64,
     font_size: u64,
+    leading_x100: u64 = 0,
     color: ColorRgb,
     underline: bool,
     sup_sub: u64,
@@ -358,6 +379,16 @@ priv struct RowExtent {
     height: u64 = 0,
     above: u64 = 0,
     top: u64 = 0,
+}
+
+priv struct Parbox {
+    context: BoxContext,
+    depth: u64,
+    height: u64,
+    vertical: str,
+    padding: u64,
+    background: u64,
+    width: u64,
 }
 
 priv struct MiniRow {
@@ -801,6 +832,8 @@ priv struct ListFrame {
     label_fmt: str,
     left_indent: u64,
     item_sep: u64,
+    top_sep: Option<u64> = .None,
+    started: bool = false,
 }
 
 @derive(Copy)
@@ -927,6 +960,9 @@ priv fn layout_copy_style(st: StyleState) -> StyleState {
         french_spacing: st.french_spacing,
         underline: st.underline,
         font_size: st.font_size,
+        leading_x100: st.leading_x100,
+        pending_size: st.pending_size,
+        pending_leading_x100: st.pending_leading_x100,
         color: st.color,
         sup_sub: st.sup_sub,
         bg_enabled: st.bg_enabled,
@@ -4250,10 +4286,33 @@ priv fn layout_font_size_for_cmd(cmd: str, base_size: u64) -> u64 {
     else { 0 }
 }
 
+priv fn layout_read_fontsize(mut st: StyleState, tex: str, start: u64) -> u64 {
+    let (ok_size, size, after) = cli_read_braced(tex, start)
+    let (ok_lead, lead, end) = cli_read_braced(tex, after)
+    if !ok_size || !ok_lead { return start }
+    let (valid_size, size_x100) = layout_parse_length_x100(size, st.font_size)
+    let (valid_lead, lead_x100) = layout_parse_length_x100(lead, st.font_size)
+    if valid_size && valid_lead && size_x100 > 0 && size_x100 <= 1638400 && lead_x100 <= 1638400 {
+        st.pending_size = std.num.max(1, (size_x100 + 50) / 100)
+        st.pending_leading_x100 = lead_x100
+    }
+    end
+}
+
 priv fn layout_apply_decl_cmd(mut st: StyleState, cmd: str, base_size: u64) -> bool {
     let fsz = layout_font_size_for_cmd(cmd, base_size)
     if fsz > 0 {
         st.font_size = fsz
+        st.leading_x100 = 0
+        st.pending_size = 0
+        return true
+    }
+    if cmd == "\\selectfont" {
+        if st.pending_size > 0 {
+            st.font_size = st.pending_size
+            st.leading_x100 = st.pending_leading_x100
+            st.pending_size = 0
+        }
         return true
     }
     if cmd == "\\bfseries" { st.bold = true; return true }
@@ -4330,6 +4389,7 @@ priv fn layout_push_word_piece_ex(mut pieces: Vec<InlinePiece>, text: str, st: S
                 text: rendered[start..pt].clone(),
                 font_id: layout_font_id_for_state(st),
                 font_size: eff_size,
+                leading_x100: st.leading_x100,
                 color: st.color,
                 underline: st.underline,
                 sup_sub: st.sup_sub,
@@ -4354,6 +4414,7 @@ priv fn layout_push_word_piece_ex(mut pieces: Vec<InlinePiece>, text: str, st: S
             normal_factor: st.french_spacing,
             font_id: layout_font_id_for_state(st),
             font_size: eff_size,
+            leading_x100: st.leading_x100,
             color: st.color,
             underline: st.underline,
             sup_sub: st.sup_sub,
@@ -4436,6 +4497,7 @@ priv fn layout_push_glue_piece(mut pieces: Vec<InlinePiece>, gap_x100: u64, st: 
         text: "",
         font_id: layout_font_id_for_state(st),
         font_size: st.font_size,
+        leading_x100: st.leading_x100,
         color: st.color,
         underline: false,
         sup_sub: 0,
@@ -4458,6 +4520,7 @@ priv fn layout_push_fill_piece(mut pieces: Vec<InlinePiece>, st: StyleState) {
         text: "",
         font_id: layout_font_id_for_state(st),
         font_size: st.font_size,
+        leading_x100: st.leading_x100,
         color: st.color,
         underline: false,
         sup_sub: 0,
@@ -4521,6 +4584,7 @@ priv fn layout_push_math_piece(mut pieces: Vec<InlinePiece>, slot_idx_1based: u6
         text: logical.clone(),
         font_id: layout_font_id_for_state(st),
         font_size: st.font_size,
+        leading_x100: st.leading_x100,
         color: st.color,
         underline: false,
         sup_sub: 0,
@@ -4546,6 +4610,7 @@ priv fn layout_push_tf_piece(mut pieces: Vec<InlinePiece>, text: str, st: StyleS
         text: text.clone(),
         font_id: layout_font_id_for_state(st),
         font_size: st.font_size,
+        leading_x100: st.leading_x100,
         color: st.color,
         underline: st.underline,
         sup_sub: 0,
@@ -4572,6 +4637,7 @@ priv fn layout_push_link_piece(mut pieces: Vec<InlinePiece>, text: str, st: Styl
         text: text.clone(),
         font_id: layout_font_id_for_state(st),
         font_size: st.font_size,
+        leading_x100: st.leading_x100,
         color: st.color,
         underline: st.underline,
         sup_sub: 0,
@@ -4603,6 +4669,7 @@ priv fn layout_push_space_piece(mut pieces: Vec<InlinePiece>, st: StyleState) {
         cid_space: !prev.text.is_empty() && prev.text.byte(prev.text.len() - 1) >= 128 && prev.math_slot == 0,
         font_id: layout_font_id_for_state(st),
         font_size: st.font_size,
+        leading_x100: st.leading_x100,
         color: st.color,
         underline: st.underline,
         sup_sub: 0,
@@ -4793,6 +4860,7 @@ priv fn layout_emit_inline_line(
     }
     // Determine max font size, vertical extent from inline math boxes, fill count, and exact width.
     let max_sz: u64 = 0
+    let custom_leading: u64 = 0
     let max_above_x100: u64 = 0
     let max_below_x100: u64 = 0
     let total_w_x100: u64 = 0
@@ -4802,9 +4870,8 @@ priv fn layout_emit_inline_line(
     let k = lo
     while k < end {
         let p = pieces[k]
-        if p.font_size > max_sz {
-            max_sz = p.font_size
-        }
+        if p.font_size > max_sz { max_sz = p.font_size }
+        if p.leading_x100 > custom_leading { custom_leading = p.leading_x100 }
         if p.note_slot > 0 && p.note_slot <= cursor.notes.len() {
             note_height += cursor.notes[p.note_slot - 1].height
         }
@@ -4877,8 +4944,9 @@ priv fn layout_emit_inline_line(
             if pieces[idx].note_slot > 0 { layout_place_note(mut cursor, pieces[idx].note_slot) }
         }
     }
-    let leading = if text_line {
-        let scaled = cursor.frame.baseline_x100 + cursor.leading_fraction
+    let leading = if custom_leading > 0 || text_line {
+        let distance = if custom_leading > 0 { custom_leading } else { cursor.frame.baseline_x100 }
+        let scaled = distance + cursor.leading_fraction
         cursor.leading_fraction = scaled % 100
         scaled / 100
     } else if top_ascent + below_pt + 3 > base_leading {
@@ -5602,6 +5670,7 @@ priv fn layout_flush_inline_ex(
                         text: chunk,
                         font_id: p.font_id,
                         font_size: p.font_size,
+                        leading_x100: p.leading_x100,
                         color: p.color,
                         underline: p.underline,
                         sup_sub: p.sup_sub,
@@ -7534,6 +7603,83 @@ priv fn layout_title_box(
 // LaTeX's startsection glue is measured between the two baselines.
 // Heading pairs share the after-skip of the first heading. A positive
 // parskip belongs to the next paragraph, including a displayed heading.
+priv fn layout_section_declarations(mut st: StyleState, colors: Vec<NamedColor>, code: str, base: u64) -> u64 {
+    let at = cli_skip_ws_comments(code, 0)
+    while at < code.len() && code.byte(at) == '\\' {
+        let end = tex_command_end(TexStore {}, code, at)
+        let cmd = code[at..end]
+        if cmd == "\\color" {
+            let (ok, name, after) = cli_read_braced(code, end)
+            if !ok { break }
+            st.color = layout_resolve_color(colors, name)
+            at = after
+        } else if cmd == "\\fontsize" {
+            at = layout_read_fontsize(mut st, code, end)
+        } else if layout_apply_decl_cmd(mut st, cmd, base) {
+            at = end
+        } else { break }
+        at = cli_skip_ws_comments(code, at)
+    }
+    at
+}
+
+priv fn layout_context_length(raw: str, frame: PageFrame, width: u64, size: u64) -> i64 {
+    text_dimension(cli_trim_reference(raw), graphic_context(frame, width, size, false)) ?? 0
+}
+
+priv fn layout_section_after_rule(mut cursor: Cursor, mut rules: Vec<PageRule>, colors: Vec<NamedColor>,
+        initial: StyleState, code: str, width: u64) -> u64 {
+    let style = layout_copy_style(initial)
+    let first_rule = true
+    let at: u64 = 0
+    while at < code.len() {
+        let rest = code[at..code.len()]
+        let decl = layout_section_declarations(mut style, colors, rest, cursor.frame.base_size)
+        at += decl
+        if at >= code.len() || code.byte(at) != '\\' { break }
+        let end = tex_command_end(TexStore {}, code, at)
+        let cmd = code[at..end]
+        if cmd == "\\vspace" {
+            let (ok, value, last) = cli_read_braced(code, end)
+            if !ok { break }
+            let gap = layout_context_length(value, cursor.frame, width, style.font_size)
+            cursor.y = std.num.min(cursor.top_y, shift_coord(cursor.y, -(gap / 100)))
+            at = last
+        } else if cmd == "\\rule" || cmd == "\\titlerule" {
+            let (opt, optional, a) = cli_read_opt_bracket(code, end)
+            let w = width * 100
+            let h: u64 = 40
+            let raise: i64 = 0
+            let last = a
+            if cmd == "\\rule" {
+                let (ok_w, raw_w, b) = cli_read_braced(code, a)
+                let (ok_h, raw_h, c) = cli_read_braced(code, b)
+                if !ok_w || !ok_h { break }
+                w = shift_coord(0, layout_context_length(raw_w, cursor.frame, width, style.font_size))
+                h = shift_coord(0, layout_context_length(raw_h, cursor.frame, width, style.font_size))
+                if opt { raise = layout_context_length(optional, cursor.frame, width, style.font_size) }
+                last = c
+            } else if opt {
+                h = shift_coord(0, layout_context_length(optional, cursor.frame, width, style.font_size))
+            }
+            if w > 0 && h > 0 {
+                // After-code typesets its rule on a line below the heading.
+                if first_rule { add_vertical_gap(mut cursor, cursor.frame.base_size); first_rule = false }
+                let bottom = stretch_subtract(cursor.y * 100, h)
+                rules.push(PageRule {
+                    page: cursor.page, x_x100: (cursor.left() + cursor.indent) * 100,
+                    y_x100: shift_coord(bottom, raise), w_x100: w, h_x100: h,
+                    is_stroke: false, line_width_x100: 0, line_width_sp: 0,
+                    r: style.color.r, g: style.color.g, b: style.color.b,
+                })
+                cursor.y = (bottom + 50) / 100
+            }
+            at = last
+        } else { break }
+    }
+    at
+}
+
 priv fn layout_heading_space(c: Cursor, rank: u64, after: bool) -> u64 {
     let base = c.frame.base_size
     let ex = if c.times { 448 } else { 430 }
@@ -7807,6 +7953,7 @@ pub fn layout_prepared(
         doc_author = layout_extract_preamble_meta(tex, doc_start, "author")
     }
 
+    let section_styles = if settings is .Some(chrome) { chrome.section_styles.clone() } else { [] }
     let cur_style = layout_default_style_state(base_size)
     cur_style.hyphen = cursor.languages.primary
     if frame.standard {
@@ -7843,6 +7990,9 @@ pub fn layout_prepared(
     let heading_run: Option<HeadingRun> = .None
     let division_index: u64 = 0
     let in_heading = false
+    let heading_style = SectionStyle {}
+    let heading_indent: u64 = 0
+    let heading_width: u64 = 0
     let theorem_stack: Vec<TheoremFrame> = []
     let theorem_index: u64 = 0
     let theorem_end_lines: u64 = 0
@@ -7851,8 +8001,7 @@ pub fn layout_prepared(
     let bib_indent: u64 = 0
     let bib_first = true
     let active_float_centered = false
-    let parbox_saved_usable: Vec<u64> = []
-    let parbox_depths: Vec<u64> = []
+    let parboxes: Vec<Parbox> = []
     let chapter_no: u64 = 0
     let chapter_end: u64 = 0
     let part_no: u64 = 0
@@ -7879,7 +8028,7 @@ pub fn layout_prepared(
         let avail = src_len - b.start
         let take = if b.len <= avail { b.len } else { avail }
         let end = b.start + take
-        if b.start < doc_start || b.start >= doc_end {
+        if b.start < doc_start {
             bi += 1
             continue
         }
@@ -7900,16 +8049,17 @@ pub fn layout_prepared(
             continue
         }
         // Scan any raw gap between the previous token and this block for brace group scoping ({ / }).
-        if b.start > prev_gap_pos {
+        let gap_end = std.num.min(b.start, doc_end)
+        if gap_end > prev_gap_pos {
             let gi = prev_gap_pos
-            while gi < b.start {
+            while gi < gap_end {
                 let gb = src[gi]
                 if gb == '%' {
-                    while gi < b.start && src[gi] != '\n' && src[gi] != '\r' {
+                    while gi < gap_end && src[gi] != '\n' && src[gi] != '\r' {
                         gi += 1
                     }
                     continue
-                } else if gb == '\\' && gi + 1 < b.start {
+                } else if gb == '\\' && gi + 1 < gap_end {
                     gi += 2
                     continue
                 } else if gb == '{' {
@@ -7918,6 +8068,7 @@ pub fn layout_prepared(
                     if style_stack.len() > 0 {
                         let popped_large = !in_heading && cur_style.bold && cur_style.font_size > base_size + 1
                         let top = style_stack.len() - 1
+                        let closing_style = layout_copy_style(cur_style)
                         cur_style = layout_copy_style(style_stack[top])
                         style_stack.truncate(top)
                         if !correction_depths.is_empty() && correction_depths[correction_depths.len() - 1] == top {
@@ -7927,18 +8078,49 @@ pub fn layout_prepared(
                         if popped_large {
                             last_group_was_large_heading = true
                         }
-                        if parbox_depths.len() > 0 && style_stack.len() == parbox_depths[parbox_depths.len() - 1] {
-                            layout_flush_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, cur_style.align, usable_width)
-                            usable_width = parbox_saved_usable[parbox_saved_usable.len() - 1]
-                            parbox_saved_usable.truncate(parbox_saved_usable.len() - 1)
-                            parbox_depths.truncate(parbox_depths.len() - 1)
+                        if !parboxes.is_empty() && top == parboxes[parboxes.len() - 1].depth {
+                            let box = parboxes[parboxes.len() - 1].clone()
+                            parboxes.truncate(parboxes.len() - 1)
+                            layout_flush_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, closing_style.align, usable_width)
+                            let natural = layout_box_height(cursor)
+                            // A specified parbox height sets the outer extent, even
+                            // when the contents are taller and protrude from the box.
+                            let height = if box.height > 0 { box.height } else { natural }
+                            let slack = height.to_i64() - natural.to_i64()
+                            let offset = if box.vertical == "t" { 0 } else if box.vertical == "b" { slack } else { slack / 2 }
+                            let last = layout_box_mark(cursor, lines, rules, vectors, images, links, division_index, caption_index, contents)
+                            let size = height + 2 * box.padding
+                            let shift = layout_place_box(mut cursor, box.context, size, 0)
+                            let ink = BoxShift { page: shift.page, dx: shift.dx, dy: shift.dy - box.padding.to_i64() - offset }
+                            layout_move_box(mut cursor, box.context.first, last, ink, mut lines, mut rules, mut vectors, mut images, mut links, mut divisions, mut contents)
+                            if box.background > 0 {
+                                let rule = box.background - 1
+                                rules[rule].page = shift.page
+                                rules[rule].x_x100 = (cursor.left() + cursor.indent) * 100
+                                rules[rule].y_x100 = shift_coord(BOX_TOP * 100, shift.dy - size.to_i64())
+                                rules[rule].w_x100 = box.width + 2 * box.padding
+                                rules[rule].h_x100 = size
+                            }
+                            usable_width = box.context.parent_width
                         }
                         if in_heading && style_stack.len() == heading_end_depth {
                             if heading_rank >= 5 {
                                 // Run-in paragraph headings share the first line of the body.
                                 layout_push_glue_piece(mut inline_pieces, base_size * 100, cur_style)
                             } else {
-                                layout_flush_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, cur_style.align, usable_width)
+                                let align = if heading_style.formatted { closing_style.align } else { cur_style.align }
+                                layout_flush_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, align, usable_width)
+                                if !heading_style.after_code.is_empty() {
+                                    let width = stretch_subtract(usable_width, cursor.indent)
+                                    let code = heading_style.after_code
+                                    let at = layout_section_after_rule(mut cursor, mut rules, colors, closing_style, code, width)
+                                    if at < code.len() {
+                                        layout_push_markup_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, code[at..code.len()], closing_style, usable_width, 0)
+                                        layout_flush_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, align, usable_width)
+                                    }
+                                }
+                                cursor.indent = heading_indent
+                                usable_width = heading_width
                                 let after = if !frame.standard { BODY_PARA_GAP }
                                     else if heading_rank == 2 { if base_size == 12 { 7 } else if base_size == 11 { 9 } else { 7 } }
                                     else { base_size * 6 / 10 }
@@ -7950,16 +8132,20 @@ pub fn layout_prepared(
                                     let mark = layout_box_mark(cursor, lines, rules, vectors, images, links, division_index, caption_index, contents)
                                     layout_finite_glue(mut cursor, mark, cursor.par_shrink)
                                 }
-                                add_vertical_gap(mut cursor, after)
+                                if heading_style.spacing {
+                                    let gap = layout_context_length(heading_style.after_space, frame, usable_width, base_size)
+                                    cursor.y = std.num.min(cursor.top_y, shift_coord(cursor.y, -((gap + 50) / 100)))
+                                } else { add_vertical_gap(mut cursor, after) }
                             }
                             in_heading = false
-                            para_after_heading = true
+                            para_after_heading = !heading_style.spacing || heading_style.suppress_indent
                         }
                     }
                 }
                 gi += 1
             }
         }
+        if b.start >= doc_end { break }
         prev_gap_pos = end
 
         while division_index < divisions.entries.len() && divisions.entries[division_index].start < b.start {
@@ -8138,6 +8324,7 @@ pub fn layout_prepared(
                 let left_indent: u64 = 0
                 let has_explicit_margin = false
                 let item_sep: u64 = 2
+                let top_sep: Option<u64> = .None
                 if em.has_opt && em.opt_len > 0 && em.opt_start + em.opt_len <= src_len {
                     let opt_raw = tex[em.opt_start..em.opt_start + em.opt_len]
                     if is_enum { start_counter = enum_start_value(opt_raw) }
@@ -8155,6 +8342,11 @@ pub fn layout_prepared(
                             left_indent = if lm_pt > 72 { 72 } else { lm_pt }
                             has_explicit_margin = true
                         }
+                    }
+                    let ts_raw = pkg_get_option(opt_raw, "topsep")
+                    if !ts_raw.is_empty() {
+                        let (ok_ts, ts_pt) = layout_parse_length_pt(ts_raw, base_size)
+                        if ok_ts { top_sep = .Some(ts_pt) }
                     }
                     let is_raw = pkg_get_option(opt_raw, "itemsep")
                     if !is_raw.is_empty() {
@@ -8176,6 +8368,7 @@ pub fn layout_prepared(
                     label_fmt,
                     left_indent,
                     item_sep,
+                    top_sep,
                 })
                 cursor.indent = layout_list_indent(list_stack)
             } else if em_name == "minipage" {
@@ -8411,7 +8604,11 @@ pub fn layout_prepared(
                     pending_item_prefix = ""
                 }
                 if list_stack.len() > 0 {
-                    list_stack.truncate(list_stack.len() - 1)
+                    let top = list_stack.len() - 1
+                    if list_stack[top].started && list_stack[top].top_sep is .Some(gap) {
+                        add_vertical_gap(mut cursor, gap)
+                    }
+                    list_stack.truncate(top)
                 }
                 cursor.indent = layout_list_indent(list_stack)
                 bi += 1
@@ -8454,6 +8651,7 @@ pub fn layout_prepared(
 
         if at_division && !divisions.entries[division_index].manual && divisions.entries[division_index].rank >= 2 {
             let rank = divisions.entries[division_index].rank
+            heading_style = if rank - 2 < section_styles.len() { section_styles[rank - 2].clone() } else { SectionStyle {} }
             let first_indent = if cur_style.align == 0 && !para_after_heading && !noindent_next && list_stack.len() == 0 { parindent_pt } else { 0 }
             layout_flush_inline_ex(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, cur_style.align, usable_width, first_indent)
             let size = if rank == 2 {
@@ -8491,6 +8689,10 @@ pub fn layout_prepared(
                 let lead = if size == 12 && base_size < 12 { 1395 } else { table_strut(size, base_size) }
                 cursor.fixed_baseline = stretch_subtract(cursor.fixed_bottom, skip - prior + lead + parskip_pt * 100)
                 before = (stretch_subtract(cursor.y * 100, cursor.fixed_baseline + size * 100) + 50) / 100
+            }
+            if heading_style.spacing {
+                let amount = layout_context_length(heading_style.before_space, frame, usable_width, base_size)
+                before = (shift_coord(0, amount) + 50) / 100
             }
             // Reserve the following baseline so headings do not strand themselves
             // at the bottom of a column.
@@ -8545,9 +8747,33 @@ pub fn layout_prepared(
                 style_stack.push(layout_copy_style(cur_style))
                 cur_style.bold = true
                 cur_style.font_size = size
+                heading_indent = cursor.indent
+                heading_width = usable_width
                 in_heading = true
+                if heading_style.spacing {
+                    let left = layout_context_length(heading_style.left, frame, usable_width, base_size)
+                    let right = layout_context_length(heading_style.right, frame, usable_width, base_size)
+                    cursor.indent = shift_coord(cursor.indent, left / 100)
+                    usable_width = std.num.max(cursor.indent + 1, shift_coord(usable_width, -right / 100))
+                }
+                if heading_style.formatted {
+                    cur_style = layout_copy_style(style_stack[heading_end_depth])
+                    let _ = layout_section_declarations(mut cur_style, colors, heading_style.format, base_size)
+                    if !div.number.is_empty() && !heading_style.label.is_empty() {
+                        let name = division_name(rank)
+                        let label = std.text.replace(heading_style.label, "\\the$name", div.number)
+                        layout_push_markup_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, label, cur_style, usable_width, 0)
+                        let sep = layout_context_length(heading_style.sep, frame, usable_width, cur_style.font_size)
+                        if sep > 0 { layout_push_glue_piece(mut inline_pieces, sep.to_u64(), cur_style) }
+                    }
+                    let code = heading_style.before_code
+                    let at = layout_section_declarations(mut cur_style, colors, code, base_size)
+                    if at < code.len() {
+                        layout_push_markup_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, code[at..code.len()], cur_style, usable_width, 0)
+                    }
+                }
                 if div.rank == 6 { layout_push_glue_piece(mut inline_pieces, parindent_pt * 100, cur_style) }
-                if !prefix.is_empty() {
+                if !heading_style.formatted && !prefix.is_empty() {
                     layout_push_word_piece(mut inline_pieces, prefix, cur_style)
                     if frame.standard {
                         // LaTeX's section number box ends with a full bold quad.
@@ -9061,16 +9287,66 @@ pub fn layout_prepared(
                     skip_until = a2
                     prev_gap_pos = a2
                 }
-            } else if cmd == "\\colorbox" {
-                let (ok1, bgspec, a1) = tab_read_delimited(tex, end, doc_end, '{', '}')
-                let (ok2, body, a2) = tab_read_delimited(tex, a1, doc_end, '{', '}')
-                if ok1 && ok2 {
-                    let cst = layout_copy_style(cur_style)
-                    cst.bg_enabled = true
-                    cst.bg = layout_resolve_color(colors, bgspec)
-                    layout_push_markup_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, body, cst, usable_width, 0)
-                    skip_until = a2
-                    prev_gap_pos = a2
+            } else if cmd == "\\parbox" || cmd == "\\colorbox" || cmd == "\\bloodcolorbox" {
+                let colored = cmd != "\\parbox"
+                let pad = "3pt"
+                let at = end
+                if cmd == "\\bloodcolorbox" {
+                    let (_, raw, after) = cli_read_braced(tex, at)
+                    pad = raw
+                    at = after
+                }
+                let (ok_bg, bg, body) = cli_read_braced(tex, at)
+                let offset = if colored && ok_bg { cli_skip_ws_comments(tex, body) } else { at }
+                let inner = if colored && offset < doc_end && tex.byte(offset) == '{' {
+                    cli_skip_ws_comments(tex, offset + 1)
+                } else { offset }
+                let boxed = !colored || (tex_keyword(tex, inner, "\\parbox")
+                    && (inner + 7 >= doc_end || !cli_is_cmd_char(tex.byte(inner + 7))))
+                let spec = if colored && boxed { inner + 7 } else { inner }
+                let (_, position, a) = cli_read_opt_bracket(tex, spec)
+                let (_, height, b) = cli_read_opt_bracket(tex, a)
+                let (_, align, c) = cli_read_opt_bracket(tex, b)
+                let (ok_w, raw_width, after_width) = cli_read_braced(tex, c)
+                let start_body = cli_skip_ws_comments(tex, after_width)
+                if boxed && ok_w && start_body < doc_end && tex.byte(start_body) == '{' {
+                    layout_flush_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, cur_style.align, usable_width)
+                    let available = stretch_subtract(usable_width, cursor.indent)
+                    let gc = graphic_context(frame, available, cur_style.font_size, mp_active || !parboxes.is_empty())
+                    let width = text_dimension(cli_trim_reference(raw_width), gc) ?? (available * 100).to_i64()
+                    let box_width = std.num.max(1, shift_coord(0, width))
+                    let box_height = shift_coord(0, text_dimension(cli_trim_reference(height), gc) ?? 0)
+                    let padding = if colored { shift_coord(0, text_dimension(pad, gc) ?? 0) } else { 0 }
+                    let background: u64 = 0
+                    if colored {
+                        let color = layout_resolve_color(colors, bg)
+                        rules.push(PageRule { page: cursor.page, background: true, x_x100: 0, y_x100: 0,
+                            w_x100: 0, h_x100: 0, is_stroke: false, line_width_x100: 0, line_width_sp: 0,
+                            r: color.r, g: color.g, b: color.b })
+                        background = rules.len()
+                        style_stack.push(layout_copy_style(cur_style))
+                    }
+                    let mark = layout_box_mark(cursor, lines, rules, vectors, images, links, division_index, caption_index, contents)
+                    let context = layout_capture(mut cursor, usable_width, cur_style, mark)
+                    let vertical = if !align.is_empty() { align.clone() } else { position.clone() }
+                    parboxes.push(Parbox { context, depth: style_stack.len(), vertical, padding,
+                        height: box_height, width: box_width, background })
+                    style_stack.push(layout_copy_style(cur_style))
+                    cursor.indent += (padding + 50) / 100
+                    usable_width = cursor.indent + std.num.max(1, (box_width + 50) / 100)
+                    cur_style.align = 0
+                    skip_until = start_body + 1
+                    prev_gap_pos = skip_until
+                } else if colored && ok_bg {
+                    let (ok_text, content, after) = cli_read_braced(tex, body)
+                    if ok_text {
+                        let cst = layout_copy_style(cur_style)
+                        cst.bg_enabled = true
+                        cst.bg = layout_resolve_color(colors, bg)
+                        layout_push_markup_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, content, cst, usable_width, 0)
+                        skip_until = after
+                        prev_gap_pos = after
+                    }
                 }
             } else if cmd == "\\fcolorbox" {
                 let (ok1, bspec, a1) = tab_read_delimited(tex, end, doc_end, '{', '}')
@@ -9090,7 +9366,7 @@ pub fn layout_prepared(
                     && graphic_read(cursor.graphics, tex, b.start, usable_width).slot > 0) {
                 layout_flush_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, cur_style.align, usable_width)
                 let available = if usable_width > cursor.indent { usable_width - cursor.indent } else { usable_width }
-                let context = graphic_context(cursor.frame, available, cur_style.font_size, mp_active)
+                let context = graphic_context(cursor.frame, available, cur_style.font_size, mp_active || !parboxes.is_empty())
                 let row = graphic_row(cursor.graphics, tex, b.start, context, cur_style.explicit_box)
                 if !row.items.is_empty() {
                     let needed = (row.height + 99) / 100
@@ -9358,24 +9634,6 @@ pub fn layout_prepared(
                 indent_next = false
             } else if cmd == "\\hfill" {
                 layout_push_fill_piece(mut inline_pieces, cur_style)
-            } else if cmd == "\\parbox" {
-                let cur = end
-                let (ok_p, _, ap) = tab_read_delimited(tex, cur, doc_end, '[', ']')
-                if ok_p { cur = ap }
-                let (ok_w, pb_w_raw, aw) = tab_read_delimited(tex, cur, doc_end, '{', '}')
-                if ok_w {
-                    let next_ws = tab_skip_ws_comments(tex, aw, doc_end)
-                    if next_ws < doc_end && tex.byte(next_ws) == '{' {
-                        layout_flush_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, cur_style.align, usable_width)
-                        let pb_w = layout_parse_minipage_width(pb_w_raw, page_usable_width)
-                        parbox_saved_usable.push(usable_width)
-                        parbox_depths.push(style_stack.len())
-                        style_stack.push(layout_copy_style(cur_style))
-                        usable_width = cursor.indent + pb_w
-                        prev_gap_pos = next_ws + 1
-                    }
-                    skip_until = aw
-                }
             } else if cmd == "\\hyperref" {
                 let (ok_o, _, a1) = tab_read_delimited(tex, end, doc_end, '[', ']')
                 let cur = if ok_o { a1 } else { end }
@@ -9457,6 +9715,9 @@ pub fn layout_prepared(
                     skip_until = ah
                     prev_gap_pos = ah
                 }
+            } else if cmd == "\\fontsize" {
+                skip_until = layout_read_fontsize(mut cur_style, tex, end)
+                prev_gap_pos = skip_until
             } else if layout_apply_decl_cmd(mut cur_style, cmd, base_size) {
                 // declaration applied in current brace scope
             } else if layout_is_wrapper_style_cmd(cmd) {
@@ -9482,6 +9743,14 @@ pub fn layout_prepared(
                     layout_paragraph(mut cursor, mut lines, st, pb.view_of(), 0, pb.len(), false)
                     pending_item_prefix = ""
                 }
+                let item_gap: u64 = 2
+                if !list_stack.is_empty() {
+                    let top = list_stack.len() - 1
+                    item_gap = if !list_stack[top].started { list_stack[top].top_sep ?? list_stack[top].item_sep }
+                        else { list_stack[top].item_sep }
+                    list_stack[top].started = true
+                }
+                add_vertical_gap(mut cursor, item_gap)
                 let item_opt = env_parse_item_opt(tex, end, doc_end)
                 if item_opt.has_custom_label {
                     let lbl = if item_opt.label_len > 0 && item_opt.label_start + item_opt.label_len <= src_len {
@@ -9490,11 +9759,6 @@ pub fn layout_prepared(
                         ""
                     }
                     let is_desc_item = list_stack.len() > 0 && list_stack[list_stack.len() - 1].is_desc
-                    if list_stack.len() > 0 {
-                        add_vertical_gap(mut cursor, list_stack[list_stack.len() - 1].item_sep)
-                    } else {
-                        add_vertical_gap(mut cursor, 2)
-                    }
                     if !lbl.is_empty() {
                         let lbl_st = layout_copy_style(cur_style)
                         if is_desc_item {
@@ -9510,7 +9774,6 @@ pub fn layout_prepared(
                 } else if list_stack.len() > 0 {
                     let top_idx = list_stack.len() - 1
                     let top = list_stack[top_idx].clone()
-                    add_vertical_gap(mut cursor, top.item_sep)
                     if top.is_enum {
                         let next_count = top.counter + 1
                         list_stack[top_idx].counter = next_count
@@ -9539,7 +9802,6 @@ pub fn layout_prepared(
                         pending_item_prefix = "- "
                     }
                 } else {
-                    add_vertical_gap(mut cursor, 2)
                     pending_item_prefix = "- "
                 }
             } else if layout_is_accent_cmd(cmd) {

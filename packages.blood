@@ -364,7 +364,7 @@ pub fn pkg_is_builtin(name: str) -> bool {
     if c0 == 'n' { return n == "natbib" }
     if c0 == 'p' { return n == "parskip" || n == "pgfplots" }
     if c0 == 's' { return n == "subcaption" || n == "setspace" }
-    if c0 == 't' { return n == "tabularx" || n == "textcomp" || n == "tikz" || n == "times" }
+    if c0 == 't' { return n == "tabularx" || n == "textcomp" || n == "tikz" || n == "times" || n == "titlesec" }
     if c0 == 'u' { return n == "url" }
     if c0 == 'v' { return n == "verbatim" }
     if c0 == 'x' { return n == "xcolor" || n == "xspace" }
@@ -679,6 +679,9 @@ priv fn pkg_register_builtin_features(mut reg: PkgRegistry, name: str, options_r
         pkg_push_unique(mut reg.commands, "cmidrule")
         pkg_push_unique(mut reg.commands, "addlinespace")
         pkg_push_unique(mut reg.commands, "specialrule")
+    } else if name == "titlesec" {
+        pkg_push_unique(mut reg.commands, "titleformat")
+        pkg_push_unique(mut reg.commands, "titlespacing")
     } else if name == "enumitem" {
         pkg_push_unique(mut reg.commands, "setlist")
     } else if name == "multirow" {
@@ -1091,6 +1094,23 @@ priv fn pkg_read_cmd_spec(mut cur: PkgCursor, src: str, pkg_name: str, is_env: b
         arg_count,
         has_default: def_opt.found,
         default_arg: def_opt.text,
+    }
+}
+
+// These declarations have already populated the package registry. Skip
+// their argument tokens when expanding the document for typesetting.
+pub fn pkg_definition_end(src: str, cmd: str, start: u64) -> u64 {
+    let env = cmd == "newenvironment" || cmd == "renewenvironment" || cmd == "provideenvironment"
+    if !env && cmd != "newcommand" && cmd != "renewcommand" && cmd != "providecommand"
+            && cmd != "DeclareMathOperator" { return start }
+    let cur = PkgCursor { pos: start, line: 1, column: 1 }
+    try {
+        let _ = pkg_read_cmd_spec(mut cur, src, "", env)?
+        let _ = pkg_read_braced_group(mut cur, src, "")?
+        if env { let _ = pkg_read_braced_group(mut cur, src, "")? }
+        cur.pos
+    } catch {
+        PkgError { .. } => start,
     }
 }
 

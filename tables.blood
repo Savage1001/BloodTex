@@ -317,6 +317,84 @@ priv fn table_add_cell(mut source: TableSource, mut row: TableRow, text: str) {
     row.cells.push(cell)
 }
 
+priv struct TableColumnAlias {
+    name: u8,
+    count: u64,
+    body: str,
+}
+
+priv fn table_aliases(tex: str, limit: u64) -> Vec<TableColumnAlias> {
+    let aliases: Vec<TableColumnAlias> = []
+    if !tex.contains("\\newcolumntype") { return aliases }
+    let skip: u64 = 0
+    for token in scan(tex[0..limit]) {
+        if token.start < skip || token.kind != TOK_COMMAND || token.len != 14 { continue }
+        let end = token.start + token.len
+        if tex[token.start..end] != "\\newcolumntype" { continue }
+        let (ok, name, after_name) = cli_read_braced(tex, end)
+        if !ok || name.len() != 1 { continue }
+        let (_, nargs, after_args) = cli_read_opt_bracket(tex, after_name)
+        let (valid, body, end_body) = cli_read_braced(tex, after_args)
+        let count = tab_parse_u64(nargs)
+        if !valid || count > 9 { continue }
+        aliases.push(TableColumnAlias { name: name.byte(0), count, body })
+        skip = end_body
+    }
+    aliases
+}
+
+priv fn table_expand_aliases(raw: str, aliases: Vec<TableColumnAlias>, depth: u64) -> str {
+    if aliases.is_empty() || depth >= 12 { return raw.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() && out.len() < 65536 {
+        let b = raw.byte(i)
+        if b == '%' { i = cli_skip_ws_comments(raw, i); continue }
+        if b == '{' || b == '[' {
+            let (ok, _, next) = if b == '{' { cli_read_braced(raw, i) } else { cli_read_opt_bracket(raw, i) }
+            if ok { out.push_str(raw[i..next]); i = next; continue }
+        }
+        if b == '*' {
+            let (ok_count, _, next) = cli_read_braced(raw, i + 1)
+            let (ok_body, body, end) = cli_read_braced(raw, next)
+            if ok_count && ok_body {
+                out.push_str(raw[i..next])
+                out.push_byte('{')
+                out.push_str(table_expand_aliases(body, aliases, depth + 1))
+                out.push_byte('}')
+                i = end
+                continue
+            }
+        }
+        let alias = aliases.len()
+        let a = aliases.len()
+        while a > 0 {
+            a -= 1
+            if aliases[a].name == b { alias = a; break }
+        }
+        if alias < aliases.len() {
+            let spec = aliases[alias]
+            let next = i + 1
+            let args: Vec<str> = []
+            for _ in 0..spec.count {
+                let (ok, arg, end) = cli_read_braced(raw, next)
+                if !ok { break }
+                args.push(arg)
+                next = end
+            }
+            if args.len() == spec.count {
+                let replacement = tex_substitute(spec.body, args)
+                out.push_str(table_expand_aliases(replacement, aliases, depth + 1))
+                i = next
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
 // Scan delimiters only at the outer alignment level. This also handles
 // escaped separators, optional row spacing, grouped material and comments.
 pub fn table_source(tex: str, em: EnvMatch, width: u64, align: u64, base: u64, padding: u64) -> TableSource {
@@ -333,7 +411,8 @@ pub fn table_source(tex: str, em: EnvMatch, width: u64, align: u64, base: u64, p
         }
     }
     let (ok, raw, first) = tab_read_delimited(tex, at, end, '{', '}')
-    let format = table_spec(raw, width, padding)
+    let aliases = table_aliases(tex, em.begin_start)
+    let format = table_spec(table_expand_aliases(raw, aliases, 0), width, padding)
     format.longtable = env == "longtable"
     format.target = target
     let placement = if em.has_opt { tex[em.opt_start..em.opt_start + em.opt_len] } else { "" }
