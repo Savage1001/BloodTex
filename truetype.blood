@@ -1,0 +1,663 @@
+namespace bloodtex
+
+// TrueType outlines for PDF CIDFontType2. All offsets are validated against
+// the containing table before following them. See the OpenType specification
+// https://learn.microsoft.com/typography/opentype/spec/otff
+@derive(Copy)
+priv struct TtfRange {
+    start: u64,
+    len: u64,
+}
+
+priv fn ttf_table(data: [u8], tag: str) -> TtfRange {
+    let (start, len) = pdf_ttf_find_table(data, tag.byte(0), tag.byte(1), tag.byte(2), tag.byte(3))
+    TtfRange { start, len }
+}
+
+priv fn ttf_copy(data: [u8], tag: str) -> Vec<u8> {
+    let table = ttf_table(data, tag)
+    let out = Vec.new<u8>()
+    out.push_bytes(data[table.start..table.start + table.len])
+    out
+}
+
+// Prefer a full Unicode repertoire over a BMP-only table. Do not read a
+// legacy symbol or Macintosh mapping as Unicode.
+priv fn ttf_unicode_cmap(data: [u8]) -> TtfRange {
+    let table = ttf_table(data, "cmap")
+    let selected = TtfRange { start: 0, len: 0 }
+    if table.len < 4 { return selected }
+    let count = pdf_read_u16_be(data, table.start + 2)
+    if 4 + 8 * count > table.len { return selected }
+    for idx in 0..count {
+        let rec = table.start + 4 + idx * 8
+        let platform = pdf_read_u16_be(data, rec)
+        let encoding = pdf_read_u16_be(data, rec + 2)
+        if platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10)) { continue }
+        let offset = pdf_read_u32_be(data, rec + 4)
+        if offset + 16 > table.len { continue }
+        let start = table.start + offset
+        let format = pdf_read_u16_be(data, start)
+        if format == 12 {
+            let len = pdf_read_u32_be(data, start + 4)
+            let groups = pdf_read_u32_be(data, start + 12)
+            if len >= 16 + 12 * groups && offset + len <= table.len {
+                return TtfRange { start, len }
+            }
+        } else if format == 4 {
+            let len = pdf_read_u16_be(data, start + 2)
+            let seg2 = pdf_read_u16_be(data, start + 6)
+            if seg2 > 0 && seg2 % 2 == 0 && len >= 16 + 4 * seg2 && offset + len <= table.len {
+                selected = TtfRange { start, len }
+            }
+        }
+    }
+    selected
+}
+
+priv fn ttf_cmap_lookup(cmap: [u8], cp: u64) -> u64 {
+    if cmap.len() < 16 || cp > 0x10ffff { return 0 }
+    let format = pdf_read_u16_be(cmap, 0)
+    let lo: u64 = 0
+    if format == 12 {
+        let hi = pdf_read_u32_be(cmap, 12)
+        if 16 + 12 * hi > cmap.len() { return 0 }
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let p = 16 + mid * 12
+            let first = pdf_read_u32_be(cmap, p)
+            if cp < first {
+                hi = mid
+            } else if cp > pdf_read_u32_be(cmap, p + 4) {
+                lo = mid + 1
+            } else {
+                return pdf_read_u32_be(cmap, p + 8) + cp - first
+            }
+        }
+        return 0
+    }
+    if format != 4 || cp >= 65535 { return 0 }
+    let count = pdf_read_u16_be(cmap, 6) / 2
+    if 16 + count * 8 > cmap.len() { return 0 }
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if cp > pdf_read_u16_be(cmap, 14 + 2 * mid) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == count { return 0 }
+    let first = pdf_read_u16_be(cmap, 16 + 2 * (count + lo))
+    if cp < first { return 0 }
+    let delta = pdf_read_u16_be(cmap, 16 + 4 * count + 2 * lo)
+    let ref = 16 + 6 * count + 2 * lo
+    let offset = pdf_read_u16_be(cmap, ref)
+    if offset == 0 { return (cp + delta) & 65535 }
+    let gid = pdf_read_u16_be(cmap, ref + offset + (cp - first) * 2)
+    if gid == 0 { 0 } else { (gid + delta) & 65535 }
+}
+
+priv fn ttf_search_parameters(count: u64, unit: u64, mut out: Vec<u8>) {
+    let pow: u64 = 1
+    let exp: u64 = 0
+    while pow * 2 <= count {
+        pow *= 2
+        exp += 1
+    }
+    out.push_u16_be((pow * unit).to_u16())
+    out.push_u16_be(exp.to_u16())
+    out.push_u16_be(((count - pow) * unit).to_u16())
+}
+
+// Construct an ordered Unicode cmap for the new glyph IDs, independent of
+// the order in which the PDF encountered each character.
+priv fn ttf_make_cmap(map: Vec<PdfGidMap>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let bmp: u64 = 0
+    while bmp < map.len() && map[bmp].codepoint < 65535 { bmp += 1 }
+    let with4 = bmp > 0 && bmp <= 8188
+    let with12 = !with4 || bmp < map.len()
+    let num: u64 = if with4 && with12 { 2 } else { 1 }
+    let start = 4 + 8 * num
+    let seg_count = bmp + 1
+    let size4 = if with4 { 16 + 8 * seg_count } else { 0 }
+    out.push_u16_be(0)
+    out.push_u16_be(num.to_u16())
+    if with4 {
+        out.push_u16_be(3)
+        out.push_u16_be(1)
+        out.push_u32_be(start.to_u32())
+    }
+    if with12 {
+        out.push_u16_be(3)
+        out.push_u16_be(10)
+        out.push_u32_be((start + size4).to_u32())
+    }
+    if with4 {
+        out.push_u16_be(4)
+        out.push_u16_be(size4.to_u16())
+        out.push_u16_be(0)
+        out.push_u16_be((2 * seg_count).to_u16())
+        ttf_search_parameters(seg_count, 2, mut out)
+        for k in 0..bmp { out.push_u16_be(map[k].codepoint.to_u16()) }
+        out.push_u16_be(65535)
+        out.push_u16_be(0)
+        for k in 0..bmp { out.push_u16_be(map[k].codepoint.to_u16()) }
+        out.push_u16_be(65535)
+        for k in 0..bmp {
+            let delta = (map[k].gid + 65536 - map[k].codepoint) & 65535
+            out.push_u16_be(delta.to_u16())
+        }
+        out.push_u16_be(1)
+        out.resize_u8(start + size4, 0)
+    }
+    if with12 {
+        out.push_u16_be(12)
+        out.push_u16_be(0)
+        out.push_u32_be((16 + 12 * map.len()).to_u32())
+        out.push_u32_be(0)
+        out.push_u32_be(map.len().to_u32())
+        for entry in map {
+            out.push_u32_be(entry.codepoint.to_u32())
+            out.push_u32_be(entry.codepoint.to_u32())
+            out.push_u32_be(entry.gid.to_u32())
+        }
+    }
+    out
+}
+
+test "TrueType Unicode cmaps round trip BMP and supplementary-plane mappings" {
+    let m: Vec<PdfGidMap> = [PdfGidMap { codepoint: 97, gid: 4 }, PdfGidMap { codepoint: 8306, gid: 5 },
+        PdfGidMap { codepoint: 0x1d400, gid: 3 }]
+    let data = ttf_make_cmap(m)
+    let off4 = pdf_read_u32_be(data.view_of(), 8)
+    let off12 = pdf_read_u32_be(data.view_of(), 16)
+    let bmp = data[off4..off12]
+    let full = data[off12..data.len()]
+    assert ttf_cmap_lookup(bmp, 97) == 4
+    assert ttf_cmap_lookup(bmp, 8306) == 5
+    assert ttf_cmap_lookup(bmp, 104) == 0
+    assert ttf_cmap_lookup(full, 0x1d400) == 3
+    assert ttf_cmap_lookup(full, 0x1d401) == 0
+    assert ttf_cmap_lookup(full, 97) == 4
+}
+
+priv struct TtfGlyphs {
+    ids: Vec<u64>,
+    // Maps original GID to compact GID + 1. Zero is the unseen sentinel.
+    slots: Vec<u64>,
+    glyf: Vec<u8>,
+    loca: Vec<u8>,
+    hmtx: Vec<u8>,
+}
+
+priv fn ttf_register_glyph(mut glyphs: TtfGlyphs, original: u64) -> u64 {
+    let slot = glyphs.slots[original]
+    if slot != 0 { return slot - 1 }
+    let compact = glyphs.ids.len()
+    glyphs.ids.push(original)
+    glyphs.slots[original] = compact + 1
+    compact
+}
+
+priv fn ttf_glyph_offset(loca: [u8], id: u64, long_offsets: bool) -> u64 {
+    if long_offsets { pdf_read_u32_be(loca, id * 4) } else { pdf_read_u16_be(loca, id * 2) * 2 }
+}
+
+// A composite's component glyphs need not appear in the cmap. Discover
+// them while traversing the work list, patching each reference exactly once.
+priv fn ttf_copy_outline(mut glyphs: TtfGlyphs, raw: [u8]) -> bool {
+    let start = glyphs.glyf.len()
+    glyphs.loca.push_u32_be(start.to_u32())
+    if raw.len() == 0 { return true }
+    if raw.len() < 10 { return false }
+    glyphs.glyf.push_bytes(raw)
+    while glyphs.glyf.len() % 4 != 0 { glyphs.glyf.push(0) }
+    if pdf_read_u16_be(raw, 0) < 32768 { return true }
+    let pos: u64 = 10
+    while pos + 4 <= raw.len() {
+        let flags = pdf_read_u16_be(raw, pos)
+        let orig = pdf_read_u16_be(raw, pos + 2)
+        if orig >= glyphs.slots.len() || glyphs.ids.len() > 65535 { return false }
+        let mapped = ttf_register_glyph(mut glyphs, orig)
+        glyphs.glyf.put_u16_be(start + pos + 2, mapped.to_u16())
+        pos += if (flags & 1) != 0 { 8 } else { 6 }
+        if (flags & 8) != 0 { pos += 2 }
+        else if (flags & 64) != 0 { pos += 4 }
+        else if (flags & 128) != 0 { pos += 8 }
+        if pos > raw.len() { return false }
+        if (flags & 32) == 0 {
+            if (flags & 256) != 0 {
+                if pos + 2 > raw.len() { return false }
+                if pos + 2 + pdf_read_u16_be(raw, pos) > raw.len() { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn ttf_copy_glyphs(mut glyphs: TtfGlyphs, data: [u8]) -> bool {
+    let (upem, metrics, total, hmtx, mlen) = pdf_ttf_metrics(data)
+    if upem == 0 || metrics == 0 || metrics > total || total != glyphs.slots.len() { return false }
+    if mlen < 4 * metrics + (total - metrics) * 2 { return false }
+    let head = ttf_table(data, "head")
+    let loca = ttf_table(data, "loca")
+    let glyf = ttf_table(data, "glyf")
+    if head.len < 54 || glyf.len == 0 { return false }
+    let fmt = pdf_read_u16_be(data, head.start + 50)
+    if fmt > 1 || loca.len < (2 + fmt * 2) * (total + 1) { return false }
+    let offsets = data[loca.start..loca.start + loca.len]
+    let i: u64 = 0
+    while i < glyphs.ids.len() {
+        let gid = glyphs.ids[i]
+        let start = ttf_glyph_offset(offsets, gid, fmt == 1)
+        let end = ttf_glyph_offset(offsets, gid + 1, fmt == 1)
+        if start > end || end > glyf.len || glyphs.glyf.len() + end - start > glyf.len + total * 3 { return false }
+        if !ttf_copy_outline(mut glyphs, data[glyf.start + start..glyf.start + end]) { return false }
+        let metric = if gid < metrics { hmtx + 4 * gid } else { hmtx + 4 * (metrics - 1) }
+        let lsb = if gid < metrics { metric + 2 } else { hmtx + metrics * 4 + 2 * (gid - metrics) }
+        glyphs.hmtx.push_bytes(data[metric..metric + 2])
+        glyphs.hmtx.push_bytes(data[lsb..lsb + 2])
+        i += 1
+    }
+    let end = glyphs.glyf.len()
+    glyphs.loca.push_u32_be(end.to_u32())
+    true
+}
+
+priv fn ttf_checksum(bytes: [u8]) -> u64 {
+    let sum: u64 = 0
+    let pos: u64 = 0
+    while pos + 4 <= bytes.len() {
+        sum = (sum + pdf_read_u32_be(bytes, pos)) & 0xffffffff
+        pos += 4
+    }
+    let scale: u64 = 16777216
+    while pos < bytes.len() {
+        sum = (sum + scale * bytes[pos].to_u64()) & 0xffffffff
+        scale /= 256
+        pos += 1
+    }
+    sum
+}
+
+priv struct TtfTable {
+    tag: str,
+    bytes: Vec<u8>,
+}
+
+priv fn ttf_assemble(tables: Vec<TtfTable>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_u32_be(65536)
+    out.push_u16_be(tables.len().to_u16())
+    ttf_search_parameters(tables.len(), 16, mut out)
+    let offset = 12 + 16 * tables.len()
+    let head: u64 = 0
+    for table in tables {
+        if table.tag == "head" { head = offset }
+        out.push_str(table.tag)
+        out.push_u32_be(ttf_checksum(table.bytes.view_of()).to_u32())
+        out.push_u32_be(offset.to_u32())
+        out.push_u32_be(table.bytes.len().to_u32())
+        offset += (table.bytes.len() + 3) / 4 * 4
+    }
+    out.reserve(offset - out.len())
+    for table in tables {
+        out.push_bytes(table.bytes.view_of())
+        while out.len() % 4 != 0 { out.push(0) }
+    }
+    let adjustment = (0x1b1b0afba - ttf_checksum(out.view_of())) & 0xffffffff
+    out.put_u32_be(head + 8, adjustment.to_u32())
+    out
+}
+
+test "TrueType composites enqueue dependencies exactly once and patch the new glyph ids" {
+    let glyphs = TtfGlyphs { ids: [0, 2], slots: [1, 0, 2, 0, 0], glyf: [], loca: [], hmtx: [] }
+    let composite: Vec<u8> = [255,255, 0,0,0,0,0,0,0,0, 0,33,0,4,0,0,0,0, 0,0,0,4,0,0]
+    assert ttf_copy_outline(mut glyphs, composite.view_of())
+    assert glyphs.ids.len() == 3 && glyphs.ids[2] == 4
+    assert glyphs.glyf[13] == 2 && glyphs.glyf[21] == 2
+    assert !ttf_copy_outline(mut glyphs, composite[0..18])
+    assert ttf_checksum(composite[0..1]) == 0xff000000
+}
+
+priv fn ttf_name_char(c: u64) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+}
+
+priv fn ttf_postscript_name(table: [u8]) -> str {
+    if table.len() < 6 { return "TrueType" }
+    let count = pdf_read_u16_be(table, 2)
+    let base = pdf_read_u16_be(table, 4)
+    if count * 12 + 6 > table.len() { return "TrueType" }
+    for i in 0..count {
+        let rec = 6 + 12 * i
+        if pdf_read_u16_be(table, rec + 6) != 6 { continue }
+        let start = base + pdf_read_u16_be(table, rec + 10)
+        let end = start + pdf_read_u16_be(table, rec + 8)
+        if end > table.len() { continue }
+        let text = std.bytes.Bytes.new()
+        let step: u64 = if pdf_read_u16_be(table, rec) == 1 { 1 } else { 2 }
+        let j = start
+        while j + step <= end && text.len() < 55 {
+            let c = if step == 1 { table[j].to_u64() } else { pdf_read_u16_be(table, j) }
+            if ttf_name_char(c) { text.push_byte(c.to_u8()) }
+            j += step
+        }
+        if text.len() > 0 { return text.into_str_lossy() }
+    }
+    "TrueType"
+}
+
+priv fn ttf_subset_name(mut name: Vec<u8>, map: Vec<PdfGidMap>, head: Vec<u8>) -> str {
+    let original = ttf_postscript_name(name.view_of())
+    // Distinguish subsets of the same face in merged documents.
+    let value = pdf_read_u32_be(head.view_of(), 8)
+    for entry in map {
+        value = (value * 131 + entry.codepoint * 17 + entry.gid) % 308915776
+    }
+    let text = std.bytes.Bytes.new()
+    for _ in 0..6 {
+        text.push_byte('A' + (value % 26).to_u8())
+        value /= 26
+    }
+    text.push_byte('+')
+    text.push_str(original)
+    let ps_name = text.into_str_lossy()
+    // Preserve the other name records, including any licensing information.
+    let base = pdf_read_u16_be(name.view_of(), 4)
+    let count = pdf_read_u16_be(name.view_of(), 2)
+    if base <= name.len() && 6 + 12 * count <= name.len() {
+        for i in 0..count {
+            let rec = 6 + 12 * i
+            if pdf_read_u16_be(name.view_of(), rec + 6) != 6 { continue }
+            if name.len() - base > 65535 { break }
+            let offset = name.len() - base
+            let wide = pdf_read_u16_be(name.view_of(), rec) != 1
+            for j in 0..ps_name.len() {
+                if wide { name.push(0) }
+                name.push(ps_name.byte(j))
+            }
+            let length = name.len() - base - offset
+            name.put_u16_be(rec + 8, length.to_u16())
+            name.put_u16_be(rec + 10, offset.to_u16())
+        }
+    }
+    ps_name
+}
+
+priv fn ttf_pdf_metric(data: [u8], at: u64, units: u64) -> i64 {
+    let x = pdf_read_u16_be(data, at)
+    let signed = if x >= 32768 { x.to_i64() - 65536 } else { x.to_i64() }
+    signed * 1000 / units.to_i64()
+}
+
+priv fn ttf_pdf_descriptor(head: [u8], hhea: [u8], os2: [u8], post: [u8]) -> str {
+    let units = pdf_read_u16_be(head, 18)
+    let x0 = ttf_pdf_metric(head, 36, units)
+    let y0 = ttf_pdf_metric(head, 38, units)
+    let x1 = ttf_pdf_metric(head, 40, units)
+    let y1 = ttf_pdf_metric(head, 42, units)
+    let ascent = ttf_pdf_metric(hhea, 4, units)
+    let descent = ttf_pdf_metric(hhea, 6, units)
+    let cap = if os2.len() >= 90 { ttf_pdf_metric(os2, 88, units) } else { ascent }
+    let angle = ttf_pdf_metric(post, 4, 1000)
+    let flags: u64 = if angle == 0 { 32 } else { 96 }
+    " /Flags $flags /FontBBox [$x0 $y0 $x1 $y1] /ItalicAngle $angle /Ascent $ascent /Descent $descent /CapHeight $cap /StemV 80"
+}
+
+priv fn ttf_allows_subset(os2: [u8]) -> bool {
+    if os2.len() < 10 { return false }
+    // fsType: restricted, bitmap-only, and no-subsetting faces cannot be used.
+    (pdf_read_u16_be(os2, 8) & 0x302) == 0
+}
+
+pub fn ttf_subset(data: [u8], codes: Vec<u64>) -> Option<PdfUnicodeFont> {
+    if data.len() < 12 || codes.len() == 0 || codes.len() > 65535 { return .None }
+    let signature = pdf_read_u32_be(data, 0)
+    if signature != 0x00010000 && signature != 0x74727565 && signature != 0x74746366 { return .None }
+    let cmap = ttf_unicode_cmap(data)
+    if cmap.len == 0 { return .None }
+    let os2 = ttf_copy(data, "OS/2")
+    if !ttf_allows_subset(os2.view_of()) { return .None }
+    let head = ttf_copy(data, "head")
+    let hhea = ttf_copy(data, "hhea")
+    let maxp = ttf_copy(data, "maxp")
+    if head.len() < 54 || hhea.len() < 36 || maxp.len() < 6 { return .None }
+    let total = pdf_read_u16_be(maxp.view_of(), 4)
+    if total <= 1 { return .None }
+    let glyphs = TtfGlyphs {
+        ids: [], slots: Vec.filled<u64>(total, 0), glyf: [], loca: [], hmtx: [],
+    }
+    let _ = ttf_register_glyph(mut glyphs, 0)
+    let map = Vec.new<PdfGidMap>()
+    map.reserve(codes.len())
+    let points = codes.clone()
+    points.sort_u64()
+    for cp in points {
+        if map.len() > 0 && map[map.len() - 1].codepoint == cp { continue }
+        let original = ttf_cmap_lookup(data[cmap.start..cmap.start + cmap.len], cp)
+        if original != 0 && original < total {
+            let gid = ttf_register_glyph(mut glyphs, original)
+            map.push(PdfGidMap { codepoint: cp, gid })
+        }
+    }
+    if map.len() == 0 || !ttf_copy_glyphs(mut glyphs, data) { return .None }
+    let name = ttf_copy(data, "name")
+    if name.len() < 6 { return .None }
+    let ps_name = ttf_subset_name(mut name, map, head)
+    let post = ttf_copy(data, "post")
+    post.resize_u8(32, 0)
+    post.put_u32_be(0, 0x00030000)
+    let descriptor = ttf_pdf_descriptor(head.view_of(), hhea.view_of(), os2.view_of(), post.view_of())
+    head.put_u32_be(8, 0)
+    head.put_u16_be(50, 1)
+    hhea.put_u16_be(34, glyphs.ids.len().to_u16())
+    maxp.put_u16_be(4, glyphs.ids.len().to_u16())
+    // SFNT directory entries must be strictly ordered by tag. Retain the
+    // bytecode tables used by the original glyph instructions.
+    let tables = Vec.new<TtfTable>()
+    tables.push(TtfTable { tag: "OS/2", bytes: os2 })
+    tables.push(TtfTable { tag: "cmap", bytes: ttf_make_cmap(map) })
+    for tag in ["cvt ", "fpgm", "gasp"] {
+        let bytes = ttf_copy(data, tag)
+        if bytes.len() > 0 { tables.push(TtfTable { tag: tag.clone(), bytes }) }
+    }
+    tables.push(TtfTable { tag: "glyf", bytes: glyphs.glyf })
+    tables.push(TtfTable { tag: "head", bytes: head })
+    tables.push(TtfTable { tag: "hhea", bytes: hhea })
+    tables.push(TtfTable { tag: "hmtx", bytes: glyphs.hmtx })
+    tables.push(TtfTable { tag: "loca", bytes: glyphs.loca })
+    tables.push(TtfTable { tag: "maxp", bytes: maxp })
+    tables.push(TtfTable { tag: "name", bytes: name })
+    tables.push(TtfTable { tag: "post", bytes: post })
+    let prep = ttf_copy(data, "prep")
+    if prep.len() > 0 { tables.push(TtfTable { tag: "prep", bytes: prep }) }
+    .Some(PdfUnicodeFont { data: ttf_assemble(tables), map, name: ps_name, descriptor })
+}
+
+test "TrueType ignores restricted fonts and incomplete directories" {
+    let os2 = Vec.filled<u8>(10, 0)
+    assert ttf_allows_subset(os2.view_of())
+    os2.put_u16_be(8, 8)
+    assert ttf_allows_subset(os2.view_of())
+    os2.put_u16_be(8, 2)
+    assert !ttf_allows_subset(os2.view_of())
+    os2.put_u16_be(8, 256)
+    assert !ttf_allows_subset(os2.view_of())
+    os2.put_u16_be(8, 512)
+    assert !ttf_allows_subset(os2.view_of())
+    let data: Vec<u8> = [0,1,0,0,0,1,0,0,0,0,0,0]
+    assert ttf_subset(data.view_of(), [0xe9]) is .None
+}
+
+// Prefer typographic family names (name ID 16), with legacy family
+// names and the full name as fallbacks. Windows and Unicode records use
+// UTF-16BE offsets relative to the name table's string storage area.
+priv fn ttf_family_record(table: [u8], id: u64) -> str {
+    if table.len() < 6 { return "" }
+    let count = pdf_read_u16_be(table, 2)
+    let base = pdf_read_u16_be(table, 4)
+    if count * 12 + 6 > table.len() { return "" }
+    let result = ""
+    for i in 0..count {
+        let rec = 6 + 12 * i
+        if pdf_read_u16_be(table, rec + 6) != id { continue }
+        let platform = pdf_read_u16_be(table, rec)
+        if platform != 0 && platform != 3 { continue }
+        let start = base + pdf_read_u16_be(table, rec + 10)
+        let end = start + pdf_read_u16_be(table, rec + 8)
+        if end > table.len() || end == start || end - start > 512 { continue }
+        let text = std.bytes.Bytes.new()
+        let j = start
+        while j + 2 <= end {
+            let c = pdf_read_u16_be(table, j)
+            j += 2
+            if c >= 0xd800 && c <= 0xdbff && j + 2 <= end {
+                let d = pdf_read_u16_be(table, j)
+                if d >= 0xdc00 && d <= 0xdfff {
+                    c = 65536 + (c - 0xd800) * 1024 + d - 0xdc00
+                    j += 2
+                }
+            }
+            if c >= 32 && c < 128 { text.push_byte(c.to_u8()) }
+            else if c >= 128 && (c < 0xd800 || c > 0xdfff) { text.push_str(uni_encode_codepoint(c)) }
+        }
+        result = text.into_str_lossy()
+        if pdf_read_u16_be(table, rec + 4) == 0x409 { break }
+    }
+    result
+}
+
+pub fn ttf_identify(data: [u8]) -> (str, str, str, str, u64) {
+    if data.len() < 12 { return ("", "", "", "", 0) }
+    let names = ttf_table(data, "name")
+    let head = ttf_table(data, "head")
+    if names.len == 0 || head.len < 46 { return ("", "", "", "", 0) }
+    let table = data[names.start..names.start + names.len]
+    let legacy = ttf_family_record(table, 1)
+    let family = ttf_family_record(table, 16)
+    let style = pdf_read_u16_be(data, head.start + 44) & 3
+    (if family.is_empty() { legacy.clone() } else { family }, legacy, ttf_family_record(table, 4),
+        ttf_family_record(table, 6), style)
+}
+
+// Match the reference font's lowercase and capital heights. The TeX
+// defaults apply when there is no custom roman family in the document.
+@derive(Copy)
+pub struct FontHeights {
+    pub lower: f64 = 0.431,
+    pub upper: f64 = 0.683,
+}
+
+// OS/2 version 2 and newer store sxHeight and sCapHeight. Older faces
+// may omit them or use zero. Measure the top of the x or X outline then.
+priv fn ttf_letter_height(
+    data: [u8], os2: TtfRange, cmap: TtfRange, head: TtfRange,
+    loca: TtfRange, glyf: TtfRange, count: u64, units: u64, capital: bool,
+) -> f64 {
+    let source: u64 = 0
+    if os2.len >= 90 && pdf_read_u16_be(data, os2.start) >= 2 {
+        source = pdf_read_u16_be(data, os2.start + if capital { 88 } else { 86 })
+    }
+    if source == 0 || source >= 32768 {
+        let fmt = pdf_read_u16_be(data, head.start + 50)
+        let gid = ttf_cmap_lookup(data[cmap.start..cmap.start + cmap.len], if capital { 88 } else { 120 })
+        if fmt > 1 || gid == 0 || gid >= count || (gid + 2) * (2 + fmt * 2) > loca.len { return 0.0 }
+        let offsets = data[loca.start..loca.start + loca.len]
+        let start = ttf_glyph_offset(offsets, gid, fmt == 1)
+        let end = ttf_glyph_offset(offsets, gid + 1, fmt == 1)
+        if start + 10 > end || end > glyf.len { return 0.0 }
+        source = pdf_read_u16_be(data, glyf.start + start + 8)
+    }
+    if source >= 32768 { return 0.0 }
+    source.to_f64() / units.to_f64()
+}
+
+@derive(Copy)
+priv struct FontInkBox {
+    overhang: u64,
+    ascent: u64,
+    covered: bool = true,
+    descent: u64 = 0,
+}
+
+pub struct TextAdvances {
+    pairs: Vec<FontPair> = [],
+    ink: Vec<FontInkBox> = [],
+    fixed_pitch: bool = false,
+    full_ascii: bool = true,
+    pub scale: u64 = FONT_SCALE_ONE,
+    pub heights: FontHeights = FontHeights {},
+    // Advances in millionths of an em, like the kerning adjustments.
+    pub widths: Vec<u64> = [],
+    pub extra: Vec<u64> = [],
+}
+
+// Read hmtx once before paragraph breaking. Values use the same rounding
+// as /W in the PDF CIDFont. No outline data is duplicated during reflow.
+pub fn ttf_measure(data: [u8], extra: Vec<u64>) -> TextAdvances {
+    let none = TextAdvances {}
+    if data.len() < 12 { return none }
+    let cmap = ttf_unicode_cmap(data)
+    let head = ttf_table(data, "head")
+    let hhea = ttf_table(data, "hhea")
+    let maxp = ttf_table(data, "maxp")
+    let hmtx = ttf_table(data, "hmtx")
+    let loca = ttf_table(data, "loca")
+    let glyf = ttf_table(data, "glyf")
+    let os2 = ttf_table(data, "OS/2")
+    if cmap.len == 0 || head.len < 54 || hhea.len < 36 || maxp.len < 6 || hmtx.len < 4
+        || glyf.len == 0 || loca.len == 0
+        || !ttf_allows_subset(data[os2.start..os2.start + os2.len]) { return none }
+    let units = pdf_read_u16_be(data, head.start + 18)
+    let metrics = pdf_read_u16_be(data, hhea.start + 34)
+    let count = pdf_read_u16_be(data, maxp.start + 4)
+    if units == 0 || metrics == 0 || count == 0 || metrics * 4 > hmtx.len { return none }
+    let widths = Vec.with_capacity<u64>(256 + extra.len())
+    let ink = Vec.with_capacity<FontInkBox>(256 + extra.len())
+    let full_ascii = true
+    let format = pdf_read_u16_be(data, head.start + 50)
+    let offsets = data[loca.start..loca.start + loca.len]
+    for i in 0..256 + extra.len() {
+        let cp = if i < 256 { i } else { extra[i - 256] }
+        let gid = ttf_cmap_lookup(data[cmap.start..cmap.start + cmap.len], cp)
+        if gid == 0 || gid >= count {
+            if cp >= 32 && cp <= 126 { full_ascii = false }
+            ink.push(FontInkBox { ascent: 0, overhang: 0, covered: false })
+            widths.push(if uni_display_width_cp(cp) == 2 { FONT_SCALE_ONE } else { FONT_SCALE_ONE / 2 })
+            continue
+        }
+        let pos = if gid < metrics { gid } else { metrics - 1 }
+        let advance = pdf_read_u16_be(data, hmtx.start + pos * 4)
+        widths.push((advance * FONT_SCALE_ONE + units / 2) / units)
+        // XeTeX's italic correction uses the positive glyph overhang,
+        // including for a regular face selected by an italic declaration.
+        let excess: u64 = 0
+        let ascent: u64 = 0
+        let descent: u64 = 0
+        if format <= 1 && (gid + 2) * (2 + format * 2) <= offsets.len() {
+            let start = ttf_glyph_offset(offsets, gid, format == 1)
+            let end = ttf_glyph_offset(offsets, gid + 1, format == 1)
+            if start + 10 <= end && end <= glyf.len {
+                let right = pdf_read_u16_be(data, glyf.start + start + 6)
+                let low = pdf_read_u16_be(data, glyf.start + start + 4)
+                if low >= 32768 { descent = 65536 - low }
+                let top = pdf_read_u16_be(data, glyf.start + start + 8)
+                if top < 32768 { ascent = top }
+                if right < 32768 && right > advance { excess = right - advance }
+            }
+        }
+        ink.push(FontInkBox {
+            overhang: (excess * FONT_SCALE_ONE + units / 2) / units,
+            ascent: (ascent * FONT_SCALE_ONE + units / 2) / units,
+            descent: (descent * FONT_SCALE_ONE + units / 2) / units,
+        })
+    }
+    let heights = FontHeights {
+        lower: ttf_letter_height(data, os2, cmap, head, loca, glyf, count, units, false),
+        upper: ttf_letter_height(data, os2, cmap, head, loca, glyf, count, units, true),
+    }
+    let post = ttf_table(data, "post")
+    let fixed_pitch = post.len >= 16 && pdf_read_u32_be(data, post.start + 12) != 0
+    TextAdvances { widths, ink, extra: extra.clone(), heights, fixed_pitch, full_ascii }
+}

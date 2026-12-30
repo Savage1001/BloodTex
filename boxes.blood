@@ -1,0 +1,215 @@
+namespace bloodtex
+
+// A horizontal list of minipages is laid out together. The children's
+// \linewidth is relative to their immediate parent, and all four pieces
+// of \begin{minipage}[position][height][inner-position]{width} are local.
+pub struct MiniSlot {
+    pub start: u64,
+    pub after: u64,
+    pub width: u64,
+    pub height: u64,
+    pub gap: u64 = 0,
+    pub fill: bool = false,
+    pub x: u64 = 0,
+    pub position: u64 = 1,
+    pub inner: u64 = 1,
+    pub framed: bool = false,
+}
+
+priv fn box_alignment(value: str) -> u64 {
+    if value == "t" { 0 } else if value == "b" { 2 } else if value == "s" { 3 } else { 1 }
+}
+
+priv fn box_minipage_arguments(tex: str, em: EnvMatch, width: u64, framed: bool) -> MiniSlot {
+    let vertical = if em.has_opt { box_alignment(tex[em.opt_start..em.opt_start + em.opt_len]) } else { 1 }
+    let (_, height, p) = cli_read_opt_bracket(tex, em.body_start)
+    let (inside, inner, q) = cli_read_opt_bracket(tex, p)
+    let (ok, raw, after) = cli_read_braced(tex, q)
+    let w = if ok { graphic_length(raw, width) } else { 0 }
+    MiniSlot {
+        start: em.begin_start, after, width: if w > 0 { w } else { width * 100 },
+        height: graphic_length(height, width), position: vertical,
+        inner: if inside { box_alignment(inner) } else { vertical }, framed,
+    }
+}
+
+pub fn box_minipages(
+    tex: str, envs: Vec<EnvMatch>, first: u64, width: u64, size: u64, align: u64, framed: bool,
+) -> Vec<MiniSlot> {
+    let result: Vec<MiniSlot> = []
+    let idx = first
+    let natural: u64 = 0
+    let fills: u64 = 0
+    let gap: u64 = 0
+    let fill = false
+    while idx < envs.len() {
+        let env = envs[idx]
+        let slot = box_minipage_arguments(tex, env, width, framed)
+        let next_width = natural + gap + slot.width + if framed { 678 } else { 0 }
+        if !result.is_empty() && next_width > width * 100 + 50 { break }
+        natural = next_width
+        slot.gap = gap
+        slot.fill = fill
+        if fill { fills += 1 }
+        result.push(slot)
+        let after = cli_skip_ws_comments(tex, env.end_end)
+        if framed {
+            if after >= tex.len() || tex.byte(after) != '}' { break }
+            after += 1
+        } else { after = env.end_end }
+        let i = cli_skip_ws_comments(tex, after)
+        if i >= tex.len() || tex[env.end_end..i].contains("\n\n") { break }
+        fill = false
+        gap = 0
+        if tex_keyword(tex, i, "\\hfill") {
+            i = cli_skip_ws_comments(tex, i + 6)
+            fill = true
+        } else if tex_keyword(tex, i, "\\hspace") {
+            let (ok, raw, tail) = cli_read_braced(tex, i + 7)
+            if !ok { break }
+            if cli_trim_reference(raw) == "\\fill" { fill = true }
+            else { gap = graphic_length(raw, width) }
+            i = cli_skip_ws_comments(tex, tail)
+        } else if tex_keyword(tex, i, "\\qquad") {
+            i = cli_skip_ws_comments(tex, i + 6)
+            gap = size * 200
+        } else if tex_keyword(tex, i, "\\quad") {
+            i = cli_skip_ws_comments(tex, i + 5)
+            gap = size * 100
+        } else if i > after && tex.byte(after) != '%' { gap = size * 25 }
+        if framed {
+            if !tex_keyword(tex, i, "\\fbox") { break }
+            i = cli_skip_ws_comments(tex, i + 5)
+            if i >= tex.len() || tex.byte(i) != '{' { break }
+            i = cli_skip_ws_comments(tex, i + 1)
+        }
+        if !tex_keyword(tex, i, "\\begin") { break }
+        idx = for k in idx + 1..envs.len() {
+            if envs[k].begin_start == i && env_name_text(tex, envs[k]) == "minipage" { break k }
+        } else { envs.len() }
+    }
+    let room = if width * 100 > natural { width * 100 - natural } else { 0 }
+    let offset = if fills > 0 { 0 } else if align == 1 { room / 2 } else if align == 2 { room } else { 0 }
+    let used: u64 = 0
+    for slot in mut result {
+        offset += slot.gap
+        if slot.fill && fills > 0 {
+            offset += (used + 1) * room / fills - used * room / fills
+            used += 1
+        }
+        slot.x = offset
+        offset += slot.width + if framed { 678 } else { 0 }
+    }
+    result
+}
+
+// Indices delimit material contributed by one box. This keeps re-positioning
+// independent of how many PDF operators a piece of TeX happened to produce.
+pub struct BoxMark {
+    pub line: u64,
+    pub rule: u64,
+    pub vector: u64,
+    pub image: u64,
+    pub link: u64,
+    pub anchor: u64,
+    pub heading: u64,
+    pub caption: u64,
+    pub entry: u64,
+}
+
+@derive(Copy)
+pub struct BoxShift {
+    pub page: u64,
+    pub dx: i64,
+    pub dy: i64,
+}
+
+pub fn shift_coord(value: u64, delta: i64) -> u64 {
+    let adjusted = value.to_i64() + delta
+    if adjusted > 0 { adjusted.to_u64() } else { 0 }
+}
+
+pub fn shift_point(value: u64, delta: i64) -> u64 {
+    (shift_coord(value * 100, delta) + 50) / 100
+}
+
+pub fn shift_vector(mut item: PageVector, shift: BoxShift) {
+    item.page = shift.page
+    item.x1_x100 = shift_coord(item.x1_x100, shift.dx)
+    item.y1_x100 = shift_coord(item.y1_x100, shift.dy)
+    // For ellipses (x2,y2) are radii, not coordinates.
+    if item.kind != 1 {
+        item.x2_x100 = shift_coord(item.x2_x100, shift.dx)
+        item.y2_x100 = shift_coord(item.y2_x100, shift.dy)
+    }
+    if item.corners_sp.len() == 4 {
+        let dx = shift.dx * 65536 / 100
+        let dy = shift.dy * 65536 / 100
+        item.corners_sp[0] += dx
+        item.corners_sp[1] += dy
+        item.corners_sp[2] += dx
+        item.corners_sp[3] += dy
+    }
+    for segment in mut item.path {
+        segment.end.x += shift.dx
+        segment.end.y += shift.dy
+        if segment.curve {
+            segment.first.x += shift.dx
+            segment.first.y += shift.dy
+            segment.second.x += shift.dx
+            segment.second.y += shift.dy
+        }
+    }
+}
+
+pub fn shift_rule(mut item: PageRule, shift: BoxShift) {
+    item.page = shift.page
+    item.x_x100 = shift_coord(item.x_x100, shift.dx)
+    item.y_x100 = shift_coord(item.y_x100, shift.dy)
+}
+
+pub fn shift_line(mut line: PositionedLine, shift: BoxShift) {
+    let x = shift_coord(line.x * 100 + line.x_fraction, shift.dx)
+    let y = shift_coord(line.y * 100 + line.y_fraction, shift.dy)
+    line.page = shift.page
+    line.x = x / 100
+    line.x_fraction = x % 100
+    line.y = y / 100
+    line.y_fraction = y % 100
+}
+
+pub fn shift_material(
+    first: BoxMark, last: BoxMark, shift: BoxShift,
+    mut lines: Vec<PositionedLine>, mut rules: Vec<PageRule>, mut vectors: Vec<PageVector>,
+    mut images: Vec<PdfImage>, mut links: Vec<PdfLink>, mut divisions: Divisions, mut entries: Vec<TocPlacement>,
+) {
+    for n in first.line..last.line { shift_line(mut lines[n], shift) }
+    for n in first.rule..last.rule { shift_rule(mut rules[n], shift) }
+    for n in first.vector..last.vector { shift_vector(mut vectors[n], shift) }
+    for n in first.image..last.image {
+        images[n].page = shift.page
+        images[n].x_x100 = shift_coord(images[n].x_x100, shift.dx)
+        images[n].y_x100 = shift_coord(images[n].y_x100, shift.dy)
+    }
+    for n in first.link..last.link {
+        links[n].page = shift.page
+        links[n].x_x100 = shift_coord(links[n].x_x100, shift.dx)
+        links[n].y_x100 = shift_coord(links[n].y_x100, shift.dy)
+    }
+    for n in first.heading..last.heading {
+        divisions.entries[n].page = shift.page
+        divisions.entries[n].y = shift_point(divisions.entries[n].y, shift.dy)
+    }
+    for n in first.caption..last.caption {
+        divisions.captions[n].page = shift.page
+        divisions.captions[n].y = shift_point(divisions.captions[n].y, shift.dy)
+    }
+    for n in first.entry..last.entry {
+        entries[n].page = shift.page
+        entries[n].y = shift_point(entries[n].y, shift.dy)
+        entries[n].left = shift_point(entries[n].left, shift.dx)
+        entries[n].right = shift_point(entries[n].right, shift.dx)
+        entries[n].end = shift_point(entries[n].end, shift.dx)
+    }
+}
+

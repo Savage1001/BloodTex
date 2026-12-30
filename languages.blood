@@ -1,0 +1,237 @@
+namespace bloodtex
+
+// Babel aliases map to hyph-utf8 names. Only use a known identifier as
+// a path component. A language name in TeX must never select an arbitrary file.
+pub fn hyphen_tag(raw: str) -> str {
+    let name = cli_trim_reference(raw)
+    if name == "english" || name == "american" || name == "USenglish" || name == "usenglish"
+            || name == "canadian" || name == "en" { return "en-us" }
+    if name == "british" || name == "UKenglish" || name == "ukenglish" || name == "australian"
+            || name == "newzealand" { return "en-gb" }
+    if name == "de" || name == "ngerman" || name == "naustrian" { return "de-1996" }
+    if name == "german" || name == "austrian" { return "de-1901" }
+    if name == "swissgerman" { return "de-ch-1901" }
+    if name == "french" || name == "frenchb" || name == "francais" || name == "canadien" { return "fr" }
+    if name == "spanish" || name == "mexican" { return "es" }
+    if name == "italian" { return "it" }
+    if name == "portuguese" || name == "brazil" || name == "brazilian" || name == "portuges" { return "pt" }
+    if name == "dutch" || name == "flemish" { return "nl" }
+    if name == "swedish" { return "sv" }
+    if name == "danish" { return "da" }
+    if name == "finnish" { return "fi" }
+    if name == "norsk" || name == "norwegian" { return "nb" }
+    if name == "nynorsk" { return "nn" }
+    if name == "catalan" { return "ca" }
+    if name == "polish" { return "pl" }
+    if name == "czech" { return "cs" }
+    if name == "slovak" { return "sk" }
+    if name == "slovene" { return "sl" }
+    if name == "hungarian" || name == "magyar" { return "hu" }
+    if name == "russian" { return "ru" }
+    if name == "ukrainian" { return "uk" }
+    if name == "bulgarian" { return "bg" }
+    if name == "greek" || name == "monogreek" { return "el-monoton" }
+    if name == "polutonikogreek" { return "el-polyton" }
+    if name == "ancientgreek" { return "grc" }
+    if name == "latin" { return "la" }
+    if name == "romanian" { return "ro" }
+    if name == "croatian" { return "hr" }
+    if name == "turkish" { return "tr" }
+    if name == "indonesian" || name == "bahasa" { return "id" }
+    if name == "welsh" { return "cy" }
+    if name == "irish" { return "ga" }
+    if name == "icelandic" { return "is" }
+    if name == "esperanto" { return "eo" }
+    if name == "estonian" { return "et" }
+    if name == "afrikaans" { return "af" }
+    if name == "basque" { return "eu" }
+    if name == "galician" { return "gl" }
+    if name == "hindi" { return "hi" }
+    if name == "sanskrit" { return "sa" }
+    if name == "nohyphenation" || name == "none" { return "none" }
+    let tags = " af as be bg bn ca cop cs cu cy da de-1901 de-1996 de-ch-1901 el-monoton el-polyton en-gb en-us eo es et eu fi-x-school fi fr fur ga gl grc gu hi hr hsb hu hy ia id is it ka kmr kn la-x-classic la-x-liturgic la lt lv mk ml mn-cyrl mr mul-ethi nb nl nn oc or pa pi pl pms pt rm ro ru sa sh-cyrl sh-latn sk sl sq sr-cyrl sv ta te th tk tr uk zh-latn-pinyin "
+    if !name.is_empty() && !name.contains(" ") && tags.contains(" $name ") { name.clone() } else { "" }
+}
+
+priv fn hyphen_defaults(tag: str, dictionary: u64) -> HyphenSettings {
+    let one = " af as bn cop el-monoton el-polyton fi-x-school grc gu hi kn ml mr mul-ethi or pa sa sq ta te "
+    let short = " cu hy ka pi sh-cyrl sh-latn sv zh-latn-pinyin "
+    let long = " cy en-gb en-us et ga pt sk th "
+    let first = one.contains(" $tag ")
+    let left: u64 = if first || short.contains(" $tag ") { 1 } else { 2 }
+    let right: u64 = if first { 1 } else if long.contains(" $tag ") { 3 } else { 2 }
+    HyphenSettings { dictionary, left, right, enabled: tag != "none" }
+}
+
+pub fn hyphen_select(bank: HyphenBank, raw: str) -> HyphenSettings {
+    let tag = hyphen_tag(raw)
+    if tag == "en-us" { return HyphenSettings {} }
+    for i in 0..bank.dictionaries.len() {
+        let dict = bank.dictionaries[i]
+        if dict.tag == tag { return hyphen_defaults(tag, i + 1) }
+    }
+    HyphenSettings { enabled: false }
+}
+
+priv fn hyphen_roots() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    let tail = "tex/generic/hyph-utf8/patterns/txt"
+    if std.sys.Env.var_non_empty("BLOODTEX_HYPHEN_DIR") is .Some(dir) { dirs.push(dir.clone()) }
+    if std.sys.Env.var_non_empty("TEXMFDIST") is .Some(dir) { dirs.push("$dir/$tail") }
+    if std.sys.Env.var_non_empty("TEXMF") is .Some(dir) { dirs.push("$dir/$tail") }
+    if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(dir) { dirs.push("$dir/Programs/MiKTeX/$tail") }
+    if std.sys.Env.var_non_empty("ProgramFiles") is .Some(dir) { dirs.push("$dir/MiKTeX/$tail") }
+    if std.sys.Env.var_non_empty("HOME") is .Some(dir) { dirs.push("$dir/texmf/$tail") }
+    dirs.push("/usr/share/texlive/texmf-dist/$tail")
+    dirs.push("/usr/share/texmf/$tail")
+    dirs
+}
+
+priv fn hyphen_load(mut bank: HyphenBank, name: str) -> HyphenSettings needs { std.sys.Fs, std.sys.Env } {
+    let tag = hyphen_tag(name)
+    if tag.is_empty() || tag == "none" || tag == "en-us" { return hyphen_select(bank, name) }
+    for i in 0..bank.dictionaries.len() {
+        if bank.dictionaries[i].tag == tag { return hyphen_defaults(tag, i + 1) }
+    }
+    let index = bank.dictionaries.len() + 1
+    for dir in hyphen_roots() {
+        let (status, source) = cli_read_input_file("$dir/hyph-$tag.pat.txt")
+        if status != 0 || source.is_empty() { continue }
+        bank.dictionaries.push(hyphen_dictionary(tag, source))
+        let (err, exceptions) = cli_read_input_file("$dir/hyph-$tag.hyp.txt")
+        if err == 0 && !exceptions.is_empty() { hyphen_exceptions(mut bank, index, exceptions) }
+        return hyphen_defaults(tag, index)
+    }
+    bank.dictionaries.push(HyphenDictionary { tag: tag.clone() })
+    bank.notices.push("BloodTex Warning: no hyphenation patterns found for '$tag'. Set BLOODTEX_HYPHEN_DIR to the hyph-utf8 patterns/txt directory.\n")
+    hyphen_defaults(tag, index)
+}
+
+
+pub fn hyphen_parameter(cmd: str) -> bool {
+    cmd == "lefthyphenmin" || cmd == "righthyphenmin" || cmd == "uchyph"
+        || cmd == "hyphenpenalty" || cmd == "exhyphenpenalty"
+}
+
+pub fn hyphen_assign(mut settings: HyphenSettings, tex: str, start: u64, cmd: str) -> u64 {
+    let i = cli_skip_ws_comments(tex, start)
+    if i < tex.len() && tex.byte(i) == '=' { i = cli_skip_ws_comments(tex, i + 1) }
+    let negative = i < tex.len() && tex.byte(i) == '-'
+    if i < tex.len() && (negative || tex.byte(i) == '+') { i += 1 }
+    let first = i
+    let value: u64 = 0
+    while i < tex.len() && tex.byte(i) >= '0' && tex.byte(i) <= '9' {
+        if value < 100000 { value = value * 10 + tex.byte(i).to_u64() - 48 }
+        i += 1
+    }
+    if i == first { return start }
+    if negative { value = 0 }
+    if cmd == "lefthyphenmin" { settings.left = value }
+    if cmd == "righthyphenmin" { settings.right = value }
+    if cmd == "uchyph" { settings.uppercase = value > 0 }
+    if cmd == "hyphenpenalty" { settings.enabled = value < 10000 }
+    if cmd == "exhyphenpenalty" { settings.explicit = value < 10000 }
+    i
+}
+
+pub fn hyphen_prepare(tex: str, envs: Vec<EnvMatch>) -> HyphenBank needs { std.sys.Fs, std.sys.Env } {
+    let bank = HyphenBank {}
+    if !tex.contains("babel") && !tex.contains("language") && !tex.contains("hyphen") && !tex.contains("\\uchyph") {
+        return bank
+    }
+    let in_body = false
+    let tokens = scan(tex)
+    let raw_index: u64 = 0
+    for t in tokens {
+        if t.kind != TOK_COMMAND || t.len < 2 || env_skip_raw(envs, mut raw_index, t.start) > t.start { continue }
+        let end = t.start + t.len
+        let cmd = tex[t.start + 1..end]
+        if cmd == "documentclass" || cmd == "usepackage" || cmd == "RequirePackage" {
+            let (has, raw, next) = cli_read_opt_bracket(tex, end)
+            if !has { continue }
+            let (_, names, _) = cli_read_braced(tex, next)
+            if cmd != "documentclass" && !names.contains("babel") { continue }
+            let main = ""
+            for item in pkg_split_names(raw) {
+                let option = cli_trim_reference(item)
+                if option.starts_with("main=") {
+                    main = cli_trim_reference(option[5..option.len()])
+                } else if !hyphen_tag(option).is_empty() {
+                    let settings = hyphen_load(mut bank, option)
+                    bank.primary = settings
+                }
+            }
+            if !main.is_empty() {
+                let settings = hyphen_load(mut bank, main)
+                bank.primary = settings
+            }
+        } else if cmd == "begin" || cmd == "selectlanguage" || cmd == "foreignlanguage" || cmd == "setdefaultlanguage" {
+            let (ok, name, next) = cli_read_braced(tex, end)
+            if !ok { continue }
+            if cmd == "begin" {
+                if name == "document" { in_body = true }
+                if name == "otherlanguage" || name == "otherlanguage*" {
+                    let (_, lang, _) = cli_read_braced(tex, next)
+                    let _ = hyphen_load(mut bank, lang)
+                }
+            } else {
+                let settings = hyphen_load(mut bank, name)
+                if cmd != "foreignlanguage" && !in_body { bank.primary = settings }
+            }
+        } else if !in_body && (cmd == "hyphenation" || cmd == "babelhyphenation") {
+            let (explicit, language, p) = cli_read_opt_bracket(tex, end)
+            let (ok, entries, _) = cli_read_braced(tex, p)
+            if ok {
+                if explicit {
+                    for lang in pkg_split_names(language) {
+                        let settings = hyphen_load(mut bank, lang)
+                        hyphen_exceptions(mut bank, settings.dictionary, entries)
+                    }
+                } else {
+                    let dictionary = bank.primary.dictionary
+                    hyphen_exceptions(mut bank, dictionary, entries)
+                }
+            }
+        } else if !in_body && hyphen_parameter(cmd) {
+            let _ = hyphen_assign(mut bank.primary, tex, end, cmd)
+        }
+    }
+    bank
+}
+
+pub fn hyphen_show(bank: HyphenBank, settings: HyphenSettings, text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if uni_is_ascii_ws(text.byte(i)) { i += 1; continue }
+        let start = i
+        while i < text.len() && !uni_is_ascii_ws(text.byte(i)) { i += 1 }
+        let word = text[start..i]
+        let points = hyphen_word(bank, settings, word)
+        if out.len() > 0 { out.push_byte(' ') }
+        let prev: u64 = 0
+        for pt in points {
+            if pt <= prev || pt >= word.len() { continue }
+            out.push_str(word[prev..pt])
+            out.push_byte('-')
+            prev = pt
+        }
+        out.push_str(word[prev..word.len()])
+    }
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+test "hyphenation settings respect exceptions, language minima and uppercase controls" {
+    let bank = HyphenBank {}
+    let settings = HyphenSettings {}
+    hyphen_exceptions(mut bank, 0, "hyphenation no-ta-tion")
+    assert hyphen_show(bank, settings, "hyphenation notation") == "hyphenation no-ta-tion\n"
+    let _ = hyphen_assign(mut settings, "=4", 0, "lefthyphenmin")
+    assert hyphen_show(bank, settings, "notation") == "nota-tion\n"
+    let _ = hyphen_assign(mut settings, "0", 0, "uchyph")
+    assert hyphen_show(bank, settings, "Notation") == "Notation\n"
+    assert hyphen_tag("ngerman") == "de-1996"
+    assert hyphen_tag("../file").is_empty()
+}
+

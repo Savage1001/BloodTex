@@ -1,0 +1,322 @@
+namespace bloodtex
+
+// PNG rows use the same byte predictors as PDF. Plain gray and RGB images
+// can keep their IDAT data, including packed and 16-bit samples. Other
+// layouts need a palette lookup, pass reconstruction, or an opacity plane.
+@derive(Copy)
+priv struct PngFormat {
+    width: u64,
+    height: u64,
+    bits: u64,
+    kind: u64,
+    channels: u64,
+    interlaced: bool,
+}
+
+@derive(Copy)
+priv struct PngPass {
+    x: u64, y: u64, dx: u64, dy: u64,
+    width: u64, height: u64, stride: u64,
+}
+
+priv fn png_pass(fmt: PngFormat, i: u64) -> PngPass {
+    let x: u64 = if i == 1 { 4 } else if i == 3 { 2 } else if i == 5 { 1 } else { 0 }
+    let y: u64 = if i == 2 { 4 } else if i == 4 { 2 } else if i == 6 { 1 } else { 0 }
+    let dx: u64 = if i < 2 { 8 } else if i < 4 { 4 } else if i < 6 { 2 } else { 1 }
+    let dy: u64 = if i < 3 { 8 } else if i < 5 { 4 } else if i < 7 { 2 } else { 1 }
+    let width = if fmt.width > x { (fmt.width - x + dx - 1) / dx } else { 0 }
+    let height = if width > 0 && fmt.height > y { (fmt.height - y + dy - 1) / dy } else { 0 }
+    let stride = 1 + (width * fmt.channels * fmt.bits + 7) / 8
+    PngPass { x, y, dx, dy, width, height, stride }
+}
+
+priv fn png_inflate(data: [u8], size: u64) -> Vec<u8> {
+    let options = std.compress.deflate.Options { max_out: size, size_hint: size }
+    std.compress.deflate.inflate_zlib(data, options) ?? []
+}
+
+priv fn png_delta(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn png_paeth(a: u64, b: u64, c: u64) -> u64 {
+    let pa = png_delta(b, c)
+    let pb = png_delta(a, c)
+    let pc = png_delta(a + b, c + c)
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn png_restore(mut data: Vec<u8>, at: u64, stride: u64, pixel: u64, above: bool) -> bool {
+    let filter = data[at]
+    if filter == 0 { return true }
+    if filter > 4 { return false }
+    for i in at + 1..at + stride {
+        let left = i > at + pixel
+        let a = if left { data[i - pixel].to_u64() } else { 0 }
+        let b = if above { data[i - stride].to_u64() } else { 0 }
+        let c = if left && above { data[i - stride - pixel].to_u64() } else { 0 }
+        let prediction = if filter == 1 { a } else if filter == 2 { b }
+            else if filter == 3 { (a + b) / 2 } else { png_paeth(a, b, c) }
+        data[i] = ((data[i].to_u64() + prediction) & 255).to_u8()
+    }
+    true
+}
+
+// Filtering depends only on the same byte within adjacent pixels. Split
+// non-interlaced gray+alpha and RGBA before prediction is reversed, which
+// avoids an unnecessary round trip and keeps both streams compressible.
+priv fn png_split_alpha(fmt: PngFormat, data: [u8], mut image: PdfImage) -> bool {
+    let bytes = fmt.bits / 8
+    let pixel = fmt.channels * bytes
+    let stride = fmt.width * pixel + 1
+    let rgb = Vec.with_capacity<u8>((fmt.width * (pixel - bytes) + 1) * fmt.height)
+    let alpha = Vec.with_capacity<u8>((fmt.width * bytes + 1) * fmt.height)
+    let at: u64 = 0
+    for _ in 0..fmt.height {
+        let end = at + stride
+        let filter = data[at]
+        if filter > 4 { return false }
+        rgb.push(filter)
+        alpha.push(filter)
+        at += 1
+        if pixel == 4 && bytes == 1 {
+            while at < end {
+                rgb.push(data[at])
+                rgb.push(data[at + 1])
+                rgb.push(data[at + 2])
+                alpha.push(data[at + 3])
+                at += 4
+            }
+        } else {
+            while at < end {
+                for j in 0..pixel - bytes { rgb.push(data[at + j]) }
+                for j in pixel - bytes..pixel { alpha.push(data[at + j]) }
+                at += pixel
+            }
+        }
+    }
+    image.data = std.compress.deflate.deflate_zlib_level(rgb.view_of(), 1)
+    image.alpha = std.compress.deflate.deflate_zlib_level(alpha.view_of(), 1)
+    true
+}
+
+priv fn png_sample(row: [u8], x: u64, bits: u64) -> u64 {
+    if bits == 8 { return row[x].to_u64() }
+    if bits == 16 { return row[x * 2].to_u64() * 256 + row[x * 2 + 1].to_u64() }
+    let byte = row[x * bits / 8].to_u64()
+    let shift = 8 - bits - (x * bits % 8)
+    let divisor: u64 = if shift == 7 { 128 } else if shift == 6 { 64 } else if shift == 5 { 32 }
+        else if shift == 4 { 16 } else if shift == 3 { 8 } else if shift == 2 { 4 }
+        else if shift == 1 { 2 } else { 1 }
+    (byte / divisor) & if bits == 1 { 1 } else if bits == 2 { 3 } else { 15 }
+}
+
+priv fn png_store(mut plane: Vec<u8>, index: u64, value: u64, wide: bool) {
+    if wide { plane[index] = (value / 256).to_u8() }
+    plane[index + if wide { 1 } else { 0 }] = (value & 255).to_u8()
+}
+
+priv fn png_pixels(
+    fmt: PngFormat, pass: PngPass, y: u64, row: [u8], palette: [u8], transparent: [u8],
+    mut colors: Vec<u8>, mut alpha: Vec<u8>,
+) -> bool {
+    let wide = fmt.bits == 16
+    let size: u64 = if wide { 2 } else { 1 }
+    let max: u64 = if wide { 65535 } else { 255 }
+    let components: u64 = if fmt.kind == 0 || fmt.kind == 4 { 1 } else { 3 }
+    let dst = (pass.y + pass.dy * y) * (fmt.width * components * size + 1) + 1 + pass.x * components * size
+    let mask = (pass.y + pass.dy * y) * (fmt.width * size + 1) + 1 + pass.x * size
+    for x in 0..pass.width {
+        let opacity = max
+        if fmt.kind == 3 {
+            let color = png_sample(row, x, fmt.bits)
+            if color * 3 + 2 >= palette.len() { return false }
+            colors[dst] = palette[color * 3]
+            colors[dst + 1] = palette[color * 3 + 1]
+            colors[dst + 2] = palette[color * 3 + 2]
+            if color < transparent.len() { opacity = transparent[color].to_u64() }
+        } else {
+            let keyed = !transparent.is_empty()
+            for c in 0..components {
+                let value = png_sample(row, x * fmt.channels + c, fmt.bits)
+                if keyed && value != png_sample(transparent, c, 16) { keyed = false }
+                if fmt.bits == 1 { value *= 255 }
+                if fmt.bits == 2 { value *= 85 }
+                if fmt.bits == 4 { value *= 17 }
+                png_store(mut colors, dst + size * c, value, wide)
+            }
+            if keyed { opacity = 0 }
+            if fmt.kind == 4 || fmt.kind == 6 {
+                opacity = png_sample(row, x * fmt.channels + components, fmt.bits)
+            }
+        }
+        if !alpha.is_empty() { png_store(mut alpha, mask, opacity, wide) }
+        dst += pass.dx * components * size
+        mask += pass.dx * size
+    }
+    true
+}
+
+priv fn png_decode(
+    fmt: PngFormat, compressed: [u8], palette: [u8], transparent: [u8], mut image: PdfImage,
+) -> bool {
+    let passes: Vec<PngPass> = []
+    let length: u64 = 0
+    let first: u64 = if fmt.interlaced { 0 } else { 7 }
+    let last: u64 = if fmt.interlaced { 7 } else { 8 }
+    for i in first..last {
+        let pass = png_pass(fmt, i)
+        if pass.height == 0 { continue }
+        length += pass.stride * pass.height
+        passes.push(pass)
+    }
+    // Compute all sizes from the IHDR before allocating. Inflate never
+    // grows beyond the exact row count, including filters and empty passes.
+    let size: u64 = if fmt.bits == 16 { 2 } else { 1 }
+    let alpha = fmt.kind == 4 || fmt.kind == 6 || !transparent.is_empty()
+    let mask_len = if alpha { (fmt.width * size + 1) * fmt.height } else { 0 }
+    let color_len = (fmt.width * size * image.colors + 1) * fmt.height
+    if length == 0 || length > 268435456 || mask_len + color_len > 268435456 { return false }
+    let raw = png_inflate(compressed, length)
+    if raw.len() != length { return false }
+    if !fmt.interlaced && (fmt.kind == 4 || fmt.kind == 6) {
+        return png_split_alpha(fmt, raw.view_of(), mut image)
+    }
+    let colors = Vec.filled<u8>(color_len, 0)
+    let mask = Vec.filled<u8>(mask_len, 0)
+    let pixel = (fmt.channels * fmt.bits + 7) / 8
+    let pos: u64 = 0
+    for pass in passes {
+        for y in 0..pass.height {
+            if !png_restore(mut raw, pos, pass.stride, pixel, y > 0) { return false }
+            if !png_pixels(fmt, pass, y, raw[pos + 1..pos + pass.stride],
+                palette, transparent, mut colors, mut mask) { return false }
+            pos += pass.stride
+        }
+    }
+    image.data = std.compress.deflate.deflate_zlib_level(colors.view_of(), 1)
+    if alpha { image.alpha = std.compress.deflate.deflate_zlib_level(mask.view_of(), 1) }
+    true
+}
+
+// PNG pseudocolor entries contain eight-bit channels even if the indices
+// occupy only one, two or four bits.
+priv fn png_valid_format(kind: u64, bits: u64) -> bool {
+    let small = bits == 1 || bits == 2 || bits == 4
+    if kind == 3 { return small || bits == 8 }
+    if kind == 0 && small { return true }
+    (kind == 0 || kind == 2 || kind == 4 || kind == 6) && (bits == 8 || bits == 16)
+}
+
+pub fn img_parse_png(src: [u8]) -> (bool, PdfImage) {
+    let image = PdfImage {
+        page: 0, x_x100: 0, y_x100: 0, w_x100: 0, h_x100: 0,
+        pixel_w: 0, pixel_h: 0, bits_per_comp: 8, colors: 3, is_jpeg: false, data: [],
+    }
+    let n = src.len()
+    if n < 45 || std.bytes.load_u32_be(src, 0) != 0x89504e47 || std.bytes.load_u32_be(src, 4) != 0x0d0a1a0a
+        || std.bytes.load_u32_be(src, 8) != 13 || std.bytes.load_u32_be(src, 12) != 0x49484452
+        || std.hash.crc32(src[12..29]) != std.bytes.load_u32_be(src, 29) { return (false, image) }
+    let width = std.bytes.load_u32_be(src, 16).to_u64()
+    let height = std.bytes.load_u32_be(src, 20).to_u64()
+    let bits = src[24].to_u64()
+    let kind = src[25].to_u64()
+    if width == 0 || height == 0 || width > 2147483647 || height > 2147483647
+        || width * height > 536870912 || !png_valid_format(kind, bits)
+        || src[26] != 0 || src[27] != 0 || src[28] > 1 { return (false, image) }
+    let channels: u64 = if kind == 6 { 4 } else if kind == 4 { 2 } else if kind == 2 { 3 } else { 1 }
+    let fmt = PngFormat { width, height, bits, kind, channels, interlaced: src[28] == 1 }
+    let palette: u64 = 0
+    let palette_len: u64 = 0
+    let transparency: u64 = 0
+    let alpha_len: u64 = 0
+    // Allocate once for consecutive IDAT chunks. Bound the initial
+    // reservation for files with unusually large ancillary metadata.
+    let idat = std.bytes.Bytes.with_capacity(std.num.min(n - 45, 1048576))
+    let i: u64 = 33
+    let end = false
+    let after_data = false
+    while i + 12 <= n {
+        let len = std.bytes.load_u32_be(src, i).to_u64()
+        let tag = std.bytes.load_u32_be(src, i + 4)
+        let at = i + 8
+        let next = at + len
+        if next + 4 > n { return (false, image) }
+        if tag == 0x49444154 { // IDAT
+            if after_data { return (false, image) }
+            idat.push_bytes(src[at..next])
+        } else {
+            if !idat.is_empty() { after_data = true }
+            if tag == 0x49454e44 { // IEND
+                if len != 0 || std.bytes.load_u32_be(src, next) != 0xae426082 { return (false, image) }
+                end = true
+                break
+            }
+            if tag == 0x70485973 { // pHYs, pixels per metre
+                if len == 9 && src[at + 8] == 1 && std.hash.crc32(src[i + 4..next]) == std.bytes.load_u32_be(src, next) {
+                    let x = (std.bytes.load_u32_be(src, at).to_u64() * 254 + 5000) / 10000
+                    let y = (std.bytes.load_u32_be(src, at + 4).to_u64() * 254 + 5000) / 10000
+                    if x > 0 && y > 0 && x <= 100000 && y <= 100000 { image.dpi_x = x; image.dpi_y = y }
+                }
+            } else if tag == 0x504c5445 { // PLTE
+                let max: u64 = if bits == 1 { 2 } else if bits == 2 { 4 } else if bits == 4 { 16 } else { 256 }
+                if after_data || palette > 0 || len == 0 || len % 3 != 0 || len > max * 3 || kind == 0 || kind == 4
+                    || std.hash.crc32(src[i + 4..next]) != std.bytes.load_u32_be(src, next) { return (false, image) }
+                palette = at
+                palette_len = len
+            } else if tag == 0x74524e53 { // tRNS
+                if after_data || transparency > 0 || kind == 4 || kind == 6 || len == 0
+                    || (kind == 3 && len > palette_len / 3) || (kind == 0 && len != 2) || (kind == 2 && len != 6)
+                    || std.hash.crc32(src[i + 4..next]) != std.bytes.load_u32_be(src, next) { return (false, image) }
+                transparency = at
+                alpha_len = len
+            } else if (src[i + 4] & 32) == 0 {
+                return (false, image)
+            }
+        }
+        i = next + 4
+    }
+    if !end || idat.is_empty() || (kind == 3 && palette_len == 0) { return (false, image) }
+    image.pixel_w = width
+    image.pixel_h = height
+    image.colors = if kind == 0 || kind == 4 { 1 } else { 3 }
+    if !fmt.interlaced && (kind == 0 || kind == 2) && alpha_len == 0 {
+        image.bits_per_comp = bits
+        image.data = std.bytes.Bytes.into_vec(move idat)
+        return (true, image)
+    }
+    image.bits_per_comp = if bits == 16 { 16 } else { 8 }
+    let ok = png_decode(fmt, idat.view_of(), src[palette..palette + palette_len],
+        src[transparency..transparency + alpha_len], mut image)
+    (ok, image)
+}
+
+test "PNG predictor reconstruction uses bytewise wrapping and previous rows" {
+    let raw: Vec<u8> = [1, 240, 20, 10, 4, 10, 11, 1]
+    assert png_restore(mut raw, 0, 4, 1, false)
+    assert raw[1] == 240 && raw[2] == 4 && raw[3] == 14
+    assert png_restore(mut raw, 4, 4, 1, true)
+    assert raw[5] == 250 && raw[6] == 15 && raw[7] == 16
+    raw[0] = 7
+    assert !png_restore(mut raw, 0, 4, 1, false)
+}
+
+test "Adam7 passes visit each pixel once even in narrow images" {
+    for w in 1..12 {
+        for h in 1..12 {
+            let fmt = PngFormat { width: w, height: h, kind: 3, channels: 1, bits: 2, interlaced: true }
+            let seen = Vec.filled<bool>(w * h, false)
+            for i in 0..7 {
+                let pass = png_pass(fmt, i)
+                for y in 0..pass.height {
+                    for x in 0..pass.width {
+                        let k = (pass.y + y * pass.dy) * w + pass.x + x * pass.dx
+                        assert !seen[k]
+                        seen[k] = true
+                    }
+                }
+            }
+            for flag in seen { assert flag }
+        }
+    }
+}

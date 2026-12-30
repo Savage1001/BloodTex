@@ -1,0 +1,216 @@
+namespace bloodtex
+
+// The equation counter belongs to the document, while \tag and \notag
+// belong to a display row. Keep both decisions in source order so references
+// and typesetting agree even when a label precedes a tag on the same row.
+pub struct EquationRow {
+    pub display: u64,
+    pub start: u64,
+    pub after: u64,
+    pub value: str,
+    pub destination: str,
+    pub tag: str,
+    pub grouped: bool = false,
+    pub manual: bool = false,
+}
+
+pub struct EquationState {
+    pub count: i64 = 0,
+    pub within: u64 = 7,
+    pub prefix: str = "",
+    pub anchor_prefix: str = "",
+    pub linked: bool = false,
+    pub manual: u64 = 0,
+    pub parent: str = "",
+    pub saved: i64 = 0,
+    pub parent_row: u64 = 0,
+    pub rows: Vec<EquationRow> = [],
+}
+
+priv struct EquationTag {
+    suppress: bool = false,
+    manual: bool = false,
+    bare: bool = false,
+    text: str = "",
+}
+
+priv fn equation_number(state: EquationState) -> str {
+    let n = state.count
+    if !state.parent.is_empty() && n > 0 {
+        let p = state.parent
+        let letter = layout_to_alpha(n.to_u64(), false)
+        return "$p$letter"
+    }
+    let prefix = state.prefix
+    "$prefix$n"
+}
+
+priv fn equation_destination(state: EquationState) -> str {
+    let n = state.count
+    let prefix = state.anchor_prefix
+    let id = if state.linked { equation_number(state) } else { "$prefix$n" }
+    "equation.$id"
+}
+
+pub fn equation_group(mut state: EquationState, begin: bool, start: u64, limit: u64) {
+    if begin {
+        state.count += 1
+        let value = equation_number(state)
+        state.parent_row = state.rows.len()
+        state.rows.push(EquationRow {
+            display: start, start, after: limit, value: value.clone(), tag: "",
+            destination: equation_destination(state),
+        })
+        state.parent = value
+        state.saved = state.count
+        state.count = 0
+    } else {
+        if state.parent_row < state.rows.len() { state.rows[state.parent_row].after = start }
+        state.count = state.saved
+        state.parent = ""
+    }
+}
+
+priv fn equation_append(
+    mut state: EquationState, display: u64, start: u64, after: u64,
+    automatic: bool, custom: EquationTag,
+) {
+    let value = ""
+    let tag = ""
+    let destination = ""
+    if custom.manual {
+        value = custom.text.clone()
+        let plain = if value == r"$\ast$" || value == "\\ast" { "∗" } else { pdf_plain_text(value) }
+        tag = if custom.bare { plain } else { "($plain)" }
+        destination = equation_destination(state)
+    } else if automatic && !custom.suppress {
+        state.count += 1
+        value = equation_number(state)
+        tag = "($value)"
+        destination = equation_destination(state)
+    }
+    state.rows.push(EquationRow {
+        display, start, after, value, destination, tag,
+        grouped: custom.manual && !custom.bare, manual: custom.manual,
+    })
+}
+
+// Read only the outer alignment. Nested matrices, braced arguments and
+// escaped control symbols cannot split a row. Return the byte just past the
+// closing delimiter so the division scanner can resume at the next command.
+pub fn equation_display(
+    tex: str, display: u64, body: u64, limit: u64, kind: u64, starred: bool,
+    mut state: EquationState,
+) -> u64 {
+    let multiple = kind == MATH_ENV_ALIGN || kind == MATH_ENV_ALIGNAT || kind == MATH_ENV_FLALIGN
+        || kind == MATH_ENV_GATHER || kind == MATH_ENV_EQNARRAY
+    let first = state.rows.len()
+    let manual: u64 = 0
+    let depth: u64 = 0
+    let groups: u64 = 0
+    let start = body
+    let i = start
+    let tag = EquationTag {}
+    let content = false
+    while i < limit {
+        let c = tex.byte(i)
+        if c == '%' {
+            while i < limit && tex.byte(i) != '\n' && tex.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if c == '{' { groups += 1 }
+        if c == '}' && groups > 0 { groups -= 1 }
+        if c != '\\' || i + 1 >= limit {
+            if !uni_is_ascii_ws(c) { content = true }
+            i += 1
+            continue
+        }
+        let pos = i
+        i += 1
+        let from = i
+        if cli_is_cmd_char(tex.byte(i)) {
+            while i < limit && cli_is_cmd_char(tex.byte(i)) { i += 1 }
+        } else { i += 1 }
+        let cmd = tex[from..i]
+        if cmd == "verb" {
+            let (ok, _, end) = cli_read_verb(tex, i)
+            if ok { i = end }
+        }
+        if groups > 0 { continue }
+        if cmd == "end" || cmd == "begin" || (cmd == "]" && kind == MATH_ENV_DISPLAYMATH) {
+            if cmd != "]" {
+                let (ok, _, end) = cli_read_braced(tex, i)
+                if ok { i = end }
+            }
+            if cmd == "begin" { depth += 1; content = true; continue }
+            if depth > 0 { depth -= 1; continue }
+            if content || first == state.rows.len() {
+                equation_append(mut state, display, start, pos, !starred, tag)
+            }
+            break
+        }
+        if depth > 0 { continue }
+        if multiple && (cmd == "\\" || cmd == "cr") {
+            equation_append(mut state, display, start, pos, !starred, tag)
+            i = cli_skip_ws_comments(tex, i)
+            if i < limit && tex.byte(i) == '*' { i += 1 }
+            let (opt, _, after) = cli_read_opt_bracket(tex, i)
+            if opt { i = after }
+            start = i
+            tag = EquationTag {}
+            content = false
+            continue
+        }
+        content = true
+        if cmd == "notag" || cmd == "nonumber" {
+            tag.suppress = true
+        } else if cmd == "tag" {
+            i = cli_skip_ws_comments(tex, i)
+            let bare = i < limit && tex.byte(i) == '*'
+            if bare { i += 1 }
+            let (ok, text, end) = cli_read_braced(tex, i)
+            if ok {
+                tag = EquationTag { manual: true, bare, text }
+                manual += 1
+                i = end
+            }
+        }
+    }
+    if manual > 0 && state.linked {
+        // amsmath measures an alignment once before setting its final rows.
+        // hyperref allocates a distinct AMS destination in each pass.
+        if multiple || kind == MATH_ENV_MULTLINE { state.manual += manual }
+        for j in first..state.rows.len() {
+            if state.rows[j].manual {
+                state.manual += 1
+                let id = state.manual
+                state.rows[j].destination = "AMS.$id"
+            }
+        }
+    }
+    i
+}
+
+
+test "equations share counters with labels on rows, nested cells and custom tags" {
+    let tex = r"\begin{document}\begin{align}x&=1\label{a}\\[2pt] y&=2\notag\\z&=\begin{matrix}2\\3\end{matrix}\label{b}\\l&=4\label{c}\tag{X}\\r&=5\tag*{Y}\label{d}\end{align}\begin{equation*}e=3\tag{M}\label{e}\end{equation*}\begin{equation}f=6\label{f}\end{equation}\end{document}"
+    let envs = env_match(tex)?
+    let d = scan_divisions(tex, envs)
+    let labels = analyze_labels(tex, envs, d)
+    assert d.equations.len() == 7 && labels.len() == 6
+    assert d.equations[1].tag.is_empty() && d.equations[2].tag == "(2)"
+    assert d.equations[3].tag == "(X)" && d.equations[4].tag == "Y"
+    assert labels[0].value == "1" && labels[1].value == "2"
+    assert labels[2].value == "X" && labels[2].grouped && labels[3].value == "Y" && !labels[3].grouped
+    assert labels[4].value == "M" && labels[5].value == "3"
+}
+
+test "subequations, explicit counters and appendix equation prefixes" {
+    let tex = r"\documentclass{article}\usepackage{amsmath,hyperref}\numberwithin{equation}{section}\begin{document}\section{A}\setcounter{equation}{3}\begin{subequations}\label{p}\begin{alignat}{2}a&=1\label{a}\\b&=2\label{b}\end{alignat}\end{subequations}\addtocounter{equation}{1}\begin{multline}a\\b\label{m}\end{multline}\appendix\section{Test}\begin{equation}\label{e}x=0\end{equation}\end{document}"
+    let envs = env_match(tex)?
+    let labels = analyze_labels(tex, envs, scan_divisions(tex, envs))
+    assert labels.len() == 5 && labels[0].value == "1.4"
+    assert labels[1].value == "1.4a" && labels[2].destination == "equation.1.4b"
+    assert labels[3].value == "1.6" && labels[4].value == "A.1"
+}
+

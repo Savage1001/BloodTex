@@ -1,0 +1,364 @@
+namespace bloodtex
+
+// Keep the basis vectors and the current canvas transform separate.
+// For example, x=(1cm,2mm) affects dimensionless coordinates. A length
+// such as 1bp always uses PDF units before the canvas matrix is applied.
+@derive(Copy)
+priv struct TikzVector {
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+}
+
+priv struct TikzTransform {
+    ux: TikzVector = TikzVector { x: 2834.64566929134 },
+    uy: TikzVector = TikzVector { y: 2834.64566929134 },
+    a: f64 = 1.0,
+    b: f64 = 0.0,
+    c: f64 = 0.0,
+    d: f64 = 1.0,
+    dx: f64 = 0.0,
+    dy: f64 = 0.0,
+}
+
+priv fn tikz_vector(point: PlotPoint) -> TikzVector {
+    TikzVector { x: point.x.to_f64(), y: point.y.to_f64() }
+}
+
+priv fn tikz_sum(a: TikzVector, b: TikzVector) -> TikzVector {
+    TikzVector { x: a.x + b.x, y: a.y + b.y }
+}
+
+priv fn tikz_multiple(v: TikzVector, k: f64) -> TikzVector {
+    TikzVector { x: v.x * k, y: v.y * k }
+}
+
+priv fn tikz_linear(tf: TikzTransform, v: TikzVector) -> TikzVector {
+    TikzVector { x: tf.a * v.x + tf.c * v.y, y: tf.b * v.x + tf.d * v.y }
+}
+
+priv fn tikz_origin(tf: TikzTransform) -> TikzVector {
+    TikzVector { x: tf.dx, y: tf.dy }
+}
+
+priv fn tikz_inside(v: TikzVector) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y)
+        && std.f64.abs(v.x) <= 2000000.0 && std.f64.abs(v.y) <= 2000000.0
+}
+
+priv fn tikz_canvas(v: TikzVector) -> PlotPoint {
+    PlotPoint { x: std.f64.round(v.x).to_i64(), y: std.f64.round(v.y).to_i64() }
+}
+
+priv fn tikz_identity(tf: TikzTransform) -> bool {
+    tf.a == 1.0 && tf.d == 1.0 && tf.b == 0.0 && tf.c == 0.0 && tf.dx == 0.0 && tf.dy == 0.0
+        && tf.ux.x == 2834.64566929134 && tf.uy.y == 2834.64566929134 && tf.ux.y == 0.0 && tf.uy.x == 0.0
+}
+
+priv fn tikz_number(raw: str) -> (bool, f64) {
+    let s = cli_trim_reference(raw)
+    if s.is_empty() { return (false, 0.0) }
+    let n = std.num.parse_f64(s) ?? return (false, 0.0)
+    (std.f64.is_finite(n) && std.f64.abs(n) <= 100000.0, n)
+}
+
+priv fn tikz_length(raw: str) -> (bool, f64) {
+    let s = cli_trim_reference(raw)
+    let dim = tex_read_number(TexStore {}, s, 0, true, 0)
+    if dim.error != 0 || dim.next != s.len() { return (false, 0.0) }
+    (true, dim.value.to_f64() * (720000.0 / 7227.0 / 65536.0))
+}
+
+priv fn tikz_axis(raw: str, unit: TikzVector, y: bool) -> (bool, TikzVector) {
+    let (ok, n) = tikz_number(raw)
+    if ok { return (true, tikz_multiple(unit, n)) }
+    let (valid, dim) = tikz_length(raw)
+    (valid, if y { TikzVector { y: dim } } else { TikzVector { x: dim } })
+}
+
+
+priv fn tikz_compose(mut tf: TikzTransform, a: f64, b: f64, c: f64, d: f64, delta: TikzVector) {
+    let u = tikz_linear(tf, TikzVector { x: a, y: b })
+    let v = tikz_linear(tf, TikzVector { x: c, y: d })
+    let pos = tikz_sum(tikz_origin(tf), tikz_linear(tf, delta))
+    if !tikz_inside(pos) || !tikz_inside(u) || !tikz_inside(v) { return }
+    tf.a = u.x
+    tf.b = u.y
+    tf.c = v.x
+    tf.d = v.y
+    tf.dx = pos.x
+    tf.dy = pos.y
+}
+
+priv fn tikz_sin_cos(angle: f64) -> (f64, f64) {
+    let radians = std.f64.rem_euclid(angle, 360.0) * 0.017453292519943295
+    let (s, c) = std.f64.sin_cos(radians)
+    (if std.f64.abs(s) < 0.000000001 { 0.0 } else { s }, if std.f64.abs(c) < 0.000000001 { 0.0 } else { c })
+}
+
+priv fn tikz_local_point(state: TikzState, raw: str, tf: TikzTransform, depth: u64) -> (bool, TikzVector) {
+    let local = TikzTransform { ux: tf.ux, uy: tf.uy }
+    let (ok, point, _) = tikz_coordinate(state, raw, 0, local, TikzVector {}, depth + 1)
+    (ok, point)
+}
+
+priv fn tikz_transform(state: TikzState, opts: str, move t: TikzTransform, depth: u64) -> TikzTransform {
+    if depth > 16 { return t }
+    for opt in plot_split(opts, ',') {
+        let (key, raw) = plot_key(opt)
+        if key == "reset cm" { t = TikzTransform { ux: t.ux, uy: t.uy }; continue }
+        if raw.is_empty() { continue }
+        if key == "x" || key == "y" || key == "shift" {
+            let (ok, v) = if raw.starts_with("(") { tikz_local_point(state, raw, t, depth) }
+                else { tikz_axis(raw, if key == "y" { t.uy } else { t.ux }, key == "y") }
+            if !ok || !tikz_inside(v) { continue }
+            if key == "x" { t.ux = v }
+            else if key == "y" { t.uy = v }
+            else { tikz_compose(mut t, 1.0, 0.0, 0.0, 1.0, v) }
+        } else if key == "xshift" || key == "yshift" {
+            let (ok, n) = tikz_length(raw)
+            if !ok { continue }
+            let v = if key == "xshift" { TikzVector { x: n } } else { TikzVector { y: n } }
+            tikz_compose(mut t, 1.0, 0.0, 0.0, 1.0, v)
+        } else if key == "cm" {
+            let values = plot_split(raw, ',')
+            if values.len() != 5 { continue }
+            let (oa, a) = tikz_number(values[0])
+            let (ob, b) = tikz_number(values[1])
+            let (oc, c) = tikz_number(values[2])
+            let (od, d) = tikz_number(values[3])
+            let (ok, v) = tikz_local_point(state, values[4], t, depth)
+            if oa && ob && oc && od && ok { tikz_compose(mut t, a, b, c, d, v) }
+        } else if key == "scale around" || key == "rotate around" {
+            let parts = plot_split(raw, ':')
+            if parts.len() != 2 { continue }
+            let (valid, k) = tikz_number(parts[0])
+            let (ok, pivot) = tikz_local_point(state, parts[1], t, depth)
+            if !valid || !ok { continue }
+            let (s, c) = if key == "rotate around" { tikz_sin_cos(k) } else { (0.0f64, k) }
+            let delta = TikzVector { x: (1.0 - c) * pivot.x + s * pivot.y, y: (1.0 - c) * pivot.y - s * pivot.x }
+            tikz_compose(mut t, c, s, -s, c, delta)
+        } else if key == "rotate" {
+            let (ok, angle) = tikz_number(raw)
+            if !ok { continue }
+            let (s, c) = tikz_sin_cos(angle)
+            tikz_compose(mut t, c, s, -s, c, TikzVector {})
+        } else if key == "scale" || key == "xscale" || key == "yscale" || key == "xslant" || key == "yslant" {
+            let (ok, k) = tikz_number(raw)
+            if !ok { continue }
+            let a = if key == "scale" || key == "xscale" { k } else { 1.0 }
+            let d = if key == "scale" || key == "yscale" { k } else { 1.0 }
+            let b = if key == "yslant" { k } else { 0.0 }
+            let c = if key == "xslant" { k } else { 0.0 }
+            tikz_compose(mut t, a, b, c, d, TikzVector {})
+        }
+    }
+    t
+}
+
+
+// Named anchors are stored on the canvas. Use the inverse matrix to
+// combine them with other terms in the current coordinate system.
+priv fn tikz_inverse(tf: TikzTransform, v: TikzVector) -> (bool, TikzVector) {
+    let det = tf.a * tf.d - tf.b * tf.c
+    if std.f64.abs(det) < 0.000000001 { return (false, TikzVector {}) }
+    let x = v.x - tf.dx
+    let y = v.y - tf.dy
+    (true, TikzVector { x: (tf.d * x - tf.c * y) / det, y: (tf.a * y - tf.b * x) / det })
+}
+
+priv fn tikz_term(state: TikzState, src: str, p: u64, tf: TikzTransform, depth: u64) -> (bool, TikzVector, u64) {
+    let (ok, raw, j) = tab_read_delimited(src, p, src.len(), '(', ')')
+    if !ok { return (false, TikzVector {}, p) }
+    let (valid, v) = tikz_component(state, raw, tf, depth + 1)
+    (valid, v, j)
+}
+
+priv fn tikz_between(state: TikzState, src: str, start: u64, a: TikzVector,
+        tf: TikzTransform, depth: u64) -> (bool, TikzVector, u64) {
+    let invalid = (false, TikzVector {}, start)
+    let pos = cli_skip_ws_comments(src, start)
+    let i = pos
+    if i < src.len() && src.byte(i) == '(' {
+        let (ok, _, end) = tab_read_delimited(src, i, src.len(), '(', ')')
+        if !ok { return invalid }
+        i = end
+    }
+    while i < src.len() && src.byte(i) != '!' { i += 1 }
+    if i >= src.len() { return invalid }
+    let amount = cli_trim_reference(src[pos..i])
+    i = cli_skip_ws_comments(src, i + 1)
+    let angle: f64 = 0.0
+    if i < src.len() && src.byte(i) != '(' {
+        let j = i
+        while i < src.len() && src.byte(i) != ':' && src.byte(i) != '(' { i += 1 }
+        if i >= src.len() || src.byte(i) != ':' { return invalid }
+        let (ok, deg) = tikz_number(src[j..i])
+        if !ok { return invalid }
+        angle = deg
+        i += 1
+    }
+    let (valid, b, end) = tikz_term(state, src, i, tf, depth)
+    if !valid { return invalid }
+    let delta = TikzVector { x: b.x - a.x, y: b.y - a.y }
+    if angle != 0.0 {
+        let (s, c) = tikz_sin_cos(angle)
+        delta = TikzVector { x: delta.x * c - delta.y * s, y: delta.x * s + delta.y * c }
+    }
+    let (scalar, weight) = tikz_number(amount)
+    if !scalar {
+        let norm = delta.x * delta.x + delta.y * delta.y
+        if norm < 0.000000001 { return invalid }
+        if amount.starts_with("(") {
+            let (ok, onto, tail) = tikz_term(state, amount, 0, tf, depth)
+            if !ok || amount.len() != tail { return invalid }
+            weight = ((onto.x - a.x) * delta.x + (onto.y - a.y) * delta.y) / norm
+        } else {
+            let (ok, len) = tikz_length(amount)
+            if !ok { return invalid }
+            weight = len / std.f64.sqrt(norm)
+        }
+    }
+    let v = tikz_sum(a, tikz_multiple(delta, weight))
+    (tikz_inside(v), v, end)
+}
+
+priv fn tikz_calc(state: TikzState, src: str, tf: TikzTransform, depth: u64) -> (bool, TikzVector) {
+    let p = cli_skip_ws_comments(src, 0)
+    let sum = TikzVector {}
+    let invalid = (false, TikzVector {})
+    if p == src.len() { return invalid }
+    let first = true
+    while p < src.len() {
+        let k: f64 = 1.0
+        if src.byte(p) == '-' || src.byte(p) == '+' {
+            if src.byte(p) == '-' { k = -1.0 }
+            p = cli_skip_ws_comments(src, p + 1)
+        } else if !first { return invalid }
+        first = false
+        if p < src.len() && src.byte(p) != '(' {
+            let i = p
+            while p < src.len() && src.byte(p) != '*' && src.byte(p) != '(' { p += 1 }
+            if p == src.len() || src.byte(p) != '*' { return invalid }
+            let (ok, scale) = tikz_number(src[i..p])
+            if !ok { return invalid }
+            k *= scale
+            p += 1
+        }
+        let (ok, term, end) = tikz_term(state, src, p, tf, depth)
+        if !ok { return invalid }
+        p = cli_skip_ws_comments(src, end)
+        while p < src.len() && src.byte(p) == '!' {
+            let (valid, point, tail) = tikz_between(state, src, p + 1, term, tf, depth)
+            if !valid { return invalid }
+            term = point
+            p = cli_skip_ws_comments(src, tail)
+        }
+        sum = tikz_sum(sum, tikz_multiple(term, k))
+    }
+    (tikz_inside(sum), sum)
+}
+
+
+priv fn tikz_point_value(state: TikzState, s: str, tf: TikzTransform, depth: u64) -> (bool, TikzVector) {
+    let invalid = (false, TikzVector {})
+    if s.is_empty() { return invalid }
+    if s.len() >= 2 && s.byte(0) == '$' && s.byte(s.len() - 1) == '$' {
+        return tikz_calc(state, s[1..s.len() - 1], tf, depth)
+    }
+    if s.contains("|-") || s.contains("-|") {
+        let i: u64 = 0
+        while i + 1 < s.len() && !tex_keyword(s, i, "|-") && !tex_keyword(s, i, "-|") { i += 1 }
+        if i + 1 >= s.len() { return invalid }
+        let (oka, a) = tikz_component(state, s[0..i], tf, depth + 1)
+        let (okb, b) = tikz_component(state, s[i + 2..s.len()], tf, depth + 1)
+        if !oka || !okb { return invalid }
+        if s.byte(i) == '|' { return (true, TikzVector { x: a.x, y: b.y }) }
+        return (true, TikzVector { x: b.x, y: a.y })
+    }
+    if s.contains(",") {
+        let parts = plot_split(s, ',')
+        if parts.len() != 2 { return invalid }
+        let (okx, x) = tikz_axis(parts[0], tf.ux, false)
+        let (oky, y) = tikz_axis(parts[1], tf.uy, true)
+        return (okx && oky, tikz_sum(x, y))
+    }
+    if s.contains(":") {
+        let parts = plot_split(s, ':')
+        if parts.len() != 2 { return invalid }
+        let (ok, degrees) = tikz_number(parts[0])
+        if !ok { return invalid }
+        let (okx, x) = tikz_axis(parts[1], tf.ux, false)
+        let (oky, y) = tikz_axis(parts[1], tf.uy, true)
+        let (sin, cos) = tikz_sin_cos(degrees)
+        return (okx && oky, tikz_sum(tikz_multiple(x, cos), tikz_multiple(y, sin)))
+    }
+    let (ok, point) = tikz_named(state, s)
+    if !ok { return invalid }
+    tikz_inverse(tf, tikz_vector(point))
+}
+
+priv fn tikz_component(state: TikzState, src: str, tf: TikzTransform, depth: u64) -> (bool, TikzVector) {
+    if depth > 16 { return (false, TikzVector {}) }
+    let (shifted, opts, tail) = cli_read_opt_bracket(src, 0)
+    let s = cli_trim_reference(src[tail..src.len()])
+    if !shifted { return tikz_point_value(state, s, tf, depth) }
+    let shift = tikz_transform(state, opts, TikzTransform { ux: tf.ux, uy: tf.uy }, depth + 1)
+    let basis = TikzTransform { ux: shift.ux, uy: shift.uy, a: tf.a, b: tf.b, c: tf.c, d: tf.d, dx: tf.dx, dy: tf.dy }
+    let (ok, v) = tikz_point_value(state, s, basis, depth)
+    (ok, tikz_sum(tikz_origin(shift), tikz_linear(shift, v)))
+}
+
+priv fn tikz_coordinate(state: TikzState, src: str, at: u64, tf: TikzTransform,
+        origin: TikzVector, depth: u64) -> (bool, TikzVector, u64) {
+    let p = cli_skip_ws_comments(src, at)
+    let relative = p < src.len() && src.byte(p) == '+'
+    if relative {
+        p += 1
+        if p < src.len() && src.byte(p) == '+' { p += 1 }
+    }
+    let (ok, v, end) = tikz_term(state, src, p, tf, depth)
+    if !ok { return (false, origin, at) }
+    let point = tikz_sum(if relative { origin } else { tikz_origin(tf) }, tikz_linear(tf, v))
+    (tikz_inside(point), point, end)
+}
+
+priv fn tikz_coord(state: TikzState, src: str, at: u64, tf: TikzTransform, origin: PlotPoint) -> (bool, PlotPoint, u64) {
+    let (ok, v, end) = tikz_coordinate(state, src, at, tf, tikz_vector(origin), 0)
+    if !ok { return (false, origin, at) }
+    (true, tikz_canvas(v), end)
+}
+
+test "TikZ applies transforms in key order and retains fractional coordinates" {
+    let state = TikzState {}
+    let a = tikz_transform(state, "xshift=10bp,scale=.75", TikzTransform {}, 0)
+    let b = tikz_transform(state, "scale=.75,xshift=10bp", TikzTransform {}, 0)
+    let (ok, p, _) = tikz_coord(state, "(4bp,8bp)", 0, a, PlotPoint {})
+    let (valid, q, _) = tikz_coord(state, "(4bp,8bp)", 0, b, PlotPoint {})
+    assert ok && valid && p.x == 1300 && q.x == 1050 && p.y == 600 && q.y == 600
+    let matrix = tikz_transform(state, "x={(80bp,20bp)},y={(16bp,48bp)}", TikzTransform {}, 0)
+    let (yes, r, _) = tikz_coord(state, "(.125,.1875)", 0, matrix, PlotPoint {})
+    assert yes && r.x == 1300 && r.y == 1150
+}
+
+test "TikZ calc supports projections, distances and nested interpolation" {
+    let state = TikzState {}
+    state.coords.push(TikzCoordinate { name: "A", point: PlotPoint {} })
+    state.coords.push(TikzCoordinate { name: "B", point: PlotPoint { x: 3000, y: 4000 } })
+    let t = TikzTransform {}
+    let (ok, p, _) = tikz_coord(state, "($(A)!10bp!(B)$)", 0, t, PlotPoint {})
+    assert ok && p.x == 600 && p.y == 800
+    let (valid, q, _) = tikz_coord(state, "($(A)!(B |- A)!(B)$)", 0, t, PlotPoint {})
+    assert valid && q.x == 1080 && q.y == 1440
+    let (found, v, _) = tikz_coord(state, "($(B)!.5!($(A)!.25!(B)$)$)", 0, t, PlotPoint {})
+    assert found && v.x == 1875 && v.y == 2500
+}
+
+test "TikZ rejects unbounded and malformed coordinates without advancing the path" {
+    let state = TikzState {}
+    for raw in ["(1,nan)", "(1e50,1)", "($(1,2)!bad!(3,4)$)", "(unknown.north)", "($(0,0)!1bp!(0,0)$)"] {
+        let (ok, _, end) = tikz_coord(state, raw, 0, TikzTransform {}, PlotPoint {})
+        assert !ok && end == 0
+    }
+    let (valid, _, _) = tikz_read_arc("(0:9999:1)", 0, TikzTransform {}, true)
+    assert !valid
+}

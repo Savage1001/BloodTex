@@ -1,0 +1,659 @@
+namespace bloodtex
+
+// The first four embedded text slots are the roman family. Keep the
+// sans-serif and monospaced styles separate from Computer Modern math.
+pub const FONT_USER_SANS: u64 = 1004
+pub const FONT_USER_MONO: u64 = 1008
+
+pub struct FontMetrics {
+    runs: Vec<FontRun> = [],
+    word_changes: bool = false,
+    space_selections: Vec<FontSpaceSelection> = [],
+    changes: Vec<FontChange> = [],
+    pub faces: Vec<TextAdvances> = [],
+    pub choices: Vec<FontRequest> = [],
+}
+
+pub struct FontRequest {
+    single: bool = false,
+    pub name: str = "",
+    pub command: str = "",
+    pub local_options: str = "",
+    pub shape_defaults: Vec<str> = [],
+    pub options: str = "",
+    pub offset: u64 = 0,
+}
+
+pub struct FontPlan {
+    pub metrics: FontMetrics = FontMetrics {},
+    pub paths: Vec<str> = [],
+    pub requests: Vec<FontRequest> = [],
+    pub message: str = "",
+    pub offset: u64 = 0,
+}
+
+pub fn font_slot(id: u64) -> u64 {
+    if id >= FONT_TIMES { return id - FONT_TIMES }
+    if id <= FONT_BOLD_ITALIC { return id }
+    if id >= FONT_SANS && id <= FONT_SANS_BOLD_ITALIC { return 4 + id - FONT_SANS }
+    if id == FONT_MONO || id == FONT_MONO_BOLD { return 8 + id - FONT_MONO }
+    if id == FONT_SCRIPT || id == FONT_SMALLCAPS { return 0 }
+    if id == FONT_SLANTED { return 2 }
+    0xffffffff
+}
+
+pub fn font_bound(metrics: FontMetrics, id: u64) -> bool {
+    let slot = font_slot(id)
+    (slot < metrics.faces.len() && !metrics.faces[slot].widths.is_empty())
+        || (slot < metrics.runs.len() && metrics.runs[slot].source != slot)
+}
+
+priv fn font_code_index(face: TextAdvances, cp: u64) -> u64 {
+    if cp < 256 { return cp }
+    let lo: u64 = 0
+    let hi = face.extra.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if face.extra[mid] == cp { return 256 + mid }
+        if face.extra[mid] < cp { lo = mid + 1 } else { hi = mid }
+    }
+    0xffffffff
+}
+
+priv fn font_advance(face: TextAdvances, cp: u64) -> u64 {
+    let idx = font_code_index(face, cp)
+    if idx < face.widths.len() { return face.widths[idx] }
+    if uni_display_width_cp(cp) == 2 { FONT_SCALE_ONE } else { FONT_SCALE_ONE / 2 }
+}
+
+pub fn font_measure(metrics: FontMetrics, text: str, id: u64, size: u64) -> u64 {
+    let slot = font_slot(id)
+    if slot < metrics.runs.len() { return font_run_measure(metrics, metrics.runs[slot], text, size) }
+    if slot >= metrics.faces.len() || metrics.faces[slot].widths.is_empty() {
+        return layout_text_width_x100(text, id, size)
+    }
+    let actual = text_scaled_size_x10000(size, metrics.faces[slot].scale)
+    font_glyph_width(metrics.faces[slot], text, actual, true)
+}
+
+priv fn font_glyph_width(face: TextAdvances, text: str, actual: u64, kern: bool) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    let prev: u64 = 0
+    let delta: i64 = 0
+    let kerning = kern && !face.pairs.is_empty()
+    while i < text.len() {
+        let cp = text.byte(i).to_u64()
+        if cp < 128 {
+            total += face.widths[cp]
+            i += 1
+        } else {
+            let d = uni_decode_at(text, i)
+            if d.byte_len == 0 { break }
+            cp = d.codepoint
+            total += font_advance(face, cp)
+            i += d.byte_len
+        }
+        if kerning {
+            delta += font_pair_delta(face, prev, cp)
+            prev = cp
+        }
+    }
+    let width = total.to_i64() + delta
+    if width <= 0 { return 0 }
+    // Split long runs into whole and fractional em before multiplying.
+    let whole = (width.to_u64() / FONT_SCALE_ONE) * actual
+    let rest = (width.to_u64() % FONT_SCALE_ONE) * actual
+    whole / 100 + ((whole % 100) * FONT_SCALE_ONE + rest + 50000000) / 100000000
+}
+
+priv fn font_extra_codes(text: str) -> Vec<u64> {
+    let codes: Vec<u64> = [0x2013, 0x2014, 0x2018, 0x2019, 0x201c, 0x201d, 0x201e, 0x2022, 0x2026]
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) < 128 { i += 1; continue }
+        let d = uni_decode_at(text, i)
+        if d.byte_len == 0 { break }
+        if d.codepoint >= 256 { codes.push(d.codepoint) }
+        i += d.byte_len
+    }
+    codes.sort_u64()
+    let result: Vec<u64> = []
+    for cp in codes {
+        if result.is_empty() || result[result.len() - 1] != cp { result.push(cp) }
+    }
+    result
+}
+
+priv fn font_key(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '-' || c == ' ' || c == '_' || c == '\t' { continue }
+        out.push_byte(c)
+    }
+    std.text.lower(out.into_str_lossy())
+}
+
+priv fn font_safe_component(name: str) -> bool {
+    if name.contains("..") || name.starts_with("/") || name.contains("\\") || name.contains(":")
+        || name.contains("\n") || name.contains("\r") || name.len() > 512 { return false }
+    for i in 0..name.len() { if name.byte(i) < 32 { return false } }
+    true
+}
+
+priv fn font_file(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.ends_with(".ttf") || lower.ends_with(".ttc") || lower.ends_with(".otf")
+}
+
+priv fn font_style_pattern(raw: str, name: str) -> str {
+    let result = std.bytes.Bytes.new()
+    let prev: u64 = 0
+    for i in 0..raw.len() {
+        if raw.byte(i) == '*' {
+            result.push_str(raw[prev..i])
+            result.push_str(name)
+            prev = i + 1
+        }
+    }
+    result.push_str(raw[prev..raw.len()])
+    result.into_str_lossy()
+}
+
+priv fn font_target(tex: str, end: u64) -> (str, str, u64) {
+    let (_, first, at) = cli_read_opt_bracket(tex, end)
+    let (ok, name, after) = cli_read_braced(tex, at)
+    if !ok { return ("", "", end) }
+    let (_, second, stop) = cli_read_opt_bracket(tex, after)
+    (cli_trim_reference(name), "$first,$second", stop)
+}
+
+priv fn font_alias(tex: str, start: u64) -> (str, u64) {
+    let pos = cli_skip_ws_comments(tex, start)
+    let (group, name, tail) = cli_read_braced(tex, pos)
+    if group {
+        let command = cli_trim_reference(name)
+        if !command.starts_with("\\") || command.len() < 2 { return ("", start) }
+        for i in 1..command.len() { if !cli_is_cmd_char(command.byte(i)) { return ("", start) } }
+        return (command, tail)
+    }
+    if pos >= tex.len() || tex.byte(pos) != '\\' { return ("", start) }
+    let end = pos + 1
+    while end < tex.len() && cli_is_cmd_char(tex.byte(end)) { end += 1 }
+    if end == pos + 1 { return ("", start) }
+    (tex[pos..end].clone(), end)
+}
+
+priv struct FontDefault {
+    selector: str,
+    options: str,
+}
+
+// Global, family-command, font-name and explicit features are applied
+// in that order, independent of the order of the default declarations.
+priv fn font_defaults(mut defaults: Vec<FontDefault>, tex: str, end: u64) -> u64 {
+    let start = cli_skip_ws_comments(tex, end)
+    let append = start < tex.len() && tex.byte(start) == '+'
+    let (scoped, names, opt) = cli_read_opt_bracket(tex, if append { start + 1 } else { start })
+    let (ok, features, stop) = cli_read_braced(tex, opt)
+    if !ok { return end }
+    let selectors = plot_split(names, ',')
+    if !scoped { selectors.push("") }
+    for selector in selectors {
+        let index = for i in 0..defaults.len() {
+            if defaults[i].selector == selector { break i }
+        } else { defaults.len() }
+        if index == defaults.len() {
+            defaults.push(FontDefault { selector: selector.clone(), options: features.clone() })
+        } else if append {
+            let old = defaults[index].options
+            defaults[index].options = "$old,$features"
+        } else {
+            defaults[index].options = features.clone()
+        }
+    }
+    stop
+}
+
+priv fn font_options(defaults: Vec<FontDefault>, standard: u64, alias: str, name: str, options: str) -> str {
+    if defaults.is_empty() { return options.clone() }
+    let family = if standard == 0 { "\\rmfamily" } else if standard == 1 { "\\sffamily" }
+        else if standard == 2 { "\\ttfamily" } else { alias.clone() }
+    let global = ""
+    let group = ""
+    let face = ""
+    for d in defaults {
+        if d.selector.is_empty() { global = d.options.clone() }
+        else if d.selector == family { group = d.options.clone() }
+        else if d.selector == name { face = d.options.clone() }
+    }
+    "$global,$group,$face,$options"
+}
+
+priv fn font_upright(name: str, options: str) -> str {
+    let raw = plot_option(options, "UprightFont")
+    if raw.is_empty() { name.clone() } else { font_style_pattern(raw, name) }
+}
+
+// fontspec applies named defaults a second time when resolving each
+// face. An explicit BoldFont names the face itself, while the automatic
+// shape is the upright family with its /B, /I or /BI suffix.
+priv fn font_shape_defaults(defaults: Vec<FontDefault>, name: str, options: str) -> Vec<str> {
+    if defaults.is_empty() { return [] }
+    let upright = font_upright(name, options)
+    let suffixes = ["", "/B", "/I", "/BI"]
+    let keys = ["UprightFont", "BoldFont", "ItalicFont", "BoldItalicFont"]
+    let result: Vec<str> = []
+    for i in 0..4 {
+        let value = plot_option(options, keys[i])
+        let face = if value.is_empty() { "$upright${suffixes[i]}" } else { font_style_pattern(value, name) }
+        let features = for d in defaults {
+            if d.selector == face { break d.options.clone() }
+        } else { "" }
+        result.push(features)
+    }
+    result
+}
+
+pub fn font_requests(tex: str, blocks: Vec<Block>) -> Vec<FontRequest> {
+    let requests: Vec<FontRequest> = [FontRequest {}, FontRequest {}, FontRequest {}]
+    let defaults: Vec<FontDefault> = []
+    let body = false
+    let skip: u64 = 0
+    for b in blocks {
+        if b.kind != BLOCK_COMMAND || b.start < skip { continue }
+        let end = b.start + b.len
+        let cmd = tex[b.start..end]
+        if cmd == "\\begin" {
+            let (ok, env, _) = cli_read_braced(tex, end)
+            if ok && env == "document" { body = true }
+            continue
+        }
+        let standard: u64 = if cmd == "\\setmainfont" { 0 } else if cmd == "\\setsansfont" { 1 }
+            else if cmd == "\\setmonofont" { 2 } else { 3 }
+        let local = cmd == "\\fontspec"
+        let named = cmd == "\\newfontfamily" || cmd == "\\newfontface"
+            || cmd == "\\renewfontface" || cmd == "\\providefontface"
+            || cmd == "\\renewfontfamily" || cmd == "\\providefontfamily"
+        let default_options = cmd == "\\defaultfontfeatures"
+        if body && !local && !named { continue }
+        if default_options { skip = font_defaults(mut defaults, tex, end); continue }
+        if !named && !local && standard == 3 { continue }
+        let (alias, start) = if named { font_alias(tex, end) } else { ("", end) }
+        if named && alias.is_empty() { continue }
+        let (name, options, after) = font_target(tex, start)
+        skip = after
+        if name.is_empty() { continue }
+        let merged = font_options(defaults, standard, alias, name, options)
+        let shape_defaults = font_shape_defaults(defaults, name, merged)
+        let request = FontRequest { name, single: cmd.ends_with("fontface"), options: merged, shape_defaults, local_options: options,
+            command: if local { cmd.clone() } else { alias }, offset: b.start }
+        if standard < 3 { requests[standard] = request; continue }
+        let index = for k in 3..requests.len() {
+            if requests[k].command == request.command && (!local ||
+                (requests[k].name == request.name && requests[k].local_options == request.local_options)) { break k }
+        } else { requests.len() }
+        if index == requests.len() { requests.push(request) }
+        else if !local && cmd != "\\providefontfamily" && cmd != "\\providefontface" { requests[index] = request }
+    }
+    requests
+}
+
+pub fn font_selection(metrics: FontMetrics, tex: str, cmd: str, end: u64) -> (u64, u64) {
+    if metrics.choices.is_empty() { return (0, end) }
+    let local = cmd == "\\fontspec"
+    let (name, opts, after) = if local { font_target(tex, end) } else { ("", "", end) }
+    for k in 0..metrics.choices.len() {
+        let f = metrics.choices[k]
+        if f.command == cmd && (!local || (name == f.name && opts == f.local_options)) {
+            return (3 + k, after)
+        }
+    }
+    (0, end)
+}
+
+priv fn font_dirs(base: str, path: str) -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    for root in cli_search_roots(base) { dirs.push(cli_input_path(root, path)) }
+    if !path.is_empty() { return dirs }
+    if std.sys.Env.var_non_empty("BLOODTEX_FONTS_DIR") is .Some(dir) { dirs.push(dir) }
+    if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(local) {
+        dirs.push(cli_input_path(local, "Microsoft/Windows/Fonts"))
+    }
+    if std.sys.Env.var_non_empty("SystemRoot") is .Some(root) { dirs.push(cli_input_path(root, "Fonts")) }
+    for dir in ["/Library/Fonts", "/System/Library/Fonts/Supplemental",
+        "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/truetype/liberation2",
+        "/usr/share/fonts/truetype/noto", "/usr/share/fonts/truetype/msttcorefonts"] {
+        dirs.push(dir.clone())
+    }
+    dirs
+}
+
+priv fn font_direct(dirs: Vec<str>, leaf: str) -> str needs { std.sys.Fs } {
+    if !font_file(leaf) || !font_safe_component(leaf) { return "" }
+    for dir in dirs {
+        let path = cli_input_path(dir, leaf)
+        if (std.sys.Fs.exists(path) ?? false) { return path }
+    }
+    ""
+}
+
+// Common Windows families have abbreviated filenames. Try these directly
+// before looking up names inside arbitrary installed or project fonts.
+priv fn font_known_files(key: str) -> Vec<str> {
+    if key == "timesnewroman" || key == "timesnewromanpsmt" {
+        return ["times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"]
+    }
+    if key == "trebuchetms" { return ["trebuc.ttf", "trebucbd.ttf", "trebucit.ttf", "trebucbi.ttf"] }
+    if key == "arialnarrow" { return ["arialn.ttf", "arialnb.ttf", "arialni.ttf", "arialnbi.ttf"] }
+    if key == "tahoma" { return ["tahoma.ttf", "tahomabd.ttf", "", ""] }
+    if key == "comicsansms" { return ["comic.ttf", "comicbd.ttf", "comici.ttf", "comicz.ttf"] }
+    if key == "arial" { return ["arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"] }
+    if key == "couriernew" { return ["cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"] }
+    if key == "segoeui" { return ["segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"] }
+    if key == "consolas" { return ["consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf"] }
+    if key == "cambria" { return ["cambria.ttc", "cambriab.ttf", "cambriai.ttf", "cambriaz.ttf"] }
+    if key == "palatinolinotype" { return ["pala.ttf", "palab.ttf", "palai.ttf", "palabi.ttf"] }
+    if key == "georgia" || key == "verdana" || key == "calibri" || key == "corbel"
+        || key == "candara" || key == "constantia" {
+        return ["${key}.ttf", "${key}b.ttf", "${key}i.ttf", "${key}z.ttf"]
+    }
+    []
+}
+
+priv struct FontEntry {
+    family: str = "",
+    legacy: str = "",
+    full: str = "",
+    postscript: str = "",
+    path: str = "",
+    style: u64 = 0,
+}
+
+priv struct FontDirectory {
+    dir: str,
+    entries: Vec<FontEntry> = [],
+}
+
+priv struct FontProbe {
+    name: str,
+    found: bool,
+}
+
+// Alternative font lists often query a dozen family names. Scan a
+// directory only if the fast filename lookup fails. Share this index
+// with the eventual font plan for this compilation, never across edits.
+pub struct FontCatalog {
+    directories: Vec<FontDirectory> = [],
+    probes: Vec<FontProbe> = [],
+}
+
+priv fn font_inspect(path: str) -> FontEntry needs { std.sys.Fs } {
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) ?? std.ReadMap.empty()
+    let (family, legacy, full, postscript, style) = ttf_identify(file.view_of())
+    if !portable_close(move file) { return FontEntry {} }
+    FontEntry {
+        family: font_key(family), legacy: font_key(legacy),
+        full: font_key(full), postscript: font_key(postscript), path: path.clone(), style,
+    }
+}
+
+priv fn font_directory(mut catalog: FontCatalog, dir: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    for i in 0..catalog.directories.len() {
+        if catalog.directories[i].dir == dir { return i }
+    }
+    let directory = FontDirectory { dir: dir.clone() }
+    let folder = if dir.is_empty() { "." } else { dir.clone() }
+    let files: Vec<std.sys.DirEntry> = std.sys.Fs.list(folder) ?? []
+    let paths: Vec<str> = []
+    for entry in files {
+        if font_file(entry.name) && font_safe_component(entry.name) { paths.push(cli_input_path(dir, entry.name)) }
+    }
+    // Retain the order of search directories. Within a directory sort
+    // paths before launching independent reads so duplicate faces resolve
+    // identically across filesystems and worker completion orders.
+    paths.sort()
+    if paths.len() < 12 {
+        for path in paths { directory.entries.push(font_inspect(path)) }
+    } else {
+        directory.entries = std.tasks.for_n_bounded(paths.len(), 8) { k => font_inspect(paths[k]) }
+    }
+    catalog.directories.push(directory)
+    catalog.directories.len() - 1
+}
+
+priv fn font_find_family(mut catalog: FontCatalog, dirs: Vec<str>, name: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let result: Vec<str> = ["", "", "", ""]
+    let key = font_key(name)
+    if key.is_empty() || !font_safe_component(name) { return result }
+    if font_file(name) {
+        result[0] = font_direct(dirs, name)
+        return result
+    }
+    let known = font_known_files(key)
+    for style in 0..known.len() { result[style] = font_direct(dirs, known[style]) }
+    if !result[0].is_empty() { return result }
+    for dir in dirs {
+        let idx = font_directory(mut catalog, dir)
+        for face in catalog.directories[idx].entries {
+            if face.family == key || face.legacy == key {
+                if result[face.style].is_empty() { result[face.style] = face.path.clone() }
+            } else if (face.full == key || face.postscript == key) && result[0].is_empty() {
+                result[0] = face.path.clone()
+            }
+        }
+        if !result[0].is_empty() { break }
+    }
+    result
+}
+
+// Probe the same local file and family search as an ordinary font
+// request. A filename alone is insufficient: unreadable, malformed and
+// non-embeddable fonts cannot serve as the selected face.
+pub fn font_available(mut catalog: FontCatalog, base: str, name: str) -> bool needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    if name.is_empty() || !font_safe_component(name) { return false }
+    for probe in catalog.probes { if probe.name == name { return probe.found } }
+    let paths = font_find_family(mut catalog, font_dirs(base, ""), name)
+    let found = false
+    if !paths[0].is_empty() {
+        let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(paths[0])) ?? std.ReadMap.empty()
+        let metrics = ttf_measure(file.view_of(), [])
+        found = portable_close(move file) && !metrics.widths.is_empty()
+    }
+    catalog.probes.push(FontProbe { name: name.clone(), found })
+    found
+}
+
+priv fn font_styles(mut catalog: FontCatalog, base: str, request: FontRequest) -> (Vec<str>, str) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let opts = request.options
+    let path = plot_option(opts, "Path")
+    let extension = plot_option(opts, "Extension")
+    if !font_safe_component(path) || !font_safe_component(request.name) || !font_safe_component(extension) {
+        return ([], "font paths must be relative to the project")
+    }
+    let dirs = font_dirs(base, path)
+    let keys = ["UprightFont", "BoldFont", "ItalicFont", "BoldItalicFont"]
+    let name = request.name
+    let upright = font_upright(name, opts)
+    let file = if font_file(upright) { upright.clone() } else { "$upright$extension" }
+    let result = font_find_family(mut catalog, dirs, file)
+    if result[0].is_empty() {
+        let hint = if plot_option(opts, "UprightFont").is_empty() { "" } else { " for UprightFont" }
+        return ([], "cannot find font '$file'$hint")
+    }
+    for i in 1..keys.len() {
+        let value = plot_option(opts, keys[i])
+        if value.is_empty() {
+            if request.single { result[i] = result[0].clone() }
+            continue
+        }
+        let target = font_style_pattern(value, name)
+        let styled = if font_file(target) { target.clone() } else { "$target$extension" }
+        let style = font_find_family(mut catalog, dirs, styled)
+        result[i] = style[0].clone()
+        if result[i].is_empty() { return ([], "cannot find font '$styled' for ${keys[i]}") }
+    }
+    for style in 1..4 {
+        if result[style].is_empty() {
+            result[style] = if style == 3 { result[1].clone() } else { result[0].clone() }
+        }
+    }
+    (result, "")
+}
+
+priv fn font_match_height(target: f64, source: f64) -> f64 {
+    if source > 0.0 && target > 0.0 { target / source } else { 1.0 }
+}
+
+priv fn font_scale(
+    req: FontRequest, style: u64, reference: FontHeights, face: FontHeights,
+) -> u64 {
+    if !req.options.contains("Scale") && (style >= req.shape_defaults.len()
+            || !req.shape_defaults[style].contains("Scale")) { return FONT_SCALE_ONE }
+    font_scaled_features(font_local_options(req, style), FONT_SCALE_ONE, reference, face)
+}
+
+priv fn font_scaled_features(features: str, initial: u64, reference: FontHeights, face: FontHeights) -> u64 {
+    if !features.contains("Scale") { return initial }
+    let value = initial.to_f64() / FONT_SCALE_ONE.to_f64()
+    for entry in plot_split(features, ',') {
+        let (key, factor) = plot_key(entry)
+        if key != "Scale" && key != "ScaleAgain" { continue }
+        let scale = if factor == "MatchLowercase" {
+            font_match_height(reference.lower, face.lower)
+        } else if factor == "MatchUppercase" {
+            font_match_height(reference.upper, face.upper)
+        } else if factor == "MatchAveragecase" {
+            (font_match_height(reference.lower, face.lower) + font_match_height(reference.upper, face.upper)) * 0.5
+        } else { std.num.parse_f64(factor) ?? 0.0 }
+        if key == "ScaleAgain" { value *= scale } else { value = scale }
+    }
+    if !std.f64.is_finite(value) || value < 0.001 || value > 100.0 { return 0 }
+    std.f64.round(value * FONT_SCALE_ONE.to_f64()).to_u64()
+}
+
+pub fn font_plan(base: str, tex: str, move requests: Vec<FontRequest>, move catalog: FontCatalog) -> FontPlan needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let plan = FontPlan { requests }
+    for k in 3..plan.requests.len() { plan.metrics.choices.push(plan.requests[k].clone()) }
+    let extra: Vec<u64> = []
+    let pairs: Vec<u64> = []
+    let reference = FontHeights {}
+    let changed = !plan.requests.is_empty() && tex.contains("\\addfontfeature")
+    let effects = for request in plan.requests {
+        let opts = request.options
+        if font_has_run_options(opts) { break true }
+        let named = for raw in request.shape_defaults {
+            if font_has_run_options(raw) { break true }
+        } else { false }
+        if named { break true }
+    } else { changed }
+    for family in 0..plan.requests.len() {
+        let req = plan.requests[family]
+        if req.name.is_empty() { continue }
+        plan.offset = req.offset
+        let (paths, error) = font_styles(mut catalog, base, req)
+        if !error.is_empty() { plan.message = error; return plan }
+        if extra.is_empty() {
+            extra = font_extra_codes(tex)
+            pairs = font_pair_keys(tex)
+        }
+        let target = if req.offset < plan.requests[0].offset { FontHeights {} } else { reference }
+        while plan.paths.len() < plan.requests.len() * 4 {
+            plan.paths.push("")
+            plan.metrics.faces.push(TextAdvances {})
+        }
+        for i in 0..4 {
+            let slot = family * 4 + i
+            let path = paths[i]
+            let loaded = for k in 0..slot {
+                if plan.paths[k] == path {
+                    plan.metrics.faces[slot] = plan.metrics.faces[k].clone()
+                    break true
+                }
+            } else { false }
+            if !loaded {
+                let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) ?? std.ReadMap.empty()
+                let metrics = ttf_measure(file.view_of(), extra)
+                if !metrics.widths.is_empty() { metrics.pairs = ttf_pair_advances(file.view_of(), pairs) }
+                if !portable_close(move file) || metrics.widths.is_empty() {
+                    plan.message = "cannot embed '${req.name}' as a TrueType subset"
+                    return plan
+                }
+                plan.metrics.faces[slot] = metrics
+            }
+            let heights = plan.metrics.faces[slot].heights
+            let scale = font_scale(req, i, target, heights)
+            if scale == 0 {
+                plan.message = "invalid font scale for '${req.name}'"
+                return plan
+            }
+            plan.metrics.faces[slot].scale = scale
+            if slot == 0 {
+                let factor = scale.to_f64() / FONT_SCALE_ONE.to_f64()
+                reference = FontHeights { lower: heights.lower * factor, upper: heights.upper * factor }
+            }
+            plan.paths[slot] = path.clone()
+        }
+    }
+    if effects || plan.requests.len() > 3 {
+        font_init_runs(mut plan.metrics, plan.requests, plan.paths)
+    }
+    plan
+}
+
+pub fn font_embed(path: str, codes: Vec<u64>) -> Option<PdfUnicodeFont> needs { std.sys.Fs } {
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) ?? std.ReadMap.empty()
+    let glyphs = Vec.with_capacity<u64>(codes.len())
+    for key in codes { glyphs.push(pdf_glyph_code(key)) }
+    let subset = ttf_subset(file.view_of(), glyphs)
+    // A valid font can cover none of the requested script. Distinguish it
+    // from a malformed or restricted font, without emitting a dummy glyph.
+    if subset is .None && !codes.is_empty() && ttf_subset(file.view_of(), [32]) is .Some(_) {
+        subset = .Some(PdfUnicodeFont { data: [], map: [] })
+    }
+    if !portable_close(move file) { return .None }
+    subset
+}
+
+test "fontspec accepts relative font locations and rejects devices or parent traversal" {
+    assert font_safe_component("type faces/Heading.ttf")
+    assert !font_safe_component("../fonts/Heading.ttf")
+    assert !font_safe_component("C:/outside.ttf")
+    assert !font_safe_component("//server/share.ttf")
+    assert !font_safe_component("type.ttf:alternate")
+    assert font_style_pattern("*-Bold", "Title") == "Title-Bold"
+}
+
+test "fontspec binds the three families and merges preamble options" {
+    let tex = "\\defaultfontfeatures{Path=faces/}\\setmainfont[Extension=.ttf]{Word}[BoldFont=*-Bold]\\setsansfont{Label}\\setmonofont{Code}"
+    let blocks = try { parse(tex)? } catch { ParseError { .. } => [], }
+    let req = font_requests(tex, blocks)
+    assert req[0].name == "Word" && req[1].name == "Label" && req[2].name == "Code"
+    assert plot_option(req[0].options, "BoldFont") == "*-Bold"
+    assert plot_option(req[0].options, "Extension") == ".ttf"
+    assert plot_option(req[2].options, "Path") == "faces/"
+}
+
+test "fontspec keeps defaults per family, named face and command" {
+    let src = r"\defaultfontfeatures{Scale=1.1}\defaultfontfeatures[\rmfamily,\sffamily]{Scale=.935}\defaultfontfeatures+[\sffamily]{ScaleAgain=.8}\defaultfontfeatures[Title/B]{Scale=.825}\setmainfont{Main}\setsansfont{Title}\setmonofont{Code}"
+    let blocks = try { parse(src)? } catch { ParseError { .. } => [], }
+    let requests = font_requests(src, blocks)
+    let face = FontHeights {}
+    assert font_scale(requests[0], 0, face, face) == 935000
+    assert font_scale(requests[1], 0, face, face) == 748000
+    assert font_scale(requests[1], 1, face, face) == 825000
+    assert font_scale(requests[2], 0, face, face) == 1100000
+}
+
+test "fontspec matches each shape's x-height and capitals before rounding" {
+    let req = FontRequest { options: "Scale=MatchLowercase,BoldFeatures={Scale=MatchUppercase},ItalicFeatures={Scale=MatchAveragecase}" }
+    let reference = FontHeights { lower: 0.45, upper: 0.675 }
+    let face = FontHeights { lower: 0.5, upper: 0.72 }
+    assert font_scale(req, 0, reference, face) == 900000
+    assert font_scale(req, 1, reference, face) == 937500
+    assert font_scale(req, 2, reference, face) == 918750
+    assert text_scaled_size_x100(12, 864500) == 1034
+    assert font_scale(FontRequest { options: "Scale=0" }, 0, reference, face) == 0
+    assert font_scale(FontRequest { options: "Scale=invalid" }, 0, reference, face) == 0
+}

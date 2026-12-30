@@ -1,0 +1,170 @@
+namespace bloodtex
+
+pub struct PdfImage {
+    pub form: ImportedForm = ImportedForm {},
+    pub slot: u64 = 0,
+    pub transform: GraphicTransform = GraphicTransform {},
+    pub dpi_x: u64 = 72,
+    pub dpi_y: u64 = 72,
+    pub page: u64,
+    pub x_x100: u64,
+    pub y_x100: u64,
+    pub w_x100: u64,
+    pub h_x100: u64,
+    pub pixel_w: u64,
+    pub pixel_h: u64,
+    pub bits_per_comp: u64,
+    pub colors: u64,       // 1 = DeviceGray, 3 = DeviceRGB, 4 = DeviceCMYK
+    pub is_jpeg: bool,
+    pub data: Vec<u8>,
+    pub alpha: Vec<u8> = [],
+    pub invert_cmyk: bool = false,
+}
+
+priv fn img_be_u16(src: [u8], pos: u64) -> u64 {
+    if pos + 1 >= src.len() {
+        return 0
+    }
+    src[pos].to_u64() * 256 + src[pos + 1].to_u64()
+}
+
+/// Parse a JPEG byte slice into a PDF DCTDecode Image XObject descriptor.
+/// Returns (ok, PdfImage). Supports baseline/progressive SOF0/SOF1/SOF2 grayscale, RGB and CMYK JPEGs.
+pub fn img_parse_jpeg(src: [u8]) -> (bool, PdfImage) {
+    let empty = PdfImage {
+        page: 0, x_x100: 0, y_x100: 0, w_x100: 0, h_x100: 0,
+        pixel_w: 0, pixel_h: 0, bits_per_comp: 8, colors: 3, is_jpeg: true, data: [],
+    }
+    let n = src.len()
+    if n < 4 || src[0] != 0xFF || src[1] != 0xD8 {
+        return (false, empty)
+    }
+    let i: u64 = 2
+    let pixel_w: u64 = 0
+    let pixel_h: u64 = 0
+    let bits: u64 = 8
+    let comps: u64 = 3
+    let dpi_x: u64 = 72
+    let dpi_y: u64 = 72
+    let adobe = false
+    let found = false
+    while i + 3 < n {
+        if src[i] != 0xFF {
+            i += 1
+            continue
+        }
+        while i < n && src[i] == 0xFF {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let marker = src[i]
+        i += 1
+        if marker == 0xD9 || marker == 0xDA {
+            break
+        }
+        if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+            continue
+        }
+        if i + 1 >= n {
+            break
+        }
+        let seg_len = img_be_u16(src, i)
+        if seg_len < 2 || i + seg_len > n {
+            break
+        }
+        if marker == 0xE0 && seg_len >= 16 && src[i + 2] == 'J' && src[i + 3] == 'F'
+            && src[i + 4] == 'I' && src[i + 5] == 'F' && src[i + 6] == 0 {
+            let unit = src[i + 9]
+            let x = img_be_u16(src, i + 10)
+            let y = img_be_u16(src, i + 12)
+            if x > 0 && y > 0 && (unit == 1 || unit == 2) {
+                dpi_x = if unit == 1 { x } else { (x * 254 + 50) / 100 }
+                dpi_y = if unit == 1 { y } else { (y * 254 + 50) / 100 }
+            }
+        }
+        if marker == 0xEE && seg_len >= 14 && src[i + 2] == 'A' && src[i + 3] == 'd'
+            && src[i + 4] == 'o' && src[i + 5] == 'b' && src[i + 6] == 'e' { adobe = true }
+        if marker == 0xC0 || marker == 0xC1 || marker == 0xC2 {
+            if seg_len >= 8 {
+                bits = src[i + 2].to_u64()
+                pixel_h = img_be_u16(src, i + 3)
+                pixel_w = img_be_u16(src, i + 5)
+                comps = src[i + 7].to_u64()
+                if pixel_w > 0 && pixel_h > 0 && bits == 8 && (comps == 1 || comps == 3 || comps == 4) {
+                    found = true
+                    break
+                }
+            }
+        }
+        i += seg_len
+    }
+    if !found {
+        return (false, empty)
+    }
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(src)
+    (true, PdfImage {
+        page: 0, x_x100: 0, y_x100: 0, w_x100: 0, h_x100: 0,
+        pixel_w, pixel_h, dpi_x, dpi_y, bits_per_comp: bits, colors: comps, is_jpeg: true, invert_cmyk: comps == 4 && adobe,
+        data: std.bytes.Bytes.into_vec(move raw),
+    })
+}
+
+/// Detect format and parse either JPEG or PNG bytes into a PdfImage descriptor.
+pub fn img_parse_bytes(src: [u8]) -> (bool, PdfImage) {
+    let (ok_j, img_j) = img_parse_jpeg(src)
+    if ok_j {
+        return (true, img_j)
+    }
+    img_parse_png(src)
+}
+
+test "image parser extracts JPEG SOF0 dimensions" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0xFF)
+    b.push_byte(0xD8)
+    b.push_byte(0xFF)
+    b.push_byte(0xC0)
+    b.push_byte(0x00)
+    b.push_byte(0x11)
+    b.push_byte(8)
+    b.push_byte(0x01)
+    b.push_byte(0xE0)
+    b.push_byte(0x02)
+    b.push_byte(0x80)
+    b.push_byte(3)
+    for _ in 0..9 {
+        b.push_byte(0)
+    }
+    b.push_byte(0xFF)
+    b.push_byte(0xD9)
+    let (ok, img) = img_parse_jpeg(b.view_of())
+    assert ok
+    assert img.pixel_w == 640
+    assert img.pixel_h == 480
+    assert img.colors == 3
+    assert img.is_jpeg
+}
+
+test "image parser preserves split IDAT streams and checks critical chunks" {
+    let raw: Vec<u8> = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72,
+        68, 82, 0, 0, 0, 10, 0, 0, 0, 20, 8, 2, 0, 0,
+        0, 59, 140, 59, 1, 0, 0, 0, 3, 73, 68, 65, 84, 120,
+        156, 99, 170, 103, 130, 190, 0, 0, 0, 12, 73, 68, 65, 84,
+        96, 24, 5, 163, 128, 62, 0, 0, 2, 108, 0, 1, 122, 127,
+        75, 104, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]
+    let (ok, img) = img_parse_png(raw.view_of())
+    assert ok
+    assert img.pixel_w == 10 && img.pixel_h == 20
+    assert img.colors == 3 && !img.is_jpeg
+    assert img.data.len() == 15
+    let (truncated, _) = img_parse_png(raw[0..raw.len() - 1])
+    assert !truncated
+    raw[18] = 1
+    let (bad_size, _) = img_parse_png(raw.view_of())
+    assert !bad_size
+}

@@ -1,0 +1,445 @@
+namespace bloodtex
+
+// A typeset line can contain material from more than one source line.
+// Offsets into physical output vectors survive float moves and page glue.
+@derive(Copy)
+pub struct SyncSpan {
+    pub image: u64 = 0,
+    pub line: u64,
+    pub offset: u64,
+    pub dx: u64,
+    pub width: u64,
+}
+
+pub struct SyncLayout {
+    pub enabled: bool = false,
+    pub current: u64 = 0,
+    pub lines: Vec<u64> = [],
+    pub images: Vec<u64> = [],
+    pub rules: Vec<u64> = [],
+    pub spans: Vec<SyncSpan> = [],
+}
+
+pub fn sync_boundary(mut map: SyncLayout, offset: u64, lines: u64, images: u64, rules: u64) {
+    if map.lines.len() < lines {
+        map.lines.reserve(lines - map.lines.len())
+        while map.lines.len() < lines { map.lines.push(map.current) }
+    }
+    if map.images.len() < images {
+        map.images.reserve(images - map.images.len())
+        while map.images.len() < images { map.images.push(map.current) }
+    }
+    if map.rules.len() < rules {
+        map.rules.reserve(rules - map.rules.len())
+        while map.rules.len() < rules { map.rules.push(map.current) }
+    }
+    map.current = offset
+}
+
+// Match preserved byte ranges across macro expansion once per compilation.
+// Use local exact matches first, then look across inserted blocks (such as
+// a generated contents list). Generated text belongs to its call site.
+@derive(Copy)
+pub struct SyncRun {
+    after: u64,
+    before: u64,
+    length: u64,
+}
+
+// Keep exact input/output boundaries for references, title blocks and
+// generated lists. In particular a repeated caption in a contents list
+// must not steal the source position of the actual caption later on.
+pub struct SyncExpansion {
+    pub enabled: bool = false,
+    before: u64 = 0,
+    after: u64 = 0,
+    runs: Vec<SyncRun> = [],
+    pub input: str = "",
+    steps: Vec<Vec<SyncRun>> = [],
+}
+
+pub fn sync_begin_references(mut map: SyncExpansion) {
+    map.before = 0
+    map.after = 0
+    map.runs.clear()
+}
+
+pub fn sync_expand_to(mut map: SyncExpansion, expanded: str) {
+    if !map.enabled || map.input == expanded { return }
+    map.steps.push(sync_runs(map.input, expanded))
+    map.input = expanded.clone()
+}
+
+pub fn sync_expansion(mut map: SyncExpansion, expanded: str, move runs: Vec<SyncRun>) {
+    if !map.enabled || map.input == expanded { return }
+    map.steps.push(move runs)
+    map.input = expanded.clone()
+}
+
+// One input interval can be emitted many times, for example from a
+// foreach loop. Keep one run per copied interval, ordered by output.
+pub fn sync_copy(mut runs: Vec<SyncRun>, after: u64, before: u64, length: u64) {
+    runs.push(SyncRun { after, before, length })
+}
+
+pub fn sync_step(mut map: SyncExpansion, before: u64, after: u64) {
+    if after > map.after {
+        let count = after - map.after
+        let equal = before - map.before == count
+        let n = map.runs.len()
+        if equal && n > 0 && map.runs[n - 1].after + map.runs[n - 1].length == map.after
+            && map.runs[n - 1].before + map.runs[n - 1].length == map.before {
+            map.runs[n - 1].length += count
+        } else {
+            map.runs.push(SyncRun { before: map.before, after: map.after, length: if equal { count } else { 0 } })
+        }
+    }
+    map.before = before
+    map.after = after
+}
+
+priv fn sync_match(a: [u8], b: [u8], x: u64, y: u64) -> (u64, u64) {
+    let width: u64 = 12
+    let radius: u64 = 48
+    let best = a.len() + b.len()
+    let ax = a.len()
+    let by = b.len()
+    while true {
+        let end_a = if x + radius < a.len() { x + radius } else { a.len() }
+        let end_b = if y + radius < b.len() { y + radius } else { b.len() }
+        let i: u64 = 0
+        while i < 32 && i < best {
+            if y + i + width <= end_b {
+                let pos = std.bytes.find(a, x, end_a, b[y + i..y + i + width])
+                if pos < end_a && pos - x + i < best {
+                    ax = pos
+                    by = y + i
+                    best = pos - x + i
+                }
+            }
+            if x + i + width <= end_a {
+                let pos = std.bytes.find(b, y, end_b, a[x + i..x + i + width])
+                if pos < end_b && pos - y + i < best {
+                    ax = x + i
+                    by = pos
+                    best = pos - y + i
+                }
+            }
+            i += 1
+        }
+        if ax < a.len() || (end_a == a.len() && end_b == b.len()) || radius >= 65536 { break }
+        radius *= 4
+    }
+    (ax, by)
+}
+
+priv fn sync_runs(original: str, expanded: str) -> Vec<SyncRun> {
+    let runs: Vec<SyncRun> = []
+    let a = std.bytes.of_str(original)
+    let b = std.bytes.of_str(expanded)
+    let x: u64 = 0
+    let y: u64 = 0
+    let tail: u64 = 0
+    while tail < a.len() && tail < b.len() && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] {
+        tail += 1
+    }
+    let end_x = a.len() - tail
+    let end_y = b.len() - tail
+    while x < end_x && y < end_y {
+        let from = y
+        let start = x
+        while x < end_x && y < end_y && a[x] == b[y] { x += 1; y += 1 }
+        if y > from { runs.push(SyncRun { after: from, before: start, length: y - from }) }
+        if x >= end_x || y >= end_y { break }
+        let (nx, ny) = sync_match(a[0..end_x], b[0..end_y], x, y)
+        if nx >= end_x && ny >= end_y {
+            if end_x - x < 32 || end_y - y < 32 { break }
+            // Do not rescan a whole failed search window every 32 bytes.
+            let left = if end_x - x < end_y - y { end_x - x } else { end_y - y }
+            let skip: u64 = if left > 65536 { 32768 } else if left > 2048 { left / 2 } else { 32 }
+            x += skip
+            y += skip
+        } else {
+            x = nx
+            y = ny
+        }
+    }
+    if tail > 0 { runs.push(SyncRun { after: end_y, before: end_x, length: tail }) }
+    runs
+}
+
+priv fn sync_before(runs: Vec<SyncRun>, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = runs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if runs[mid].after > offset { hi = mid } else { lo = mid + 1 }
+    }
+    if lo == 0 { return 0 }
+    let r = runs[lo - 1]
+    let delta = offset - r.after
+    r.before + if delta < r.length { delta } else { r.length }
+}
+
+priv struct SyncSource {
+    starts: Vec<Vec<u64>>,
+}
+
+priv fn sync_index(trace: SourceTrace) -> SyncSource {
+    let starts: Vec<Vec<u64>> = []
+    for file in trace.files {
+        let lines: Vec<u64> = [0]
+        let bytes = std.bytes.of_str(file.text)
+        let pos: u64 = 0
+        while pos < bytes.len() {
+            let eol = std.bytes.find_byte(bytes.view_of(), pos, bytes.len(), '\n')
+            if eol >= bytes.len() { break }
+            pos = eol + 1
+            lines.push(pos)
+        }
+        starts.push(lines)
+    }
+    SyncSource { starts }
+}
+
+priv fn sync_location(index: SyncSource, trace: SourceTrace, refs: SyncExpansion, at: u64) -> (u64, u64) {
+    let pos = sync_before(refs.runs, at)
+    let i = refs.steps.len()
+    while i > 0 {
+        i -= 1
+        pos = sync_before(refs.steps[i], pos)
+    }
+    let (file, byte) = source_position(trace, pos)
+    if file >= index.starts.len() { return (1, 1) }
+    let lo: u64 = 0
+    let hi = index.starts[file].len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if index.starts[file][mid] > byte { hi = mid } else { lo = mid + 1 }
+    }
+    (file + 1, if lo == 0 { 1 } else { lo })
+}
+
+// Distances here are hundredths of PDF big points. SyncTeX expects
+// scaled TeX points from the upper-left corner of the sheet.
+@derive(Copy)
+priv struct SyncItem {
+    offset: u64,
+    x: u64,
+    y: u64,
+    width: u64,
+    height: u64,
+    depth: u64,
+    kind: u8,
+}
+
+priv fn sync_sp(value: u64) -> u64 {
+    (value * 65536 * 7227 + 360000) / 720000
+}
+
+priv fn sync_push_text(
+    mut items: Vec<SyncItem>, text: PositionedLine, offset: u64, shift: u64, width: u64, page_height: u64,
+) {
+    let baseline = text.y * 100 + text.y_fraction
+    if baseline > page_height || width == 0 { return }
+    items.push(SyncItem {
+        offset, x: text.x * 100 + text.x_fraction + shift, y: page_height - baseline,
+        width, height: text.font_size * 80, depth: text.font_size * 22,
+        kind: if text.math_atom { '$' } else { 'x' },
+    })
+}
+
+priv fn sync_pages(doc: DocumentLayout, fonts: FontMetrics, height: u64) -> Vec<Vec<SyncItem>> {
+    let pages: Vec<Vec<SyncItem>> = []
+    for _ in 0..doc.page_count { pages.push([]) }
+    let overlays: Vec<Vec<SyncItem>> = []
+    for _ in 0..doc.images.len() { overlays.push([]) }
+    let next: u64 = 0
+    for i in 0..doc.sync.lines.len() {
+        if i >= doc.lines.len() { break }
+        let line = doc.lines[i]
+        if line.page >= doc.page_count || line.page_label { continue }
+        while next < doc.sync.spans.len() && doc.sync.spans[next].line < i { next += 1 }
+        let first = next
+        while next < doc.sync.spans.len() && doc.sync.spans[next].line == i {
+            let span = doc.sync.spans[next]
+            if span.image > 0 && span.image <= overlays.len() {
+                sync_push_text(mut overlays[span.image - 1], line, span.offset, span.dx, span.width, height)
+            } else {
+                sync_push_text(mut pages[line.page], line, span.offset, span.dx, span.width, height)
+            }
+            next += 1
+        }
+        if first == next {
+            let w = if line.measured_x100 > 0 { line.measured_x100 } else { font_measure(fonts, line.text, line.font_id, line.font_size) }
+            sync_push_text(mut pages[line.page], line, doc.sync.lines[i], 0, w, height)
+        }
+    }
+    for i in 0..doc.sync.images.len() {
+        if i >= doc.images.len() { break }
+        let im = doc.images[i]
+        if im.page >= doc.page_count || im.y_x100 > height { continue }
+        let box = SyncItem {
+            offset: doc.sync.images[i], x: im.x_x100, y: height - im.y_x100,
+            width: im.w_x100, height: im.h_x100, depth: 0, kind: 'i',
+        }
+        pages[im.page].push(box)
+        // SyncTeX resolves children before their enclosing image. Sibling
+        // boxes would make the image intercept clicks on overlaid labels.
+        for overlay in overlays[i] { pages[im.page].push(overlay) }
+        box.kind = ')'
+        pages[im.page].push(box)
+    }
+    for i in 0..doc.sync.rules.len() {
+        if i >= doc.rules.len() { break }
+        let rule = doc.rules[i]
+        if rule.page >= doc.page_count || rule.y_x100 > height || rule.w_x100 == 0 { continue }
+        pages[rule.page].push(SyncItem {
+            offset: doc.sync.rules[i], x: rule.x_x100, y: height - rule.y_x100,
+            width: rule.w_x100, height: rule.h_x100, depth: 0, kind: 'r',
+        })
+    }
+    pages
+}
+
+priv fn sync_record(
+    mut out: std.bytes.Bytes, kind: u8, tag: u64, line: u64, x: u64, y: u64, w: u64, h: u64, d: u64,
+) {
+    out.push_byte(kind)
+    out.push_u64(tag)
+    out.push_byte(',')
+    out.push_u64(line)
+    out.push_byte(':')
+    out.push_u64(sync_sp(x))
+    out.push_byte(',')
+    out.push_u64(sync_sp(y))
+    if kind == '(' || kind == '[' || kind == 'r' {
+        out.push_byte(':')
+        out.push_u64(sync_sp(w))
+        out.push_byte(',')
+        out.push_u64(sync_sp(h))
+        out.push_byte(',')
+        out.push_u64(sync_sp(d))
+    }
+    out.push_byte('\n')
+}
+
+priv fn sync_anchor(mut out: std.bytes.Bytes, previous: u64) -> u64 {
+    let pos = out.len()
+    out.push_byte('!')
+    out.push_u64(pos - previous)
+    out.push_byte('\n')
+    pos
+}
+
+pub fn sync_data(
+    doc: DocumentLayout, trace: SourceTrace, refs: SyncExpansion, fonts: FontMetrics, compress: bool,
+) -> Vec<u8> needs { std.sys.Fs } {
+    let index = sync_index(trace)
+    // Match the PDF MediaBox when the sheet has fractional dimensions.
+    let width = if doc.frame.width_x100 > 0 { doc.frame.width_x100 } else { doc.page_width * 100 }
+    let height = if doc.frame.height_x100 > 0 { doc.frame.height_x100 } else { doc.page_height * 100 }
+    let pages = sync_pages(doc, fonts, height)
+    let out = std.bytes.Bytes.new()
+    out.push_str("SyncTeX Version:1\n")
+    for i in 0..trace.files.len() {
+        let path = trace.files[i].path
+        if path.contains("\n") || path.contains("\r") { return [] }
+        let resolved = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone(), }
+        out.push_str("Input:")
+        out.push_u64(i + 1)
+        out.push_byte(':')
+        out.push_str(resolved)
+        out.push_byte('\n')
+    }
+    out.push_str("Output:pdf\nMagnification:1000\nUnit:1\nX Offset:0\nY Offset:0\nContent:\n")
+    let anchor: u64 = 0
+    let count: u64 = 0
+    for pg in 0..pages.len() {
+        anchor = sync_anchor(mut out, anchor)
+        out.push_byte('{')
+        out.push_u64(pg + 1)
+        out.push_byte('\n')
+        let first = if pages[pg].is_empty() { 0 } else { pages[pg][0].offset }
+        let (tag, line) = sync_location(index, trace, refs, first)
+        sync_record(mut out, '[', tag, line, 0, height, width, height, 0)
+        let j: u64 = 0
+        while j < pages[pg].len() {
+            let item = pages[pg][j]
+            j += 1
+            if item.kind == ')' {
+                out.push_str(")\n")
+                count += 1
+                continue
+            }
+            let (file, row) = sync_location(index, trace, refs, item.offset)
+            // A source line can yield hundreds of discretionary word pieces.
+            // A single hbox is enough for adjacent ones on the same baseline.
+            while item.kind == 'x' && j < pages[pg].len() {
+                let part = pages[pg][j]
+                if part.kind != 'x' || part.y != item.y || part.x < item.x
+                    || part.x > item.x + item.width + item.height || part.height != item.height { break }
+                let (f, l) = sync_location(index, trace, refs, part.offset)
+                if f != file || l != row { break }
+                let w = part.x + part.width - item.x
+                if w > item.width { item.width = w }
+                j += 1
+            }
+            sync_record(mut out, '(', file, row, item.x, item.y, item.width, item.height, item.depth)
+            if item.kind == 'i' {
+                sync_record(mut out, 'r', file, row, item.x, item.y, item.width, item.height, 0)
+                // Native readers need a selectable point in the image itself.
+                if item.height <= item.y {
+                    sync_record(mut out, 'x', file, row, item.x + item.width / 2, item.y - item.height / 2, 0, 0, 0)
+                }
+                count += 2
+                continue
+            }
+            sync_record(mut out, item.kind, file, row, item.x, item.y, item.width, item.height, item.depth)
+            if item.kind == 'x' {
+                sync_record(mut out, 'x', file, row, item.x + item.width, item.y, 0, 0, 0)
+            } else {
+                count += 1
+            }
+            out.push_str(")\n")
+            count += 2
+        }
+        out.push_str("]\n")
+        anchor = sync_anchor(mut out, anchor)
+        out.push_byte('}')
+        out.push_u64(pg + 1)
+        out.push_byte('\n')
+        count += 6
+    }
+    anchor = sync_anchor(mut out, anchor)
+    out.push_str("Postamble:\nCount:")
+    out.push_u64(count + 1)
+    out.push_byte('\n')
+    let _ = sync_anchor(mut out, anchor)
+    out.push_str("Post scriptum:\n")
+    if compress { return std.compress.gzip.compress_level(out.view_of(), 1) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "SyncTeX projection skips expanded blocks and maps trailing text inside an included file" {
+    let before = "first\n\\foo\nRepeated words on line three\n\\ending\nlast"
+    let after = "first\nexpanded\nRepeated words on line three\nother work\nlast"
+    let runs = sync_runs(before, after)
+    assert sync_before(runs, 2) == 2
+    assert sync_before(runs, 16) == 12
+    assert sync_before(runs, after.len() - 2) == before.len() - 2
+    assert sync_sp(7200) == 4736287
+}
+
+test "SyncTeX records runs once, preserves deletions, and ties generated output to a single call" {
+    let map = SyncExpansion { enabled: true }
+    sync_step(mut map, 2, 2)
+    sync_step(mut map, 4, 4)
+    sync_step(mut map, 11, 4)
+    sync_step(mut map, 17, 30)
+    sync_step(mut map, 28, 41)
+    assert map.runs.len() == 3
+    assert sync_before(map.runs, 3) == 3
+    assert sync_before(map.runs, 25) == 11
+    assert sync_before(map.runs, 33) == 20
+}

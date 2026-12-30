@@ -1,0 +1,433 @@
+namespace bloodtex
+
+// Geometry keeps the physical sheet, optional layout rectangle and text
+// block separate. Dimensions here are hundredths of a PDF point. Keep the
+// unsupplied value distinct from an explicit zero margin.
+priv struct GeometryAxis {
+    near: Option<u64> = .None,
+    far: Option<u64> = .None,
+    text: Option<u64> = .None,
+    total: Option<u64> = .None,
+    scale: u64 = 7000,
+    scaled: bool = false,
+    first: u64 = 0,
+    last: u64 = 0,
+}
+
+priv struct Geometry {
+    horizontal: GeometryAxis = GeometryAxis {},
+    vertical: GeometryAxis = GeometryAxis {},
+    paper_width: u64,
+    paper_height: u64,
+    landscape: bool,
+    layout_width: u64 = 0,
+    layout_height: u64 = 0,
+    left: u64 = 0,
+    top: u64 = 0,
+    binding: u64 = 0,
+    x_offset: i64 = 0,
+    y_offset: i64 = 0,
+    marginpar: u64,
+    margin_sep: u64,
+    include_margin: bool = false,
+    reverse_margin: bool = false,
+    asymmetric: bool = false,
+    lines: u64 = 0,
+    head: u64 = 1196,
+    headsep: u64,
+    foot: u64,
+    include_head: bool = false,
+    include_foot: bool = false,
+    round_lines: bool = false,
+    twoside: bool,
+    columns: u64,
+    column_sep: u64,
+}
+
+// ISO and JIS paper dimensions in millimetres. Adjacent entries in each
+// series share the long side of one sheet and the short side of the next.
+priv fn geometry_mm(w: u64, h: u64) -> (u64, u64) {
+    ((w * 36000 + 63) / 127, (h * 36000 + 63) / 127)
+}
+
+priv fn geometry_paper(key: str) -> (u64, u64) {
+    if key == "letterpaper" || key == "ansiapaper" { return (61200, 79200) }
+    if key == "legalpaper" { return (61200, 100800) }
+    if key == "executivepaper" { return (52200, 75600) }
+    if key == "ansibpaper" { return (79200, 122400) }
+    if key == "ansicpaper" { return (122400, 158400) }
+    if key == "ansidpaper" { return (158400, 244800) }
+    if key == "ansiepaper" { return (244800, 316800) }
+    if key == "screen" { return geometry_mm(225, 180) }
+    if key == "dlpaper" { return geometry_mm(110, 220) }
+    if key == "e4paper" { return geometry_mm(280, 400) }
+    if key == "c6/c5paper" { return geometry_mm(114, 229) }
+    if key == "c7/c6paper" { return geometry_mm(81, 162) }
+    let jis = key.starts_with("b") && key.ends_with("j")
+    if !jis && !key.ends_with("paper") { return (0, 0) }
+    let suffix: u64 = if jis { 1 } else { 5 }
+    if key.len() < suffix + 2 || key.len() > suffix + 3 { return (0, 0) }
+    for n in 1..key.len() - suffix {
+        if key.byte(n) < '0' || key.byte(n) > '9' { return (0, 0) }
+    }
+    let i = tab_parse_u64(key[1..key.len() - suffix])
+    let values: Vec<u64> = if jis {
+        [1456, 1030, 728, 515, 364, 257, 182, 128, 91, 64, 45, 32, 22, 16]
+    } else if key.starts_with("a") {
+        [1189, 841, 594, 420, 297, 210, 148, 105, 74, 52, 37, 26]
+    } else if key.starts_with("b") {
+        [1414, 1000, 707, 500, 353, 250, 176, 125, 88, 62, 44, 31]
+    } else if key.starts_with("c") {
+        [1297, 917, 648, 458, 324, 229, 162, 114, 81, 57, 40, 28]
+    } else { [] }
+    if i + 1 >= values.len() { return (0, 0) }
+    geometry_mm(values[i + 1], values[i])
+}
+
+priv fn geometry_size(raw: str, ctx: GraphicContext) -> Option<u64> {
+    if raw == "0" { return .Some(0) }
+    if text_dimension(raw, ctx) is .Some(value) && value >= 0 { return .Some(value.to_u64()) }
+    .None
+}
+
+
+priv fn geometry_pair(value: str, split: u8) -> (str, str) {
+    for i in 0..value.len() {
+        if value.byte(i) == split {
+            return (cli_trim_reference(value[0..i]), cli_trim_reference(value[i + 1..value.len()]))
+        }
+    }
+    (value.clone(), value.clone())
+}
+
+priv fn geometry_ratio(mut axis: GeometryAxis, raw: str) {
+    let (a, b) = geometry_pair(raw, ':')
+    let x = tab_parse_u64(a)
+    let y = tab_parse_u64(b)
+    if x > 0 && y > 0 && x <= 1000 && y <= 1000 {
+        axis.first = x
+        axis.last = y
+    }
+}
+
+priv fn geometry_scale(mut axis: GeometryAxis, value: str) {
+    let scale = std.num.parse_f64(value) ?? 0.0
+    if scale > 0.0 && scale <= 1.0 {
+        axis.scaled = true
+        axis.scale = std.f64.round(scale * 10000.0).to_u64()
+    }
+}
+
+priv fn geometry_margins(mut axis: GeometryAxis, raw: str, ctx: GraphicContext) {
+    let (a, b) = geometry_pair(raw, ',')
+    axis.near = geometry_size(a, ctx)
+    axis.far = geometry_size(b, ctx)
+}
+
+priv fn geometry_divide(mut axis: GeometryAxis, raw: str, ctx: GraphicContext) {
+    let (a, rest) = geometry_pair(raw, ',')
+    let (b, c) = geometry_pair(rest, ',')
+    axis.near = geometry_size(a, ctx)
+    axis.total = geometry_size(b, ctx)
+    axis.far = geometry_size(c, ctx)
+}
+
+priv fn geometry_option(mut g: Geometry, key: str, raw: str, ctx: GraphicContext, new_page: bool) {
+    let enabled = raw != "false" && raw != "0"
+    if key == "margin" || key == "scale" || key == "text" || key == "body"
+            || key == "total" || key == "marginratio" || key == "ratio" {
+        let (a, b) = geometry_pair(raw, ',')
+        if key == "margin" {
+            geometry_margins(mut g.horizontal, a, ctx)
+            geometry_margins(mut g.vertical, b, ctx)
+        } else if key == "scale" {
+            geometry_scale(mut g.horizontal, a)
+            geometry_scale(mut g.vertical, b)
+        } else if key == "marginratio" || key == "ratio" {
+            geometry_ratio(mut g.horizontal, a)
+            geometry_ratio(mut g.vertical, b)
+        } else if key == "text" || key == "body" {
+            g.horizontal.text = geometry_size(a, ctx)
+            g.vertical.text = geometry_size(b, ctx)
+        } else {
+            g.horizontal.total = geometry_size(a, ctx)
+            g.vertical.total = geometry_size(b, ctx)
+        }
+    } else if key == "left" || key == "inner" || key == "lmargin" || key == "innermargin" { g.horizontal.near = geometry_size(raw, ctx) }
+    else if key == "right" || key == "outer" || key == "rmargin" || key == "outermargin" { g.horizontal.far = geometry_size(raw, ctx) }
+    else if key == "top" || key == "tmargin" { g.vertical.near = geometry_size(raw, ctx) }
+    else if key == "bottom" || key == "bmargin" { g.vertical.far = geometry_size(raw, ctx) }
+    else if key == "textwidth" { g.horizontal.text = geometry_size(raw, ctx) }
+    else if key == "textheight" { g.vertical.text = geometry_size(raw, ctx) }
+    else if key == "width" || key == "totalwidth" { g.horizontal.total = geometry_size(raw, ctx) }
+    else if key == "height" || key == "totalheight" { g.vertical.total = geometry_size(raw, ctx) }
+    else if key == "hmargin" { geometry_margins(mut g.horizontal, raw, ctx) }
+    else if key == "vmargin" { geometry_margins(mut g.vertical, raw, ctx) }
+    else if key == "divide" {
+        geometry_divide(mut g.horizontal, raw, ctx)
+        geometry_divide(mut g.vertical, raw, ctx)
+    }
+    else if key == "hdivide" { geometry_divide(mut g.horizontal, raw, ctx) }
+    else if key == "vdivide" { geometry_divide(mut g.vertical, raw, ctx) }
+    else if key == "hscale" { geometry_scale(mut g.horizontal, raw) }
+    else if key == "vscale" { geometry_scale(mut g.vertical, raw) }
+    else if key == "hmarginratio" || key == "hratio" { geometry_ratio(mut g.horizontal, raw) }
+    else if key == "vmarginratio" || key == "vratio" { geometry_ratio(mut g.vertical, raw) }
+    else if key == "centering" || key == "hcentering" || key == "vcentering" {
+        if !enabled { return }
+        if key != "vcentering" { geometry_ratio(mut g.horizontal, "1:1") }
+        if key != "hcentering" { geometry_ratio(mut g.vertical, "1:1") }
+    } else if key == "bindingoffset" { g.binding = geometry_size(raw, ctx) ?? 0 }
+    else if key == "head" || key == "headheight" { g.head = geometry_size(raw, ctx) ?? g.head }
+    else if key == "headsep" { g.headsep = geometry_size(raw, ctx) ?? g.headsep }
+    else if key == "foot" || key == "footskip" { g.foot = geometry_size(raw, ctx) ?? g.foot }
+    else if key == "columnsep" { g.column_sep = geometry_size(raw, ctx) ?? g.column_sep }
+    else if key == "heightrounded" { g.round_lines = enabled }
+    else if key == "lines" { g.lines = tab_parse_u64(raw) }
+    else if key == "marginparwidth" || key == "marginpar" { g.marginpar = geometry_size(raw, ctx) ?? g.marginpar }
+    else if key == "marginparsep" { g.margin_sep = geometry_size(raw, ctx) ?? g.margin_sep }
+    else if key == "includemp" { g.include_margin = enabled }
+    else if key == "ignoremp" { g.include_margin = !enabled }
+    else if key == "reversemp" || key == "reversemarginpar" { g.reverse_margin = enabled }
+    else if key == "nomarginpar" && enabled { g.marginpar = 0; g.margin_sep = 0 }
+    else if key == "includehead" || key == "includefoot" || key == "includeheadfoot" || key == "includeall" {
+        if key == "includeall" { g.include_margin = enabled }
+        if key != "includefoot" { g.include_head = enabled }
+        if key != "includehead" { g.include_foot = enabled }
+    } else if key == "ignorehead" || key == "ignorefoot" || key == "ignoreheadfoot" || key == "ignoreall" {
+        if key == "ignoreall" { g.include_margin = !enabled }
+        if key != "ignorefoot" { g.include_head = !enabled }
+        if key != "ignorehead" { g.include_foot = !enabled }
+    } else if key == "nohead" || key == "nofoot" || key == "noheadfoot" {
+        if key != "nofoot" && enabled { g.head = 0; g.headsep = 0 }
+        if key != "nohead" && enabled { g.foot = 0 }
+    } else if key == "offset" {
+        let (a, b) = geometry_pair(raw, ',')
+        g.x_offset = text_dimension(a, ctx) ?? 0
+        g.y_offset = text_dimension(b, ctx) ?? 0
+    } else if key == "hoffset" { g.x_offset = text_dimension(raw, ctx) ?? 0 }
+    else if key == "voffset" { g.y_offset = text_dimension(raw, ctx) ?? 0 }
+    else if key == "layout" || key == "layoutname" {
+        let (w, h) = geometry_paper(raw)
+        g.layout_width = w
+        g.layout_height = h
+    } else if key == "layoutsize" || key == "layoutoffset" {
+        let (a, b) = geometry_pair(raw, ',')
+        if key == "layoutsize" {
+            g.layout_width = geometry_size(a, ctx) ?? 0
+            g.layout_height = geometry_size(b, ctx) ?? 0
+        } else {
+            g.left = geometry_size(a, ctx) ?? 0
+            g.top = geometry_size(b, ctx) ?? 0
+        }
+    } else if key == "layoutwidth" { g.layout_width = geometry_size(raw, ctx) ?? 0 }
+    else if key == "layoutheight" { g.layout_height = geometry_size(raw, ctx) ?? 0 }
+    else if key == "layouthoffset" { g.left = geometry_size(raw, ctx) ?? 0 }
+    else if key == "layoutvoffset" { g.top = geometry_size(raw, ctx) ?? 0 }
+    else if key == "twoside" { g.twoside = enabled; g.asymmetric = false }
+    else if key == "asymmetric" && enabled { g.twoside = true; g.asymmetric = true }
+    else if key == "onecolumn" { g.columns = if enabled { 1 } else { 2 } }
+    else if key == "twocolumn" { g.columns = if enabled { 2 } else { 1 } }
+    else if !new_page {
+        if key == "landscape" { g.landscape = enabled }
+        else if key == "portrait" { g.landscape = !enabled }
+        else if key == "paperwidth" { g.paper_width = geometry_size(raw, ctx) ?? g.paper_width }
+        else if key == "paperheight" { g.paper_height = geometry_size(raw, ctx) ?? g.paper_height }
+        else if key == "papersize" {
+            let (a, b) = geometry_pair(raw, ',')
+            g.paper_width = geometry_size(a, ctx) ?? g.paper_width
+            g.paper_height = geometry_size(b, ctx) ?? g.paper_height
+        } else {
+            let (w, h) = geometry_paper(if key == "paper" || key == "papername" { raw } else { key })
+            if w > 0 && h > 0 { g.paper_width = w; g.paper_height = h }
+        }
+    }
+}
+
+
+// An axis has three unknowns. Both margins take precedence when all
+// three are supplied. A single margin keeps the other default margin,
+// unless a ratio or an explicit body length provides the missing value.
+priv fn geometry_axis(axis: GeometryAxis, span: u64, extra: u64, asymmetric: bool) -> (u64, u64, u64) {
+    let ratio = axis.first > 0 && axis.last > 0
+    let first: u64 = if ratio { axis.first } else if asymmetric { 2 } else { 1 }
+    let last: u64 = if ratio { axis.last } else if asymmetric { 3 } else { 1 }
+    let scaled = (span * axis.scale + 5000) / 10000
+    let specified = axis.text is .Some(_) || axis.total is .Some(_) || axis.scaled
+    let total = if axis.text is .Some(size) { size + extra } else { axis.total ?? scaled }
+    let gap = if total < span { span - total } else { 0 }
+    let near = gap * first / (first + last)
+    let far = gap - near
+    if axis.near is .Some(a) {
+        near = a
+        if axis.far is .Some(b) { far = b }
+        else if specified { far = if gap >= a { gap - a } else { 0 } }
+        else if ratio { far = a * last / first }
+        else { far = gap * first / (first + last) }
+    } else if axis.far is .Some(b) {
+        far = b
+        if specified { near = if gap >= b { gap - b } else { 0 } }
+        else if ratio { near = b * first / last }
+    }
+    let used = near + far + extra
+    (near, if used < span { span - used } else { 0 }, far)
+}
+
+pub struct GeometryChange {
+    pub page: u64,
+    pub frame: PageFrame,
+}
+
+// Preamble saves reference a prefix of the options, including all
+// preceding geometry commands and excluding later changes.
+pub struct GeometryPreset {
+    pub name: str,
+    pub end: u64,
+}
+
+pub struct GeometrySave {
+    pub name: str,
+    pub frame: PageFrame,
+}
+
+pub fn geometry_frame(options: DocOptions, initial: PageFrame, raw: str, new_page: bool) -> PageFrame {
+    let frame = initial.clone()
+    let (pw, ph) = page_sheet(options.paper)
+    let book = options.doc_class == "book"
+    let size = frame.base_size
+    // The class computes the default margin note width before geometry
+    // changes the paper or the text block. It truncates to whole TeX pt.
+    let class_frame = standard_page_frame(options)
+    let paper = class_frame.sheet_width()
+    let rest = if paper > class_frame.text_width_x100 { paper - class_frame.text_width_x100 } else { 0 }
+    let side = rest * (if options.twoside { 6 } else { 5 }) / 10
+    let separation: u64 = if size == 10 && !options.two_columns { 1096 } else { 996 }
+    let reserve = separation + (if options.twoside { 2880 } else { 5760 })
+    let note = if side > reserve { (side - reserve) * 7227 / 720000 } else { 0 }
+    let g = Geometry {
+        marginpar: page_bp((if note < 144 { note } else { 144 }) * 1000 * 100), margin_sep: separation,
+        paper_width: if new_page { frame.sheet_width() } else { page_bp(pw * 100) },
+        paper_height: if new_page { frame.sheet_height() } else { page_bp(ph * 100) },
+        landscape: !new_page && options.landscape,
+        headsep: if !book { 2491 } else if size == 10 { 1800 } else { 1980 },
+        foot: if !book || size == 12 { 2989 } else if size == 10 { 2520 } else { 2736 },
+        twoside: options.twoside, columns: if options.two_columns { 2 } else { 1 },
+        column_sep: 996,
+    }
+    let ctx = graphic_context(frame, frame.column_width(), size, false)
+    // Computer Modern Roman at design size 12 has an 11.74988pt quad.
+    if size == 12 && !options.opentype { ctx.em_sp = 770040 }
+    if size == 11 { ctx.em_sp = 717619 }
+    let defaults = g.clone()
+    for item in plot_split(raw, ',') {
+        let (key, value) = plot_key(item)
+        if key == "reset" && value != "false" && !new_page { g = defaults.clone(); continue }
+        if key == "pass" && value != "false" { return frame }
+        geometry_option(mut g, key, value, ctx, new_page)
+    }
+    let w = if g.landscape { g.paper_height } else { g.paper_width }
+    let h = if g.landscape { g.paper_width } else { g.paper_height }
+    let cw = if g.layout_width > 0 { g.layout_width } else { w }
+    let ch = if g.layout_height > 0 { g.layout_height } else { h }
+    if cw <= g.binding || cw > w || ch > h { return frame }
+    let head = if g.include_head { g.head + g.headsep } else { 0 }
+    let foot = if g.include_foot { g.foot } else { 0 }
+    // Round once after adding the line advances. Rounding every
+    // baseline independently drifts noticeably on long pages.
+    let leading: u64 = if size == 10 { 12000 } else if size == 12 { 14500 } else { 13600 }
+    let skip = page_bp(size * 100000)
+    if g.lines > 0 && g.lines < 16384 {
+        g.vertical.text = .Some(page_bp((size * 1000 + (g.lines - 1) * leading) * 100))
+    }
+    let pad = if g.include_margin { g.marginpar + g.margin_sep } else { 0 }
+    let (left, width, right) = geometry_axis(g.horizontal, cw - g.binding, pad * g.columns, g.twoside)
+    let (upper, height, _) = geometry_axis(g.vertical, ch, head + foot, true)
+    let mirror = g.twoside && !g.asymmetric
+    let odd_pad = if g.columns > 1 || g.reverse_margin { pad } else { 0 }
+    let even_pad = if g.columns > 1 || !g.reverse_margin { pad } else { 0 }
+    let odd = shift_coord(g.left + g.binding + left + odd_pad, g.x_offset)
+    let even = if !g.twoside { odd } else if mirror {
+        shift_coord(g.left + right + even_pad, g.x_offset)
+    } else { shift_coord(g.left + left + odd_pad, g.x_offset) }
+    let top = shift_coord(g.top + upper + head, g.y_offset)
+    if g.round_lines && height > skip {
+        let extent = (height * 72270 + 3600) / 7200
+        let rows = (extent - size * 1000 + (leading - 1) / 2) / leading
+        height = page_bp((size * 1000 + rows * leading) * 100)
+    }
+    if width < 1000 || height < 1000 || top + height > h || odd + width > w || even + width > w {
+        return frame
+    }
+    frame.width_x100 = w
+    frame.height_x100 = h
+    frame.width = (w + 50) / 100
+    frame.height = (h + 50) / 100
+    frame.odd_left = (odd + 50) / 100
+    frame.even_left = (even + 50) / 100
+    frame.text_width_x100 = width
+    frame.text_width = (width + 50) / 100
+    frame.text_height_x100 = height
+    frame.odd_left_x100 = odd
+    frame.even_left_x100 = even
+    frame.top_x100 = top
+    frame.head_height_x100 = g.head
+    frame.head_sep_x100 = g.headsep
+    frame.foot_skip_x100 = g.foot
+    frame.top = frame.height - (h - top + 50) / 100
+    frame.bottom = (h - top - height + 50) / 100
+    frame.footskip = (g.foot + 50) / 100
+    frame.headsep = (g.headsep + 50) / 100
+    frame.column_sep_x100 = g.column_sep
+    frame.column_sep = (g.column_sep + 50) / 100
+    frame.columns = g.columns
+    frame.twoside = g.twoside
+    frame
+}
+
+
+// Footnotes and running heads are placed after pagination. Read the
+// frame history in page order so a late change cannot move earlier pages.
+pub fn geometry_advance(
+    mut sheet: PageFrame, mut index: u64, changes: Vec<GeometryChange>, page: u64,
+) {
+    while index < changes.len() && changes[index].page <= page {
+        sheet = changes[index].frame.clone()
+        index += 1
+    }
+}
+
+test "geometry keeps zero and fractional margins in PDF units" {
+    let options = DocOptions { has_class: true, base_size: 12 }
+    let frame = geometry_frame(options, standard_page_frame(options), "papersize={7in,9in},hmargin={0pt,12.5bp},vmargin={18pt,1in}", false)
+    assert frame.width == 504 && frame.height == 648
+    assert frame.odd_left == 0 && frame.even_left == 0
+    assert frame.text_width_x100 == 49150 && frame.top_x100 == 1793
+    assert frame.bottom == 72
+}
+
+test "geometry gives both specified margins priority over text size" {
+    let options = DocOptions { has_class: true }
+    let frame = geometry_frame(options, standard_page_frame(options), "twoside,inner=1in,outer=2in,textwidth=4in,bindingoffset=12bp", false)
+    assert frame.twoside && frame.left(0) == 84 && frame.left(1) == 144
+    assert frame.text_width == 384
+}
+
+test "geometry resets layout independently of the physical sheet" {
+    let options = DocOptions { has_class: true, base_size: 12 }
+    let first = geometry_frame(options, standard_page_frame(options), "a4paper,margin=25mm", false)
+    let second = geometry_frame(options, first, "landscape,letterpaper,lines=32,top=50bp,width=300bp", true)
+    assert first.sheet_width() == 59528 && first.sheet_height() == 84189
+    assert second.sheet_width() == first.sheet_width() && second.sheet_height() == first.sheet_height()
+    assert second.top == 50 && second.text_width == 300
+    assert second.text_height_x100 == page_bp(46150000)
+    assert first.top == 71 && first.text_width != second.text_width
+}
+
+test "geometry preserves class layout in pass mode and rejects impossible rectangles" {
+    let options = DocOptions { has_class: true }
+    let first = standard_page_frame(options)
+    assert geometry_frame(options, first, "pass,margin=0pt,a4paper", false) == first
+    assert geometry_frame(options, first, "margin=40in", false) == first
+    assert geometry_frame(options, first, "bindingoffset=800bp", false) == first
+}
+

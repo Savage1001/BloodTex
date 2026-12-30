@@ -1,0 +1,453 @@
+namespace bloodtex
+
+// Logical families share the measured faces in FontMetrics. A scoped
+// feature change gets four small records, without duplicating the glyph
+// tables or adding another font program to the PDF.
+priv struct FontRun {
+    source: u64,
+    physical: u64,
+    scale: u64 = FONT_SCALE_ONE,
+    kern: bool = true,
+    tex_mapping: bool = false,
+    track: i64 = 0, // millionths of an em
+    spaces: u64 = FONT_SCALE_ONE,
+    color: str = "",
+}
+
+priv struct FontChange {
+    from: u64,
+    family: u64,
+    features: str,
+}
+
+priv fn font_local_options(request: FontRequest, style: u64) -> str {
+    let keys = ["UprightFeatures", "BoldFeatures", "ItalicFeatures", "BoldItalicFeatures"]
+    let named = if style < request.shape_defaults.len() { request.shape_defaults[style].clone() } else { "" }
+    let local = plot_option(request.options, keys[style])
+    "${request.options},$named,$local"
+}
+
+priv fn font_has_run_options(raw: str) -> bool {
+    raw.contains("Ligatures") || raw.contains("Mapping") || raw.contains("Kerning") || raw.contains("kern") || raw.contains("LetterSpace")
+        || raw.contains("WordSpace") || raw.contains("Color") || raw.contains("Colour")
+}
+
+priv fn font_run_options(mut run: FontRun, features: str) {
+    for item in plot_split(features, ',') {
+        let (key, value) = plot_key(item)
+        if key == "Color" || key == "Colour" {
+            run.color = value.clone()
+        } else if key == "Ligatures" {
+            for flag in plot_split(value, ',') {
+                if flag == "TeX" { run.tex_mapping = true }
+                else if flag == "TeXReset" { run.tex_mapping = false }
+            }
+        } else if key == "Mapping" { run.tex_mapping = value == "tex-text" }
+        else if key == "Kerning" {
+            if value == "Off" { run.kern = false }
+            else if value == "On" { run.kern = true }
+        } else if key == "RawFeature" {
+            for flag in plot_split(value, ',') {
+                if flag == "-kern" || flag == "kern=0" { run.kern = false }
+                else if flag == "+kern" || flag == "kern" || flag == "kern=1" { run.kern = true }
+            }
+        } else if key == "LetterSpace" {
+            let pct = std.num.parse_f64(value) ?? 0.0
+            if std.f64.is_finite(pct) && pct >= -100.0 && pct <= 1000.0 {
+                run.track = std.f64.round(pct * 10000.0).to_i64()
+            }
+        } else if key == "WordSpace" {
+            let parts = plot_split(value, ',')
+            if parts.is_empty() { continue }
+            let factor = std.num.parse_f64(parts[0]) ?? 1.0
+            if std.f64.is_finite(factor) && factor >= 0.0 && factor <= 100.0 {
+                run.spaces = std.f64.round(factor * FONT_SCALE_ONE.to_f64()).to_u64()
+            }
+        }
+    }
+}
+
+priv fn font_init_runs(mut metrics: FontMetrics, requests: Vec<FontRequest>, paths: Vec<str>) {
+    for family in 0..requests.len() {
+        for i in 0..4 {
+            let slot = family * 4 + i
+            let physical = if slot >= paths.len() || paths[slot].is_empty() { slot } else {
+                for i in 0..slot {
+                    if paths[i] == paths[slot] { break i }
+                } else { slot }
+            }
+            let run = FontRun { source: slot, physical, tex_mapping: family < 2 }
+            if slot < metrics.faces.len() { run.scale = metrics.faces[slot].scale }
+            if !requests[family].name.is_empty() { font_run_options(mut run, font_local_options(requests[family], i)) }
+            if run.spaces != FONT_SCALE_ONE { metrics.word_changes = true }
+            metrics.runs.push(move run)
+        }
+    }
+}
+
+priv fn font_change(mut metrics: FontMetrics, family: u64, features: str) -> u64 {
+    if features.is_empty() || family >= metrics.runs.len() / 4 { return family }
+    for change in metrics.changes {
+        if change.from == family && change.features == features { return change.family }
+    }
+    let index = metrics.runs.len() / 4
+    let reference = FontHeights {}
+    if !metrics.faces.is_empty() && !metrics.faces[0].widths.is_empty() {
+        let scale = metrics.faces[0].scale.to_f64() / FONT_SCALE_ONE.to_f64()
+        let h = metrics.faces[0].heights
+        reference = FontHeights { lower: scale * h.lower, upper: scale * h.upper }
+    }
+    for shape in 0..4 {
+        let run = metrics.runs[family * 4 + shape].clone()
+        let heights = if run.source < metrics.faces.len() { metrics.faces[run.source].heights } else { FontHeights {} }
+        let scale = font_scaled_features(features, run.scale, reference, heights)
+        if scale > 0 { run.scale = scale }
+        font_run_options(mut run, features)
+        metrics.runs.push(move run)
+    }
+    metrics.changes.push(FontChange { from: family, family: index, features: features.clone() })
+    index
+}
+
+priv fn font_run_id(metrics: FontMetrics, slot: u64) -> u64 {
+    if slot < metrics.faces.len() && !metrics.faces[slot].widths.is_empty() { return FONT_TIMES + slot }
+    if slot < 4 { return slot }
+    if slot < 8 { return FONT_SANS + slot - 4 }
+    if slot < 12 { return FONT_MONO + slot % 2 }
+    FONT_TIMES + slot
+}
+
+priv fn font_run_size_x10000(run: FontRun, id: u64, size: u64) -> u64 {
+    if id >= FONT_TIMES { return text_scaled_size_x10000(size, run.scale) }
+    (size * 10000 * run.scale + FONT_SCALE_ONE / 2) / FONT_SCALE_ONE
+}
+
+priv fn font_tracking_x1000(run: FontRun, size_x10000: u64) -> i64 {
+    let value = run.track * size_x10000.to_i64()
+    (value + if value < 0 { -5000000 } else { 5000000 }) / 10000000
+}
+
+priv fn font_space_delta(metrics: FontMetrics, run: FontRun, id: u64, size: u64, actual: u64) -> i64 {
+    if run.spaces == FONT_SCALE_ONE { return 0 }
+    let normal = if id >= FONT_TIMES && run.source < metrics.faces.len() && !metrics.faces[run.source].widths.is_empty() {
+        (metrics.faces[run.source].widths[32] * actual + 50000000) / 100000000
+    } else {
+        (layout_text_width_x100(" ", id, size) * run.scale + FONT_SCALE_ONE / 2) / FONT_SCALE_ONE
+    }
+    ((normal * run.spaces + FONT_SCALE_ONE / 2) / FONT_SCALE_ONE).to_i64() - normal.to_i64()
+}
+
+priv fn font_run_measure(metrics: FontMetrics, run: FontRun, text: str, size: u64) -> u64 {
+    let id = font_run_id(metrics, run.source)
+    let actual = font_run_size_x10000(run, id, size)
+    let width = if id >= FONT_TIMES && run.source < metrics.faces.len() && !metrics.faces[run.source].widths.is_empty() {
+        font_glyph_width(metrics.faces[run.source], text, actual, run.kern)
+    } else {
+        (layout_text_width_x100(text, id, size) * run.scale + FONT_SCALE_ONE / 2) / FONT_SCALE_ONE
+    }
+    if run.track == 0 && run.spaces == FONT_SCALE_ONE { return width }
+    let spaces: i64 = 0
+    let pairs: i64 = 0
+    let prev = false
+    for b in std.bytes.of_str(text) {
+        if b >= 128 && b < 192 { continue }
+        if b == ' ' {
+            spaces += 1
+            prev = false
+        } else {
+            if prev { pairs += 1 }
+            prev = true
+        }
+    }
+    let tracking = font_tracking_x1000(run, actual) * (pairs + spaces)
+    let delta = font_space_delta(metrics, run, id, size, actual) * spaces
+        + (tracking + if tracking < 0 { -5 } else { 5 }) / 10
+    let result = width.to_i64() + delta
+    if result > 0 { result.to_u64() } else { 0 }
+}
+
+priv fn font_ink(colors: Vec<NamedColor>, value: str) -> ColorRgb {
+    if value.len() == 6 || value.len() == 8 {
+        let sample: Vec<NamedColor> = []
+        layout_register_definecolor(mut sample, "ink", "HTML", value[0..6])
+        if !sample.is_empty() { return sample[0].color }
+    }
+    layout_resolve_color(colors, value)
+}
+
+@derive(Copy)
+priv struct FontAdjustment {
+    offset: u64, // byte offset of the second character
+    advance: i64,
+}
+
+priv fn font_adjustments(face: TextAdvances, mut line: PositionedLine) {
+    if face.pairs.is_empty() || line.text.len() < 2 { return }
+    let i: u64 = 0
+    let prev: u64 = 0
+    while i < line.text.len() {
+        let at = i
+        let cp = line.text.byte(i).to_u64()
+        if cp < 128 { i += 1 }
+        else {
+            let d = uni_decode_at(line.text, i)
+            if d.byte_len == 0 { break }
+            cp = d.codepoint
+            i += d.byte_len
+        }
+        let advance = font_pair_delta(face, prev, cp)
+        if advance != 0 { line.adjustments.push(FontAdjustment { offset: at, advance }) }
+        prev = cp
+    }
+}
+
+// Restore the original family IDs before collecting subsets, so a local
+// scale, spacing or color change still shares the same PDF text resource.
+priv fn font_finish_runs(metrics: FontMetrics, colors: Vec<NamedColor>, mut lines: Vec<PositionedLine>) {
+    if metrics.runs.is_empty() && metrics.faces.is_empty() { return }
+    for line in mut lines {
+        if line.math_atom || line.native_code > 0 { continue }
+        let slot = font_slot(line.font_id)
+        if slot >= metrics.runs.len() {
+            if slot < metrics.faces.len() && !metrics.faces[slot].widths.is_empty() {
+                font_adjustments(metrics.faces[slot], mut line)
+                line.effective_x10000 = text_scaled_size_x10000(line.font_size, metrics.faces[slot].scale)
+            }
+            continue
+        }
+        let run = metrics.runs[slot]
+        if run.source < metrics.faces.len() && !metrics.faces[run.source].widths.is_empty() {
+            if run.kern { font_adjustments(metrics.faces[run.source], mut line) }
+            line.effective_x10000 = text_scaled_size_x10000(line.font_size, run.scale)
+        }
+        if run.physical == slot && run.kern && run.color.is_empty() && run.track == 0 && run.spaces == FONT_SCALE_ONE { continue }
+        let id = font_run_id(metrics, run.source)
+        let actual = font_run_size_x10000(run, id, line.font_size)
+        line.measured_x100 = font_run_measure(metrics, run, line.text, line.font_size)
+        line.effective_x10000 = actual
+        line.tracking_x1000 = font_tracking_x1000(run, actual)
+        line.word_space_x100 += font_space_delta(metrics, run, id, line.font_size, actual)
+        if !run.color.is_empty() {
+            let color = font_ink(colors, run.color)
+            line.color_r = color.r
+            line.color_g = color.g
+            line.color_b = color.b
+        }
+        if slot != run.physical { line.font_id = font_run_id(metrics, run.physical) }
+    }
+}
+
+// A WordSpace assignment changes the loaded font at one size. XeTeX
+// executes it on the first selection of that declaration. Re-selecting
+// the declaration uses the current parameters of the loaded font.
+@derive(Copy)
+priv struct FontSpaceSelection {
+    family: u64,
+    size: u64,
+    active: u64,
+}
+
+priv fn font_word_selection(mut metrics: FontMetrics, family: u64, size: u64) -> u64 {
+    if !metrics.word_changes || family >= metrics.runs.len() / 4 { return family }
+    let first = true
+    let previous = family
+    let n = metrics.space_selections.len()
+    while n > 0 {
+        n -= 1
+        let item = metrics.space_selections[n]
+        if item.size != size { continue }
+        if item.family == family { first = false }
+        let a = metrics.runs[item.family * 4]
+        let b = metrics.runs[family * 4]
+        if a.physical != b.physical || a.scale != b.scale || a.track != b.track || a.kern != b.kern || a.color != b.color { continue }
+        if previous == family { previous = item.active }
+        if !first { break }
+    }
+    if !first { return previous }
+    let result = family
+    if previous != family {
+        let index = metrics.runs.len() / 4
+        for i in 0..4 {
+            let run = metrics.runs[family * 4 + i].clone()
+            let other = metrics.runs[previous * 4 + i]
+            if run.physical == other.physical && run.scale == other.scale {
+                let old = other.spaces
+                let spaces = (old * run.spaces + FONT_SCALE_ONE / 2) / FONT_SCALE_ONE
+                if spaces <= 100 * FONT_SCALE_ONE { run.spaces = spaces }
+            }
+            metrics.runs.push(move run)
+        }
+        result = index
+    }
+    metrics.space_selections.push(FontSpaceSelection { family, size, active: result })
+    result
+}
+
+priv fn font_missing_glyph(face: TextAdvances, cp: u64) -> bool {
+    let i = font_code_index(face, cp)
+    i >= face.ink.len() || !face.ink[i].covered
+}
+
+// Keep adjacent covered characters in a single run for kerning. Cut only
+// at a change of font coverage, never between a base and its accents.
+// Bidirectional visual ordering still needs the entire line.
+priv fn font_split_runs(fonts: FontMetrics, id: u64, move text: str) -> Vec<str> {
+    let slot = font_slot(id)
+    let source = if slot < fonts.runs.len() { fonts.runs[slot].source } else { slot }
+    let runs: Vec<str> = []
+    if source >= fonts.faces.len() || fonts.faces[source].ink.is_empty()
+        || (fonts.faces[source].full_ascii && !layout_has_non_ascii(text)) || uni_line_has_rtl(text) {
+        runs.push(move text)
+        return runs
+    }
+    let start: u64 = 0
+    let missing = false
+    let i: u64 = 0
+    while i < text.len() {
+        let at = i
+        let d = uni_decode_at(text, i)
+        if d.byte_len == 0 { break }
+        let fallback = font_missing_glyph(fonts.faces[source], d.codepoint)
+        i += d.byte_len
+        while i < text.len() && text.byte(i) >= 128 {
+            let next = uni_decode_at(text, i)
+            if next.byte_len == 0 || !uni_is_combining_cp(next.codepoint) { break }
+            if font_missing_glyph(fonts.faces[source], next.codepoint) { fallback = true }
+            i += next.byte_len
+        }
+        if at > start && fallback != missing {
+            runs.push(text[start..at].clone())
+            start = at
+        }
+        missing = fallback
+    }
+    if start == 0 { runs.push(move text) }
+    else { runs.push(text[start..text.len()].clone()) }
+    runs
+}
+
+priv fn font_corrected_command(cmd: str) -> bool {
+    cmd == "\\textbf" || cmd == "\\textmd" || cmd == "\\textit" || cmd == "\\textsl"
+        || cmd == "\\textup" || cmd == "\\emph" || cmd == "\\textrm" || cmd == "\\textsf"
+        || cmd == "\\texttt" || cmd == "\\textsc" || cmd == "\\textnormal"
+}
+
+priv fn font_correct_right(text: str, after: u64) -> bool {
+    after >= text.len() || (text.byte(after) != '.' && text.byte(after) != ',')
+}
+
+priv fn font_correct_piece(fonts: FontMetrics, mut pieces: Vec<InlinePiece>) {
+    if pieces.is_empty() || fonts.faces.is_empty() { return }
+    let index = pieces.len() - 1
+    if index > 0 && pieces[index].is_space && pieces[index].gap_x100 == 0 { index -= 1 }
+    let part = pieces[index]
+    if part.text.is_empty() || part.is_space || part.is_break || part.math_slot != 0 || part.after_x100 != 0 { return }
+    let slot = font_slot(part.font_id)
+    let source = if slot < fonts.runs.len() { fonts.runs[slot].source } else { slot }
+    if source >= fonts.faces.len() || fonts.faces[source].ink.is_empty() { return }
+    let end = part.text.len() - 1
+    while end > 0 && (part.text.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    let cp = uni_decode_at(part.text, end).codepoint
+    let pos = font_code_index(fonts.faces[source], cp)
+    if pos >= fonts.faces[source].ink.len() { return }
+    let excess = fonts.faces[source].ink[pos].overhang
+    let scale = if slot < fonts.runs.len() { fonts.runs[slot].scale } else { fonts.faces[source].scale }
+    let size = text_scaled_size_x100(part.font_size, scale)
+    pieces[index].after_x100 = (size * excess + FONT_SCALE_ONE / 2) / FONT_SCALE_ONE
+}
+
+// The extra sentence space belongs to the following glue, so a line
+// break discards it. Ignore closing punctuation when looking back and
+// leave initials, explicit control spaces and \@ at their normal width.
+priv fn font_sentence_space(fonts: FontMetrics, mut pieces: Vec<InlinePiece>) {
+    if pieces.len() < 2 { return }
+    let space = pieces.len() - 1
+    let slot = font_slot(pieces[space].font_id)
+    let source = if slot < fonts.runs.len() { fonts.runs[slot].source } else { slot }
+    if source >= fonts.faces.len() || fonts.faces[source].widths.is_empty() || fonts.faces[source].fixed_pitch { return }
+    let idx = space
+    let factor: u64 = 1000
+    while idx > 0 {
+        idx -= 1
+        let part = pieces[idx]
+        if part.is_space || part.is_break || part.normal_factor || part.math_slot > 0 || part.text.is_empty() { break }
+        let i = part.text.len()
+        while i > 0 {
+            i -= 1
+            let cp = part.text.byte(i)
+            if factor != 1000 {
+                if cp >= 'A' && cp <= 'Z' { return }
+                idx = 0
+                break
+            }
+            if i >= 2 && (cp == 0x99 || cp == 0x9d) && part.text.byte(i - 1) == 0x80 && part.text.byte(i - 2) == 0xe2 {
+                i -= 2
+                continue
+            }
+            if cp == '.' || cp == '!' || cp == '?' { factor = 3000 }
+            else if cp == ':' { factor = 2000 }
+            else if cp == ';' { factor = 1500 }
+            else if cp == ',' { factor = 1250 }
+            else if cp != ')' && cp != ']' && cp != '"' && cp != 39 { return }
+        }
+    }
+    pieces[space].space_factor = factor
+    if factor < 2000 { return }
+    let scale = if slot < fonts.runs.len() { fonts.runs[slot].scale } else { fonts.faces[source].scale }
+    let size = text_scaled_size_x100(pieces[space].font_size, scale)
+    let track = if slot < fonts.runs.len() { font_tracking_x1000(fonts.runs[slot], size * 100) / 10 } else { 0 }
+    let normal = ((fonts.faces[source].widths[32] * size + FONT_SCALE_ONE / 2) / FONT_SCALE_ONE).to_i64() + track
+    if normal > 0 { pieces[space].after_x100 = (normal.to_u64() + 1) / 3 }
+}
+
+// TeX's first baseline must clear the tallest ink in the line. A scale
+// can make it taller than topskip without changing the nominal text size.
+priv fn font_piece_ascent(fonts: FontMetrics, part: InlinePiece) -> u64 {
+    if part.is_space || part.text.is_empty() || part.math_slot > 0 { return 0 }
+    let slot = font_slot(part.font_id)
+    let source = if slot < fonts.runs.len() { fonts.runs[slot].source } else { slot }
+    if source >= fonts.faces.len() || fonts.faces[source].ink.is_empty() { return 0 }
+    let scale = if slot < fonts.runs.len() { fonts.runs[slot].scale } else { fonts.faces[source].scale }
+    if scale <= FONT_SCALE_ONE { return 0 }
+    let size = text_scaled_size_x10000(part.font_size, scale)
+    let top: u64 = 0
+    let i: u64 = 0
+    while i < part.text.len() {
+        let d = uni_decode_at(part.text, i)
+        if d.byte_len == 0 { break }
+        let idx = font_code_index(fonts.faces[source], d.codepoint)
+        if idx < fonts.faces[source].ink.len() {
+            let height = fonts.faces[source].ink[idx].ascent
+            if height > top { top = height }
+        }
+        i += d.byte_len
+    }
+    (top * size + 50000000) / 100000000
+}
+
+// A discretionary hyphen splits the input word into several candidates.
+// Until a break is taken the two adjacent glyphs still form a kern pair.
+priv fn font_join_delta(fonts: FontMetrics, pieces: Vec<InlinePiece>, i: u64) -> i64 {
+    if i == 0 || i >= pieces.len() || !pieces[i - 1].hyphen_after || fonts.faces.is_empty() { return 0 }
+    let left = pieces[i - 1]
+    let right = pieces[i]
+    if left.font_id != right.font_id || left.font_size != right.font_size || left.text.is_empty()
+            || right.text.is_empty() || (left.discretionary is .Some(_)) { return 0 }
+    let slot = font_slot(left.font_id)
+    let run = slot < fonts.runs.len()
+    let source = if run { fonts.runs[slot].source } else { slot }
+    if source >= fonts.faces.len() { return 0 }
+    let size = if run { font_run_size_x10000(fonts.runs[slot], left.font_id, left.font_size) }
+        else { text_scaled_size_x10000(left.font_size, fonts.faces[source].scale) }
+    let units: i64 = 0
+    if !run || fonts.runs[slot].kern {
+        let pos = left.text.len() - 1
+        while pos > 0 && left.text.byte(pos) >= 128 && left.text.byte(pos) < 192 { pos -= 1 }
+        let a = uni_decode_at(left.text, pos)
+        let b = uni_decode_at(right.text, 0)
+        units = font_pair_delta(fonts.faces[source], a.codepoint, b.codepoint)
+    }
+    let track = if run { font_tracking_x1000(fonts.runs[slot], size) } else { 0 }
+    let change = units * size.to_i64() + track * 10000000
+    (change + if change < 0 { -50000000 } else { 50000000 }) / 100000000
+}

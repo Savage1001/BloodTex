@@ -1,0 +1,386 @@
+\documentclass[10pt,letterpaper]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx,tikz}
+\usetikzlibrary{arrows.meta,calc,positioning}
+\pagestyle{empty}\setlength{\parindent}{0pt}
+\definecolor{ink}{HTML}{064A9B}
+\definecolor{mycmyk}{cmyk}{.71,.2,0,.18}
+\colorlet{linked}{ink!30!blue}
+\colorlet{mix}{linked!25!yellow}
+\definecolor{graymix}{gray}{.375}
+\definecolor{pale}{rgb}{.244,.856,.473}
+\begin{document}
+\colorlet{badging}{lime!35!blue}
+
+%% case anchors
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[red] (photo.south west) -- (photo.north east);
+\draw[green] (photo.north west) -- (photo.south east);
+\draw[blue] (photo.north) -- (photo.south);
+\draw[cyan] (photo.east) -- (photo.west);
+\draw[orange] (photo.center) -- ([xshift=16bp,yshift=-8bp]photo.north west);
+\end{tikzpicture}
+\newpage
+
+%% case axes
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\begin{scope}[x={(photo.south east)},y={(photo.north west)}]
+\draw[red] (0.075,0.1875) -- (.875,.9222);
+\draw[blue] (.33,.77) rectangle (.83,.13);
+\draw[green] (.56,.33) -- ++(.125,0) -- ++(0,-.143);
+\end{scope}
+\end{tikzpicture}
+\newpage
+
+%% case axisvec
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\begin{scope}[x={(120bp,20bp)},y={(60bp,89bp)}]
+\draw[red] (.125,.1875) -- (.875,.9222);
+\draw[blue] (0,1) -- (1,0);
+\draw[green] (.2,.3) -- ++(.125,0) -- ++(0,-.143);
+\end{scope}
+\end{tikzpicture}
+\newpage
+
+%% case calc
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[red] ($(photo.south west)!0.35!(photo.north east)$) -- ($(photo.north west)!0.6545!(photo.south east)$);
+\draw[green] ($(photo.south) + (1cm,3mm)$) -- ($(photo.north) - (12pt,3mm)$);
+\draw[blue] ($(photo.center)!20bp!(photo.north east)$) -- ($(photo.center)!35bp!(photo.west)$);
+\draw[cyan] ($0.75*(photo.north east)$) -- ($(photo.center) + .25*(photo.north west)$);
+\draw[orange] ($(photo.south west)!(photo.north west)!(photo.north east)$) -- (photo.center);
+\end{tikzpicture}
+\newpage
+
+%% case project
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\coordinate (A) at (18bp,23bp);
+\coordinate (B) at (194bp,120bp);
+\draw[red] (A |- B) -- (B |- A);
+\draw[green] (A -| B) -- (B -| A);
+\draw[blue] ([xshift=5mm]A) -- ([yshift=-3mm]B);
+\end{tikzpicture}
+\newpage
+
+%% case precise
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[blue] (.145,.7236) -- (5.88269,3.35689);
+\draw[red,x=0.0165cm,y=0.0142cm] (18.473,105.3457) -- (450.123,304.687);
+\draw[green] (5bp,7bp) -- (98.745bp,101.024bp);
+\end{tikzpicture}
+\newpage
+
+%% case trans
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[red,xshift=2cm,scale=.745] (0.01,.3) -- (4.76,1.931);
+\draw[green,scale=.745,xshift=2cm] (0.01,.3) -- (4.76,1.931);
+\draw[blue,shift={(24bp,18bp)},rotate=28.45] (.1,.2) -- (3.847,.785);
+\draw[orange,rotate=30,xshift=1cm] (.5,1) -- (2.6,1.63);
+\draw[cyan,shift={(2cm,2cm)},xscale=1.3,yscale=.75,rotate=16] (1,1) -- (2,2);
+\end{tikzpicture}
+\newpage
+
+%% case polar
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[red] (4,2) -- ++(15.5:1.55) -- ++(-51.87:20bp);
+\draw[blue,x=34bp,y=28bp] (2.5,1.75) -- ++(62:.85);
+\draw[green] (2,2) -- +(1,0) -- +(0,2) -- ++(2,1) -- +(0,1);
+\end{tikzpicture}
+\newpage
+
+%% case affine
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[red,cm={1.2,0.4,0.15,.8,(1.5,1.1)}] (0,0) -- (3.25,1.2);
+\draw[blue,rotate around={45.5:(3,1)}] (1,2.5) -- (4.5,.75);
+\draw[green,scale around={1.25:(2,2)}] (3.5,2.75) -- (1,.6);
+\draw[cyan,xslant=0.25,yslant=-.125] (1,2.25) -- (5.8,1.56);
+\draw[orange,xscale=-.8,xshift=-7cm] (1,1) -- (3,2);
+\end{tikzpicture}
+\newpage
+
+%% case chained-calc
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\coordinate (a) at (8bp,15bp);
+\coordinate (b) at (175bp,85bp);
+\coordinate (c) at (125bp,100bp);
+\draw[red] ($(a)!.3!(b)!.7!(c)$) -- ($(c)!15bp!90:(b)$);
+\draw[blue] ($(b)!.5!-30:(c)$) -- ($(a)!8mm!45:(c)$);
+\draw[green] ($ (b) - (a) + (4mm,0) $) -- ($ (a) + .5*(c) - (1cm,2mm) $);
+\draw[cyan] ($(a)!.4!($(b)!.1!(c)$)$) -- ($(b)!0.85!(c)$);
+\draw[orange] ($(a)!1.12!(b)$) -- ($(b)!-.25!(a)$);
+\end{tikzpicture}
+\newpage
+
+%% case order
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[red,thick] (1,2) -- (5.5,1.75);
+\fill[blue] (1,1) rectangle (2,3);
+\draw[green,thick] (1.5,1.5) -- (4,.2);
+\draw[cyan,dashed] (2.6,2.4) rectangle +(1.2,1.25);
+\draw[purple] (2.4,2.7) circle (6bp);
+\end{tikzpicture}
+\newpage
+
+%% case rotated-shapes
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[red,rotate around={35:(2,2)}] (1.5,1) rectangle (2.5,3);
+\draw[blue,xslant=.2] (1,1) rectangle (2,2);
+\draw[cyan,x={(120bp,20bp)},y={(60bp,89bp)}] (.1,.3) rectangle (.5,.75);
+\draw[green,xscale=1.2,yscale=.85,rotate=15] (3.5,1.5) ellipse (1 and .5);
+\draw[orange,rotate=25] (3.1,0) ellipse [x radius=1cm,y radius=4mm];
+\end{tikzpicture}
+\newpage
+
+%% case node
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\node[inner sep=0pt,minimum width=48bp,minimum height=18bp] (A) at (48bp,50bp) {};
+\node[anchor=north east,minimum width=36bp,minimum height=22bp] (B) at (180bp,130bp) {};
+\draw[red] (A.north west) -- (B.south east);
+\draw[green] (A.east) -- (B.west);
+\draw[blue] (A.center) -- (B.center);
+\draw[cyan] (A) -- (B);
+\end{tikzpicture}
+\newpage
+
+%% case nested
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\coordinate (A) at (1,2);
+\begin{scope}[shift={(.5,1)},scale=1.4]
+\draw[red] (A) -- ([xshift=4mm]A);
+\draw[green,xshift=4mm] (A) -- (2,0);
+\draw[blue] ($(A)!.35!(photo.north east)$) -- ($(A)+(1cm,2mm)$);
+\draw[cyan] ([xshift=1cm,yshift=.5cm]1,1) -- ([rotate=45]1,2);
+\end{scope}
+\draw[orange] (A) -- ++(.65,.65);
+\end{tikzpicture}
+\newpage
+
+%% case borders
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\node [minimum size=12bp,draw,anchor=south west,outer sep=0] (A) at (24bp,12bp) {};
+\node [minimum size=16bp,draw,anchor=north east,outer sep=0] (B) at (182bp,114bp) {};
+\draw[red] (A.north east) -- (B.south west);
+\draw[blue] (A) -- (B);
+\draw[green] (A) -| (B);
+\draw[orange] (B) |- (A);
+\end{tikzpicture}
+\newpage
+
+%% case position
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\node [minimum size=18bp,draw] (A) at (1,1) {};
+\node [minimum size=16bp,draw,right=20bp of A] (B) {};
+\node [minimum width=56bp,minimum height=28bp,draw,above right=20bp and 40bp of B] (C) {};
+\node [minimum size=18bp,draw,left=3mm of C] (D) {};
+\draw[red] (A.east) -- (B.west);
+\draw[blue] (B) -- (C);
+\draw[green] (D.south) -- (A.north);
+\end{tikzpicture}
+\newpage
+
+%% case arc
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[red] (2,1) arc (0:90:1);
+\draw[blue] (1.5,1.1) arc [start angle=15,end angle=205,radius=24bp];
+\draw[green] (3,2) arc [start angle=30,delta angle=-125,x radius=1cm,y radius=.5cm];
+\draw[cyan] (3,1) -- ++(.55,1) arc (95:240:18bp) -- ++(.78,.56);
+\draw[orange] (3,2) circle [radius=.7cm];
+\end{tikzpicture}
+\newpage
+
+%% case bends
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[red] (2,1) to[bend left] (5,2);
+\draw[blue] (1.5,1.1) to[bend right=65] (5.5,2.3);
+\draw[green] (1,3.45) to[out=-30,in=200] (5.7,3.5);
+\draw[cyan] (3,1) to [out=90,in=270,looseness=1.34] (4,3.4);
+\draw[orange] (3,2) to [out=60,in=180,distance=24bp] (5.12,1.23);
+\end{tikzpicture}
+\newpage
+
+%% case edge
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\node[draw,minimum width=24bp,minimum height=14bp] (A) at (1,1) {};
+\node[draw,minimum size=16bp,circle] (B) at (4,3) {};
+\node[draw,minimum width=33bp,minimum height=14bp] (C) at (6,.9) {};
+\path (A) edge[red] (B) edge[blue,bend left=15] (C);
+\draw[green] (B) to[bend left=30] (C);
+\draw[purple] (C) to[out=-160,in=-25] (A);
+\end{tikzpicture}
+\newpage
+
+%% case controls
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[red] (1,1) .. controls +(0,2.2) and +(0,-1) .. (6,2.5);
+\draw[blue] (1.25,2.3) .. controls +(35:14mm) and +(220:1.45) .. (6,3);
+\draw[green] (1,1.5) .. controls (2,3) and (3,.5) .. (5,2.5) .. controls +(135:1) and +(-45:1) .. (6.5,4);
+\draw[teal] (2,.5) .. controls (3,4) .. (5,1);
+\draw[cyan] (1,3.4) .. controls +(0,1.1) .. (6,3.8);
+\end{tikzpicture}
+\newpage
+
+%% case plot
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[red] plot coordinates { (1,1) (2,2) (3,1) (4,2) (5,1) };
+\draw[green] plot[smooth] coordinates { (1,2) (2.5,3) (3,2) (4,3) (5,2) };
+\draw[blue,smooth,tension=.55] plot coordinates { (1,3) (2,4) (3.75,3) (5,4) };
+\draw[purple] plot[smooth cycle] coordinates { (2,1) (2,3) (5,2) };
+\end{tikzpicture}
+\newpage
+
+%% case stroke
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[red,very thick,densely dashed] (1,1) -- (5,1);
+\draw[blue,loosely dotted,line width=1.5bp] (1,1.5) -- (5,1.5);
+\draw[green,line cap=round,line join=bevel,ultra thick] (1,2) -- (1,2.5) -- (5,2.5);
+\draw[orange,dash pattern=on 4bp off 2bp on 1bp off 2bp,dash phase=1bp] (1,3) -- (5,3);
+\draw[teal,dash dot,semithick] (1,3.5) -- (5,3.5);
+\draw[purple,dotted,line cap=rect] (1,4) -- (5,4);
+\end{tikzpicture}
+\newpage
+
+%% case diagonal-positions
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\node[draw,minimum width=32bp,minimum height=16bp] (A) at (2,2) {};
+\node[draw,circle,minimum size=16bp,above right=20bp of A] (B) {};
+\node[draw,minimum size=12bp,right=of B] (C) {};
+\node[draw,minimum width=45bp,minimum height=19bp,below=of C] (D) {};
+\draw[red] (A.north east) -- (B.south west);
+\draw[blue] (B) -- (C) -- (D);
+\draw[green] (A.east) -- (D.west);
+\end{tikzpicture}
+\newpage
+
+%% case scope-styles
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\begin{scope}[vertex/.style={minimum width=24bp,minimum height=12bp,draw=blue},node distance=16bp and 30bp]
+\node[vertex] (A) at (1,1) {};
+\node[vertex,above right=of A] (B) {};
+\node[vertex,right=of B] (C) {};
+\draw[red] (A) -- (B);
+\draw[green] (B) -- (C);
+\end{scope}
+\end{tikzpicture}
+\newpage
+
+%% case chain
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[blue] (1,1) -- ++(1,.5) coordinate (A) -- ++(.5,.25) coordinate (B);
+\draw[red] (A) -- ++(1,1) -- +(1.1,.2) -- ++(2,1) -- +(1.2,0);
+\draw[green] (B) -- ($(A)!1.5!(B)$);
+\draw[orange] (2,2) -- (3,2) -- ++(-.5,-.75) -- cycle;
+\end{tikzpicture}
+\newpage
+
+%% case text-nodes
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\node[draw,inner sep=2pt] (A) at (1,2) {Start};
+\node[draw,inner sep=2pt,right=16bp of A] (B) {Process};
+\node[draw,inner sep=2pt,right=16bp of B] (C) {End};
+\draw[red] (A) -- (B);
+\draw[blue] (B) -- (C);
+\draw[cyan] (A.north east) -- (C.north west);
+\end{tikzpicture}
+\newpage
+
+%% case colors
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[red] (2bp,4bp) -- (192bp,4bp);
+\draw[green] (2bp,10bp) -- (192bp,10bp);
+\draw[blue] (2bp,16bp) -- (192bp,16bp);
+\draw[cyan] (2bp,22bp) -- (192bp,22bp);
+\draw[magenta] (2bp,28bp) -- (192bp,28bp);
+\draw[yellow] (2bp,34bp) -- (192bp,34bp);
+\draw[black] (2bp,40bp) -- (192bp,40bp);
+\draw[gray] (2bp,46bp) -- (192bp,46bp);
+\draw[darkgray] (2bp,52bp) -- (192bp,52bp);
+\draw[lightgray] (2bp,58bp) -- (192bp,58bp);
+\draw[orange] (2bp,64bp) -- (192bp,64bp);
+\draw[purple] (2bp,70bp) -- (192bp,70bp);
+\draw[brown] (2bp,76bp) -- (192bp,76bp);
+\draw[violet] (2bp,82bp) -- (192bp,82bp);
+\draw[olive] (2bp,88bp) -- (192bp,88bp);
+\draw[teal] (2bp,94bp) -- (192bp,94bp);
+\draw[pink] (2bp,100bp) -- (192bp,100bp);
+\draw[lime] (2bp,106bp) -- (192bp,106bp);
+\draw[white] (2bp,112bp) -- (192bp,112bp);
+\draw[red!20!blue] (2bp,118bp) -- (192bp,118bp);
+\draw[red!20!blue!50!green] (2bp,124bp) -- (192bp,124bp);
+\draw[cyan!25!yellow] (2bp,130bp) -- (192bp,130bp);
+\draw[red!30] (2bp,136bp) -- (192bp,136bp);
+\end{tikzpicture}
+\newpage
+
+%% case palette
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[ink] (2bp,4bp) -- (192bp,4bp);
+\draw[ink!60!white] (2bp,10bp) -- (192bp,10bp);
+\draw[linked] (2bp,16bp) -- (192bp,16bp);
+\draw[mix] (2bp,22bp) -- (192bp,22bp);
+\draw[graymix] (2bp,28bp) -- (192bp,28bp);
+\draw[mycmyk] (2bp,34bp) -- (192bp,34bp);
+\draw[mycmyk!30!cyan] (2bp,40bp) -- (192bp,40bp);
+\draw[red!24.75!blue] (2bp,46bp) -- (192bp,46bp);
+\draw[blue!50!red!30] (2bp,52bp) -- (192bp,52bp);
+\draw[blue!60!yellow] (2bp,58bp) -- (192bp,58bp);
+\draw[black!45!red] (2bp,64bp) -- (192bp,64bp);
+\draw[cyan!45!red] (2bp,70bp) -- (192bp,70bp);
+\draw[blue!75!gray] (2bp,76bp) -- (192bp,76bp);
+\draw[cyan!40!black] (2bp,82bp) -- (192bp,82bp);
+\draw[pale] (2bp,88bp) -- (192bp,88bp);
+\draw[badging] (2bp,94bp) -- (192bp,94bp);
+\end{tikzpicture}
+\newpage
+
+%% case strokes
+\begin{tikzpicture}
+\node[anchor=south west,inner sep=0pt] (photo) at (0,0) {\includegraphics[width=240bp,height=144bp]{tile.png}};
+\draw[dashed] (2bp,4bp) -- (192bp,4bp);
+\draw[densely dashed] (2bp,10bp) -- (192bp,10bp);
+\draw[loosely dashed] (2bp,16bp) -- (192bp,16bp);
+\draw[dotted] (2bp,22bp) -- (192bp,22bp);
+\draw[densely dotted] (2bp,28bp) -- (192bp,28bp);
+\draw[loosely dotted] (2bp,34bp) -- (192bp,34bp);
+\draw[dash dot] (2bp,40bp) -- (192bp,40bp);
+\draw[densely dash dot] (2bp,46bp) -- (192bp,46bp);
+\draw[loosely dash dot] (2bp,52bp) -- (192bp,52bp);
+\draw[dash dot dot] (2bp,58bp) -- (192bp,58bp);
+\draw[densely dash dot dot] (2bp,64bp) -- (192bp,64bp);
+\draw[loosely dash dot dot] (2bp,70bp) -- (192bp,70bp);
+\draw[thick,dash dot] (2bp,76bp) -- (192bp,76bp);
+\draw[very thick,dotted] (2bp,82bp) -- (192bp,82bp);
+\draw[dash pattern=on 3.9pt off 1.5pt,dash phase=-.3pt] (2bp,88bp) -- (192bp,88bp);
+\draw[line width=.5mm,loosely dash dot] (2bp,94bp) -- (192bp,94bp);
+\draw[line width=.8pt,dotted] (2bp,100bp) -- (192bp,100bp);
+\draw[dashed,solid] (2bp,106bp) -- (192bp,106bp);
+\draw[line cap=round,line join=round,semithick] (2bp,112bp) -- (192bp,112bp);
+\end{tikzpicture}
+\end{document}

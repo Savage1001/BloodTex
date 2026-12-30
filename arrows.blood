@@ -1,0 +1,298 @@
+namespace bloodtex
+
+// A tip is described in a local coordinate frame measured backwards
+// from its end along the shaft tangent. All dimensions use 1/100 bp.
+@derive(Copy)
+priv struct ArrowFrame {
+    origin: PlotPoint,
+    ux: i64,
+    uy: i64,
+    length: i64 = 0,
+    reversed: bool = false,
+}
+
+priv fn ArrowFrame.at(f: ArrowFrame, x: i64, y: i64) -> PlotPoint {
+    let along = if f.reversed { f.length - x } else { x }
+    PlotPoint {
+        x: f.origin.x + (along * f.ux - y * f.uy) / 10000,
+        y: f.origin.y + (along * f.uy + y * f.ux) / 10000,
+    }
+}
+
+priv fn arrow_magnitude(x: i64, y: i64) -> i64 {
+    layout_isqrt_u64((x * x + y * y).to_u64()).to_i64()
+}
+
+priv fn arrow_unwrap(raw: str) -> str {
+    let value = cli_trim_reference(raw)
+    if value.len() >= 2 && value.starts_with("{") && value.ends_with("}") {
+        let (ok, inner, end) = cli_read_braced(value, 0)
+        if ok && end == value.len() { return cli_trim_reference(inner) }
+    }
+    value
+}
+
+priv fn arrow_spec(raw: str) -> (str, str) {
+    let tip = arrow_unwrap(raw)
+    let i: u64 = 0
+    while i < tip.len() && tip.byte(i) != '[' { i += 1 }
+    let (_, opts, _) = cli_read_opt_bracket(tip, i)
+    (cli_trim_reference(tip[0..i]), opts)
+}
+
+priv fn arrow_supported(raw: str) -> bool {
+    let (s, _) = arrow_spec(raw)
+    s == "" || s == "<" || s == ">" || s == "|" || s == "o" || s == "*"
+        || s == "Stealth" || s == "stealth" || s == "Stealth'" || s == "Latex" || s == "latex"
+        || s == "Triangle" || s == "Circle" || s == "Bar" || s == "Straight Barb"
+        || s == "Computer Modern Rightarrow" || s == "Diamond" || s == "Square" || s == "Kite"
+}
+
+priv fn arrow_tips(opts: str) -> (str, str) {
+    let start = ""
+    let end = ""
+    let default_tip = "Computer Modern Rightarrow"
+    for opt in plot_split(opts, ',') {
+        let (key, val) = plot_key(opt)
+        if key == ">" && arrow_supported(val) { default_tip = val; continue }
+        if !opt.contains("-") { continue }
+        let pair = if key == "arrows" { arrow_unwrap(opt[key.len() + 1..opt.len()]) } else { arrow_unwrap(opt) }
+        let depth: u64 = 0
+        for i in 0..pair.len() {
+            let b = pair.byte(i)
+            if b == '{' || b == '[' { depth += 1 }
+            else if b == '}' || b == ']' { if depth > 0 { depth -= 1 } }
+            else if b == '-' && depth == 0 {
+                let left = arrow_unwrap(pair[0..i])
+                let right = arrow_unwrap(pair[i + 1..pair.len()])
+                if arrow_supported(left) && arrow_supported(right) {
+                    start = left
+                    end = right
+                }
+                break
+            }
+        }
+    }
+    if start == "<" { start = default_tip.clone() }
+    if end == ">" { end = default_tip.clone() }
+    (start, end)
+}
+
+priv fn arrow_dimension(opts: str, key: str, fallback: i64) -> i64 {
+    let raw = plot_option(opts, key)
+    if raw.is_empty() { return fallback }
+    let (ok, v) = plot_dimension(raw, 100)
+    if ok && v >= -100000 && v <= 100000 { v } else { fallback }
+}
+
+priv fn arrow_path(stem: PageVector, start: PlotPoint, width: i64, closed: bool) -> PageVector {
+    PageVector {
+        page: stem.page, kind: 3, closed, x1_x100: shift_coord(0, start.x), y1_x100: shift_coord(0, start.y),
+        x2_x100: 0, y2_x100: 0, is_stroke: true, line_width_x100: width.to_u64(),
+        line_width_sp: if width.to_u64() == stem.line_width_x100 { stem.line_width_sp } else { 0 },
+        r: stem.r, g: stem.g, b: stem.b, color_model: stem.color_model, k: stem.k,
+    }
+}
+
+priv fn arrow_line(mut shape: PageVector, end: PlotPoint) {
+    shape.path.push(PlotSegment { end })
+}
+
+priv fn arrow_cubic(mut shape: PageVector, first: PlotPoint, second: PlotPoint, end: PlotPoint) {
+    shape.path.push(PlotSegment { curve: true, first, second, end })
+}
+
+// Offset the sharp outer outline by half the pen width. Intersecting the
+// parallel edges makes the pointed join end at the requested coordinate.
+priv fn arrow_polygon(f: ArrowFrame, stem: PageVector, tip: str, inset: i64, radius: i64,
+                      pen: i64, mut heads: Vec<PageVector>, open: bool) -> i64 {
+    let length = f.length
+    let half = pen / 2
+    let hyp = arrow_magnitude(length, radius)
+    let back_hyp = arrow_magnitude(inset, radius)
+    let front = half * hyp / radius
+    let back = length - half * (inset * hyp + length * back_hyp) / (radius * (length - inset))
+    let side = (back * radius - half * hyp) / length
+    let notch = length - inset - half * back_hyp / radius
+    let shape = arrow_path(stem, f.at(front, 0), pen, true)
+    let shorten = notch + pen / 4
+    if tip == "Latex" || tip == "latex" {
+        let point = half * arrow_magnitude(3 * length, 2 * radius) / (2 * radius)
+        let tail = length - half
+        let ratio = 14 * radius * 1000 / (9 * length)
+        let y = radius - half * (arrow_magnitude(1000, ratio) + ratio) / 1000
+        let dx = tail - point
+        shape = arrow_path(stem, f.at(point, 0), pen, true)
+        let a = point + dx * 12 / 100
+        let b = point + dx * 66 / 100
+        arrow_cubic(mut shape, f.at(a, y * 8 / 100), f.at(b, y * 52 / 100), f.at(tail, y))
+        arrow_line(mut shape, f.at(tail, -y))
+        arrow_cubic(mut shape, f.at(b, -y * 52 / 100), f.at(a, -y * 8 / 100), f.at(point, 0))
+        shorten = tail
+    } else if tip == "Square" || tip == "Diamond" || tip == "Kite" {
+        let y = radius - half
+        if tip == "Square" {
+            shape = arrow_path(stem, f.at(half, -y), pen, true)
+            arrow_line(mut shape, f.at(half, y))
+            arrow_line(mut shape, f.at(length - half, y))
+            arrow_line(mut shape, f.at(length - half, -y))
+        } else {
+            let side_x = if tip == "Kite" { length * 3 / 4 } else { length / 2 }
+            arrow_line(mut shape, f.at(side_x, y))
+            arrow_line(mut shape, f.at(length - front, 0))
+            arrow_line(mut shape, f.at(side_x, -y))
+        }
+        shorten = length - half
+    } else {
+        arrow_line(mut shape, f.at(back, side))
+        arrow_line(mut shape, f.at(notch, 0))
+        arrow_line(mut shape, f.at(back, -side))
+        if f.reversed { shorten = length - front - pen / 4 }
+    }
+    if !open {
+        let fill = shape.clone()
+        fill.is_stroke = false
+        heads.push(fill)
+    }
+    heads.push(shape)
+    shorten
+}
+
+priv fn arrow_head(mut heads: Vec<PageVector>, stem: PageVector, spec: str,
+        endpoint: PlotPoint, toward: PlotPoint, extra: i64) -> PlotPoint {
+    let dx = toward.x - endpoint.x
+    let dy = toward.y - endpoint.y
+    if dx > 1000000000 || dx < -1000000000 || dy > 1000000000 || dy < -1000000000 { return endpoint }
+    let distance = arrow_magnitude(dx, dy)
+    if distance == 0 { return endpoint }
+    let basis = ArrowFrame { origin: endpoint, ux: dx * 10000 / distance, uy: dy * 10000 / distance }
+    if spec.is_empty() { return basis.at(extra, 0) }
+    let (tip, options) = arrow_spec(spec)
+    let lw = stem.line_width_x100.to_i64()
+    let length = 299 + lw * 45 / 10
+    let circle = tip == "Circle" || tip == "o" || tip == "*"
+    if circle { length = 239 + lw * 319 / 100 }
+    if tip == "Triangle" { length = 269 + lw * 36 / 10 }
+    let pen = arrow_dimension(options, "line width", lw)
+    let scale = arrow_dimension(options, "scale", 100)
+    if scale <= 0 || scale > 10000 || pen <= 0 { return endpoint }
+    length = arrow_dimension(options, "length", length)
+    let width = arrow_dimension(options, "width", if circle { length } else if tip == "Triangle" { length * 1155 / 1000 } else { length * 3 / 4 })
+    let inset = arrow_dimension(options, "inset", if tip == "Triangle" { 0 } else { length * 325 / 1000 })
+    length = length * scale / 100
+    width = width * scale / 100
+    inset = inset * scale / 100
+    if length <= 0 || width < 2 || length > 100000 || width > 100000 { return endpoint }
+    if inset < 0 || inset >= length { inset = 0 }
+    let radius = width / 2
+    let open = options.contains("open") || options.contains("fill=none") || tip == "o"
+    let f = basis
+    f.length = length
+    f.origin = basis.at(extra, 0)
+    f.reversed = options.contains("reversed")
+    let shorten = length
+    if tip == "Computer Modern Rightarrow" {
+        let reach = 90 + pen * 2
+        let y = 111 + pen * 5 / 2
+        let shape = arrow_path(stem, f.at(reach + pen / 2, y), pen, false)
+        arrow_cubic(mut shape, f.at(reach * 9 / 10, y / 2), f.at(reach / 2, y / 6), f.at(pen / 2, 0))
+        arrow_cubic(mut shape, f.at(reach / 2, -y / 6), f.at(reach * 9 / 10, -y / 2), f.at(reach + pen / 2, -y))
+        heads.push(shape)
+        shorten = pen
+    } else if tip == "Bar" || tip == "|" {
+        let shape = arrow_path(stem, f.at(pen / 2, radius), pen, false)
+        arrow_line(mut shape, f.at(pen / 2, -radius))
+        heads.push(shape)
+        shorten = pen * 3 / 4
+    } else if tip == "Straight Barb" {
+        let front = pen * arrow_magnitude(length, radius) / (2 * radius)
+        let shape = arrow_path(stem, f.at(front + length, radius), pen, false)
+        arrow_line(mut shape, f.at(front, 0))
+        arrow_line(mut shape, f.at(front + length, -radius))
+        heads.push(shape)
+        shorten = front + pen / 2
+    } else if circle {
+        if pen >= length || pen >= width { pen = 1 }
+        let center = f.at(length / 2, 0)
+        let shape = arrow_path(stem, center, pen, true)
+        shape.kind = 1
+        shape.x2_x100 = ((length - pen) / 2).to_u64()
+        shape.y2_x100 = ((width - pen) / 2).to_u64()
+        if !open {
+            let fill = shape.clone()
+            fill.is_stroke = false
+            heads.push(fill)
+        }
+        heads.push(shape)
+        shorten = length - pen / 2
+    } else {
+        let cap = (length - inset) / 4
+        if cap > 0 && pen > cap { pen = cap }
+        shorten = arrow_polygon(f, stem, tip, inset, radius, pen, mut heads, open)
+    }
+    let trim = if shorten + extra < distance { shorten + extra } else { distance }
+    basis.at(trim, 0)
+}
+
+pub fn tikz_finish_stroke(mut vectors: Vec<PageVector>, move stem: PageVector, options: str) {
+    if stem.closed || !stem.is_stroke || (!options.contains("-") && !options.contains("shorten")) {
+        vectors.push(move stem)
+        return
+    }
+    let (start, end) = arrow_tips(options)
+    let initial = PlotPoint { x: stem.x1_x100.to_i64(), y: stem.y1_x100.to_i64() }
+    let final = PlotPoint { x: stem.x2_x100.to_i64(), y: stem.y2_x100.to_i64() }
+    let after = final
+    let before = initial
+    let count = stem.path.len()
+    if count > 0 {
+        let first = stem.path[0]
+        let last = stem.path[count - 1]
+        after = if first.curve && (first.first.x != initial.x || first.first.y != initial.y) { first.first } else { first.end }
+        if last.curve && (last.second.x != final.x || last.second.y != final.y) { before = last.second }
+        else if count > 1 { before = stem.path[count - 2].end }
+    }
+    let heads: Vec<PageVector> = []
+    let a = arrow_head(mut heads, stem, start, initial, after, arrow_dimension(options, "shorten <", 0))
+    let b = arrow_head(mut heads, stem, end, final, before, arrow_dimension(options, "shorten >", 0))
+    stem.x1_x100 = shift_coord(0, a.x)
+    stem.y1_x100 = shift_coord(0, a.y)
+    stem.x2_x100 = shift_coord(0, b.x)
+    stem.y2_x100 = shift_coord(0, b.y)
+    if count > 0 { stem.path[count - 1].end = b }
+    vectors.push(move stem)
+    for shape in heads { vectors.push(shape.clone()) }
+}
+
+
+test "arrows.meta keeps braced tip options separate and resolves the default" {
+    let (a, b) = arrow_tips("blue,{Stealth[length=3mm,width=2mm]}-{Latex[open]}")
+    assert a == "Stealth[length=3mm,width=2mm]" && b == "Latex[open]"
+    let (c, d) = arrow_tips("<->,>={Stealth[scale=1.5]},xshift=-3mm")
+    assert c == "Stealth[scale=1.5]" && d == c
+    let (e, f) = arrow_tips("arrows={-Triangle},shorten >=2pt")
+    assert e == "" && f == "Triangle"
+}
+
+test "arrows.meta trims the shaft and fills only closed tips" {
+    let tex = "\\begin{document}\\begin{tikzpicture}\\draw[thick,{Latex[open]}-{Stealth[length=3mm]}](0,0)--(4,0);\\end{tikzpicture}\\end{document}"
+    let doc = layout_blocks(tex, parse(tex)?)
+    assert doc.vectors.len() == 4
+    let shaft = doc.vectors[0]
+    assert shaft.is_stroke && shaft.kind == 0
+    assert shaft.x2_x100 - shaft.x1_x100 < 10800
+    assert doc.vectors[1].is_stroke && doc.vectors[1].path[0].curve
+    assert !doc.vectors[2].is_stroke && doc.vectors[3].is_stroke
+    assert doc.vectors[2].closed && doc.vectors[2].path.len() == 3
+}
+
+test "arrows.meta ignores coincident points and rejects oversized coordinates" {
+    let (ok, _, _) = layout_parse_signed_x100("999999999999999999999999999999.0001", 0)
+    assert !ok
+    let heads: Vec<PageVector> = []
+    let stem = PageVector { page: 0, kind: 0, x1_x100: 50, y1_x100: 200, x2_x100: 50, y2_x100: 200,
+        is_stroke: true, line_width_x100: 40, line_width_sp: 0, r: 0, g: 0, b: 0, color_model: 0, k: 0 }
+    tikz_finish_stroke(mut heads, move stem, "->")
+    assert heads.len() == 1 && heads[0].x1_x100 == 50
+}
+

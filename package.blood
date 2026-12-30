@@ -1,6 +1,6 @@
 Package {
     name: "bloodtex"
     entry: "bloodtex.main"
-    caps: [.Fs, .Env, .Stdio]
-    toolchain: "0.0.23"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler]
+    toolchain: "0.0.26"
 }

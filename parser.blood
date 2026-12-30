@@ -144,7 +144,7 @@ pub fn parse_with_count(tex: str) -> ParseOutput fails { ParseError } {
                         column = 1
                         i = j
                     } else {
-                        let width: u64 = if next < 0x80 { 1 } else { utf8_char_len_bytes(src, j, n) }
+                        let width: u64 = if next < 0x80 { 1 } else { uni_utf8_len_bytes(src, j) }
                         j += width
                         tok_len = j - tok_start
                         column += 2
@@ -409,7 +409,7 @@ pub fn parse_with_count(tex: str) -> ParseOutput fails { ParseError } {
             }
             para_all_ws = false
             while i < n && src[i] >= 0x80 {
-                let width = utf8_char_len_bytes(src, i, n)
+                let width = uni_utf8_len_bytes(src, i)
                 i += width
                 token_count += 1
                 column += 1
@@ -538,4 +538,18 @@ test "reject crossed braces and math" {
     assert expect_parse_error(r"$$\text{x", 1, 8)
     assert expect_parse_error(r"{$x", 1, 2)
     assert expect_parse_error(r"${x", 1, 2)
+}
+
+test "direct scan tracks token counts and paragraph spans around comments and escapes" {
+    for tex in ["", "\r\n", "xé\\%𐀀%β\r\n{word}", r"$a$$b$",
+        "   \ta string with enough bytes to exercise a full vector in a text run% end",
+        "x\\\r\n\\section{Nested {title}}", "\\text{词}", r"\(\frac{x_1}{2}\)"] {
+        let parsed = parse_with_count(tex)?
+        assert parsed.token_count == scan(tex).len()
+    }
+    let tex = "alpha% skipped\nbeta\\% tail"
+    let blocks = parse(tex)?
+    assert blocks.len() == 3
+    assert blocks[0].start == 0 && blocks[0].len == 19
+    assert blocks[1].line == 2 && blocks[1].kind == BLOCK_COMMAND
 }

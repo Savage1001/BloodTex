@@ -1,0 +1,100 @@
+namespace bloodtex
+
+// Optional stored ZIP at EOF, produced by tests/package_portable.py.
+// There are no extracted files. The input document cannot choose an
+// executable, an entry, an offset, or a path for a font program.
+pub fn portable_map() -> std.ReadMap needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.arg0_bytes() is .Some(arg) {
+        let path = std.path.OsPath.from_owned_bytes(move arg)
+        return try {
+            std.sys.Fs.mmap_ro_os(path)?
+        } catch {
+            std.sys.IoError { .. } => std.ReadMap.empty(),
+        }
+    }
+    std.ReadMap.empty()
+}
+
+pub fn portable_close(move archive: std.ReadMap) -> bool {
+    try { std.ReadMap.close(move archive)?; true } catch { std.os.Errno { .. } => false, }
+}
+
+// Accept only single-volume, uncompressed ZIP32 records with no comment,
+// encryption, data descriptor, or extra fields. Reject corrupt offsets,
+// mismatched headers and invalid CRCs before parsing any PFB data.
+pub fn portable_entry(data: [u8], name: str) -> (u64, u64) {
+    if data.len() < 22 || name.is_empty() || name.len() > 64 { return (0, 0) }
+    let end = data.len() - 22
+    if std.bytes.load_u32_le(data, end) != 0x06054b50
+        || std.bytes.load_u32_le(data, end + 4) != 0
+        || std.bytes.load_u16_le(data, end + 20) != 0 { return (0, 0) }
+    let count = std.bytes.load_u16_le(data, end + 10).to_u64()
+    let span = std.bytes.load_u32_le(data, end + 12).to_u64()
+    let start = std.bytes.load_u32_le(data, end + 16).to_u64()
+    if count == 0 || count > 256 || count != std.bytes.load_u16_le(data, end + 8).to_u64()
+        || start + span != end || span > 32768 { return (0, 0) }
+    let at = start
+    for _ in 0..count {
+        if at + 46 > end || std.bytes.load_u32_le(data, at) != 0x02014b50 { return (0, 0) }
+        let n = std.bytes.load_u16_le(data, at + 28).to_u64()
+        let next = at + 46 + n
+        if n == 0 || n > 64 || next > end || std.bytes.load_u32_le(data, at + 30) != 0
+            || std.bytes.load_u32_le(data, at + 8) != 0 { return (0, 0) }
+        if n == name.len() && std.bytes.eq(data[at + 46..next], std.bytes.of_str(name)) {
+            let entry = std.bytes.load_u32_le(data, at + 42).to_u64()
+            let len = std.bytes.load_u32_le(data, at + 20).to_u64()
+            let first = entry + 30 + n
+            if len == 0 || len > 1048576 || first + len > start
+                || std.bytes.load_u32_le(data, entry) != 0x04034b50
+                || std.bytes.load_u32_le(data, entry + 6) != 0
+                || std.bytes.load_u32_le(data, entry + 26).to_u64() != n
+                || len != std.bytes.load_u32_le(data, at + 24).to_u64()
+                || !std.bytes.eq(data[entry + 14..entry + 26], data[at + 16..at + 28])
+                || !std.bytes.eq(data[entry + 30..first], std.bytes.of_str(name))
+                || std.hash.crc32(data[first..first + len]) != std.bytes.load_u32_le(data, at + 16) {
+                return (0, 0)
+            }
+            return (first, len)
+        }
+        at = next
+    }
+    (0, 0)
+}
+
+pub fn portable_font(archive: std.ReadMap, id: u64, name: str, filename: str, desc: str) -> Option<PdfType1Font> {
+    let data = archive.view_of()
+    let (offset, size) = portable_entry(data, filename)
+    if size == 0 { return .None }
+    type1_read_pfb(data[offset..offset + size], id, name, desc)
+}
+
+pub fn portable_license() -> str needs { std.sys.Env, std.sys.Fs } {
+    let archive = portable_map()
+    let data = archive.view_of()
+    let (offset, size) = portable_entry(data, "OFL.txt")
+    let text = try {
+        std.bytes.to_str(data[offset..offset + size])?
+    } catch { std.Malformed { .. } => "Malformed bundled license text.\n", }
+    if !portable_close(move archive) { return "Unable to close the font archive.\n" }
+    text
+}
+
+test "portable archive ignores ordinary executables and truncated ZIP directories" {
+    let empty: Vec<u8> = []
+    let (_, none) = portable_entry(empty.view_of(), "cmr10.pfb")
+    assert none == 0
+    let eocd: Vec<u8> = [80, 75, 5, 6, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let (_, bad) = portable_entry(eocd.view_of(), "cmr10.pfb")
+    assert bad == 0
+}
+
+
+// Editor bundles are used by frontends whose CLI adapter supplies only
+// input and output paths. An explicit CLI flag always takes precedence.
+pub fn portable_synctex() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let archive = portable_map()
+    let data = archive.view_of()
+    let (offset, size) = portable_entry(data, "SyncTeX")
+    let enabled = size == 1 && data[offset] == '1'
+    portable_close(move archive) && enabled
+}

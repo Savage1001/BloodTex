@@ -1,0 +1,516 @@
+namespace bloodtex
+
+// Keep the source of each cell until it has been typeset. In particular,
+// neither '$' nor & inside a group is a text glyph or alignment boundary.
+pub const TABLE_BODY: u64 = 0
+pub const TABLE_FIRST_HEAD: u64 = 1
+pub const TABLE_HEAD: u64 = 2
+pub const TABLE_FOOT: u64 = 3
+pub const TABLE_LAST_FOOT: u64 = 4
+priv const TABLE_MAX_COLUMNS: u64 = 512
+
+pub struct TableColumn {
+    pub align: u64 = 0,   // justified, center, right, ragged right
+    pub position: u64 = 0, // p, m, b
+    pub fixed: bool = false,
+    pub flexible: bool = false,
+    pub width: u64 = 0,
+    pub left: u64 = 598,
+    pub right: u64 = 598,
+    pub bars: u64 = 0,
+    pub before: str = "",
+    pub after: str = "",
+}
+
+pub struct TableFormat {
+    pub columns: Vec<TableColumn> = [],
+    pub width: u64 = 0,
+    pub target: u64 = 0,
+    pub padding: u64 = 598,
+    pub right_bars: u64 = 0,
+    pub spread: bool = false,
+    pub longtable: bool = false,
+    pub align: u64 = 0,
+}
+
+pub struct TableCell {
+    pub text: str,
+    pub column: u64,
+    pub span: u64 = 1,
+    pub row_span: u64 = 1,
+    pub override: bool = false,
+    pub format: TableColumn = TableColumn {},
+    pub right_bars: u64 = 0,
+}
+
+@derive(Copy)
+pub struct TableBar {
+    pub first: u64 = 0,
+    pub last: u64 = 0,
+    pub weight: u64 = 40,
+    pub trim_left: u64 = 0,
+    pub trim_right: u64 = 0,
+    pub above: u64 = 0,
+    pub below: u64 = 0,
+    pub same_line: bool = false,
+}
+
+pub struct TableRow {
+    pub content: u64 = 0,
+    pub cells: Vec<TableCell> = [],
+    pub bars: Vec<TableBar> = [],
+    pub start: u64,
+    pub end: u64 = 0,
+    pub caption: bool = false,
+    pub part: u64 = TABLE_BODY,
+    pub no_break: bool = false,
+    pub break_before: bool = false,
+    pub extra: i64 = 0,
+}
+
+pub struct TableSource {
+    pub format: TableFormat,
+    pub rows: Vec<TableRow> = [],
+    pub first_head: bool = false,
+    pub last_foot: bool = false,
+}
+
+priv fn table_alignment(kind: u8, prefix: str) -> u64 {
+    if prefix.contains("\\centering") { return 1 }
+    if prefix.contains("\\raggedleft") { return 2 }
+    if prefix.contains("\\raggedright") || prefix.contains("\\RaggedRight") { return 3 }
+    if kind == 'c' || kind == 'S' { 1 } else if kind == 'r' { 2 } else { 0 }
+}
+
+priv fn table_column_spec(mut spec: TableFormat, raw: str, depth: u64) {
+    if depth > 12 { return }
+    let prefix = ""
+    let pad = spec.padding
+    let pending_bars: u64 = spec.right_bars
+    let i: u64 = 0
+    while i < raw.len() && spec.columns.len() < TABLE_MAX_COLUMNS {
+        i = cli_skip_ws_comments(raw, i)
+        if i == raw.len() { break }
+        let b = raw.byte(i)
+        if b >= 128 {
+            let step = uni_utf8_len(raw, i)
+            i += if step > 0 { step } else { 1 }
+            continue
+        }
+        i += 1
+        if b == '|' {
+            if pending_bars < 8 { pending_bars += 1 }
+        } else if b == '@' || b == '!' || b == '>' || b == '<' {
+            let (ok, material, next) = cli_read_braced(raw, i)
+            if !ok { continue }
+            i = next
+            if b == '>' { prefix.push(material) }
+            else if b == '<' {
+                if !spec.columns.is_empty() {
+                    let last = spec.columns.len() - 1
+                    spec.columns[last].after.push(material)
+                }
+            } else {
+                if b == '@' {
+                    pad = 0
+                    if !spec.columns.is_empty() {
+                        let last = spec.columns.len() - 1
+                        spec.columns[last].right = 0
+                    }
+                }
+                if material.contains("\\extracolsep") { spec.spread = true }
+                if material.starts_with("\\hspace") {
+                    let (ok_space, space, _) = cli_read_braced(material, 7)
+                    if ok_space { pad += graphic_length(space, spec.width) }
+                }
+            }
+        } else if b == '*' {
+            let (ok, count, j) = cli_read_braced(raw, i)
+            let (parsed, inner, k) = cli_read_braced(raw, j)
+            if !ok || !parsed { continue }
+            i = k
+            let n = tab_parse_u64(count)
+            if n == 0 || n > TABLE_MAX_COLUMNS { continue }
+            spec.right_bars = pending_bars
+            for rep in 0..n {
+                let index = spec.columns.len()
+                table_column_spec(mut spec, inner, depth + 1)
+                if spec.columns.len() == index { break }
+                if rep == 0 && pad != spec.padding { spec.columns[index].left = pad }
+                if spec.columns.len() >= TABLE_MAX_COLUMNS { break }
+            }
+            pending_bars = spec.right_bars
+            pad = spec.padding
+        } else if b == 'l' || b == 'c' || b == 'r' || b == 'p' || b == 'm' || b == 'b' || b == 'X' || b == 'S' {
+            let width: u64 = 0
+            if b == 'p' || b == 'm' || b == 'b' {
+                let (ok, dim, next) = cli_read_braced(raw, i)
+                if ok {
+                    width = graphic_length(dim, spec.width)
+                    i = next
+                }
+            } else if b == 'S' {
+                let (ok, _, next) = cli_read_opt_bracket(raw, i)
+                if ok { i = next }
+            }
+            spec.columns.push(TableColumn {
+                align: table_alignment(b, prefix),
+                position: if b == 'm' { 1 } else if b == 'b' { 2 } else { 0 },
+                fixed: width > 0, flexible: b == 'X', width, bars: pending_bars,
+                left: pad, right: spec.padding, before: prefix.clone(),
+            })
+            pad = spec.padding
+            prefix = ""
+            pending_bars = 0
+        }
+    }
+    spec.right_bars = pending_bars
+}
+
+pub fn table_spec(raw: str, width: u64, padding: u64) -> TableFormat {
+    let spec = TableFormat { width, padding }
+    // Simple tabulars use the environment parser, including its bar counts.
+    let plain = raw.len() <= TABLE_MAX_COLUMNS
+    for b in std.bytes.of_str(raw) {
+        if b != 'l' && b != 'c' && b != 'r' && b != '|' && !uni_is_ascii_ws(b) { plain = false; break }
+    }
+    if plain {
+        let basic: Vec<EnvTabularCol> = try { env_parse_tabular_colspec(raw)? } catch { EnvError { .. } => [], }
+        if !basic.is_empty() {
+            for col in basic {
+                spec.columns.push(TableColumn {
+                    align: table_alignment(col.align, ""), left: padding, right: padding, bars: col.left_bars,
+                })
+            }
+            spec.right_bars = basic[basic.len() - 1].right_bars
+            return spec
+        }
+    }
+    table_column_spec(mut spec, raw, 0)
+    spec
+}
+
+priv fn table_move_option(tex: str, index: u64) -> u64 {
+    let (ok, _, after) = cli_read_opt_bracket(tex, index)
+    if ok { after } else { index }
+}
+
+priv fn table_cell(raw: str, at: u64, format: TableFormat) -> TableCell {
+    let text = cli_trim_reference(raw)
+    let cell = TableCell { text: "", column: at }
+    if at < format.columns.len() { cell.format = format.columns[at].clone() }
+    if text.starts_with("\\multicolumn") {
+        let (ok_n, count, a) = cli_read_braced(text, 12)
+        let (ok_c, key, b) = cli_read_braced(text, a)
+        let (ok_t, content, _) = cli_read_braced(text, b)
+        if ok_n && ok_c && ok_t {
+            let span = tab_parse_u64(count)
+            if span > 0 && span <= TABLE_MAX_COLUMNS { cell.span = span }
+            let spec = table_spec(key, format.width, format.padding)
+            if !spec.columns.is_empty() {
+                cell.override = true
+                cell.format = spec.columns[0].clone()
+                cell.right_bars = spec.right_bars
+            }
+            text = cli_trim_reference(content)
+        }
+    }
+    if text.starts_with("\\multirow") {
+        let (ok, rows, a) = cli_read_braced(text, table_move_option(text, 9))
+        let (ok_w, width, b) = cli_read_braced(text, table_move_option(text, a))
+        let (ok_t, content, _) = cli_read_braced(text, table_move_option(text, b))
+        if ok && ok_w && ok_t {
+            let span = tab_parse_u64(rows)
+            if span > 1 && span < 100000 { cell.row_span = span }
+            let fixed = graphic_length(width, format.width)
+            if fixed > 0 {
+                cell.format.fixed = true
+                cell.format.width = fixed
+            }
+            text = cli_trim_reference(content)
+        }
+    }
+    cell.text = text
+    cell
+}
+
+
+// Booktabs measures rule thicknesses in em at package load time. Its
+// inter-rule gaps are independent of the row strut used for alignment.
+priv fn table_rule(mut row: TableRow, src: str, name: str, start: u64, base: u64) -> u64 {
+    let book = name == "toprule" || name == "bottomrule" || name == "midrule" || name == "cmidrule"
+    let range = name == "cline" || name == "cmidrule"
+    let bar = TableBar {}
+    let i = start
+    if book {
+        bar.weight = if name == "cmidrule" { 3 * base } else if name == "midrule" { 5 * base } else { 8 * base }
+        if name != "toprule" { bar.above = 17 * base }
+        if name != "bottomrule" { bar.below = 28 * base }
+    }
+    if book || name == "addlinespace" {
+        let (ok, raw, end) = cli_read_opt_bracket(src, i)
+        if name == "addlinespace" {
+            bar.weight = 0
+            bar.below = if ok { graphic_length(raw, 0) } else { base * 50 }
+        } else if ok { bar.weight = graphic_length(raw, 0) }
+        if ok { i = end }
+    } else if name == "specialrule" {
+        let (ok, w, a) = cli_read_braced(src, i)
+        let (ok_ab, above, b) = cli_read_braced(src, a)
+        let (ok_be, below, c) = cli_read_braced(src, b)
+        if ok && ok_ab && ok_be {
+            bar.weight = graphic_length(w, 0)
+            bar.above = graphic_length(above, 0)
+            bar.below = graphic_length(below, 0)
+            i = c
+        }
+    } else if !range && name != "hline" { return 0 }
+    if name == "cmidrule" {
+        let (ok, trim, end) = tab_read_delimited(src, i, src.len(), '(', ')')
+        if ok {
+            if trim.contains("l") { bar.trim_left = base * 50 }
+            if trim.contains("r") { bar.trim_right = base * 50 }
+            i = end
+        }
+    }
+    if range {
+        let (ok, raw, end) = cli_read_braced(src, i)
+        if ok {
+            let (a, b) = tab_parse_range(raw)
+            bar.first = a
+            bar.last = b
+            i = end
+        }
+        if !row.bars.is_empty() && row.bars[row.bars.len() - 1].last > 0 {
+            bar.same_line = true
+        }
+    } else if !book && name == "hline" && !row.bars.is_empty() {
+        bar.above = 199
+    }
+    row.bars.push(bar)
+    i
+}
+
+priv fn table_part(name: str) -> u64 {
+    if name == "endfirsthead" { TABLE_FIRST_HEAD }
+    else if name == "endhead" { TABLE_HEAD }
+    else if name == "endfoot" { TABLE_FOOT }
+    else if name == "endlastfoot" { TABLE_LAST_FOOT }
+    else { TABLE_BODY }
+}
+
+priv fn table_add_cell(mut source: TableSource, mut row: TableRow, text: str) {
+    let column: u64 = 0
+    if !row.cells.is_empty() {
+        let prev = row.cells[row.cells.len() - 1]
+        column = prev.column + prev.span
+    }
+    if column >= TABLE_MAX_COLUMNS { return }
+    let cell = table_cell(text, column, source.format)
+    if cell.span + column > TABLE_MAX_COLUMNS { return }
+    if !row.caption && source.format.columns.len() < column + cell.span {
+        source.format.columns.reserve(column + cell.span - source.format.columns.len())
+        while source.format.columns.len() < column + cell.span {
+            source.format.columns.push(TableColumn {})
+        }
+    }
+    row.cells.push(cell)
+}
+
+// Scan delimiters only at the outer alignment level. This also handles
+// escaped separators, optional row spacing, grouped material and comments.
+pub fn table_source(tex: str, em: EnvMatch, width: u64, align: u64, base: u64, padding: u64) -> TableSource {
+    let env = env_name_text(tex, em)
+    let body = env_body_block(em)
+    let end = body.start + body.len
+    let at = body.start
+    let target: u64 = 0
+    if env == "tabularx" || env == "tabular*" {
+        let (ok, dim, after) = tab_read_delimited(tex, at, end, '{', '}')
+        if ok {
+            target = graphic_length(dim, width)
+            at = table_move_option(tex, after)
+        }
+    }
+    let (ok, raw, first) = tab_read_delimited(tex, at, end, '{', '}')
+    let format = table_spec(raw, width, padding)
+    format.longtable = env == "longtable"
+    format.target = target
+    let placement = if em.has_opt { tex[em.opt_start..em.opt_start + em.opt_len] } else { "" }
+    format.align = if !format.longtable { align } else if placement == "l" { 0 } else if placement == "r" { 2 } else { 1 }
+    let source = TableSource { format }
+    if !ok || first >= end { return source }
+    let row = TableRow { start: first }
+    let i = first
+    let cell_start = i
+    let part_first: u64 = 0
+    let depth: u64 = 0
+    let nested: u64 = 0
+    while i <= end {
+        let eof = i == end
+        let b = if eof { ' ' } else { tex.byte(i) }
+        if !eof && b == '%' {
+            while i < end && tex.byte(i) != '\n' && tex.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if b == '{' { depth += 1; i += 1; continue }
+        if b == '}' && depth > 0 { depth -= 1; i += 1; continue }
+        let command = ""
+        let next = i + 1
+        if b == '\\' && next < end {
+            let p = next
+            while next < end && cli_is_cmd_char(tex.byte(next)) { next += 1 }
+            if next == p {
+                let step = uni_utf8_len(tex, next)
+                next += if step > 0 { step } else { 1 }
+            }
+            command = tex[p..next].clone()
+            if command == "begin" { nested += 1 }
+            if command == "end" && nested > 0 { nested -= 1 }
+        } else if !eof && b >= 128 {
+            let step = uni_utf8_len(tex, i)
+            i += if step > 0 { step } else { 1 }
+            continue
+        }
+        if !eof && (depth > 0 || nested > 0) { i = next; continue }
+        let split = if source.format.longtable { table_part(command) } else { 0 }
+        let row_end = command == "\\" || command == "tabularnewline" || command == "cr" || command == "crcr"
+        if row.cells.is_empty() && (b == '&' || row_end || eof || split > 0) {
+            row.content = tab_skip_ws_comments(tex, cell_start, i)
+        }
+        if !eof && b == '&' {
+            table_add_cell(mut source, mut row, tex[cell_start..i])
+            cell_start = next
+        } else if eof || row_end || split > 0 {
+            let tail = tex[cell_start..i]
+            if !row.cells.is_empty() || !cli_trim_reference(tail).is_empty() || row_end {
+                table_add_cell(mut source, mut row, tail)
+            }
+            if row_end && next < end {
+                if tex.byte(next) == '*' { row.no_break = true; next += 1 }
+                let (has, gap, after) = tab_read_delimited(tex, next, end, '[', ']')
+                if has {
+                    let (valid, length) = plot_dimension(gap, 100)
+                    if valid { row.extra = length }
+                    next = after
+                }
+            }
+            row.end = if eof { end } else { i }
+            if !row.bars.is_empty() || !row.cells.is_empty() { source.rows.push(row) }
+            if eof { break }
+            if split > 0 {
+                for n in part_first..source.rows.len() { source.rows[n].part = split }
+                part_first = source.rows.len()
+                if split == TABLE_FIRST_HEAD { source.first_head = true }
+                if split == TABLE_LAST_FOOT { source.last_foot = true }
+            }
+            row = TableRow { start: next }
+            cell_start = next
+        } else if row.cells.is_empty() && !command.is_empty() {
+            if command == "caption" { row.caption = true }
+            if tab_skip_ws_comments(tex, cell_start, i) == i {
+                let right = table_rule(mut row, tex, command, next, base)
+                if right > 0 && right <= end { next = right; cell_start = next }
+                if command == "newpage" || command == "pagebreak" {
+                    row.break_before = true
+                    cell_start = next
+                }
+            }
+        }
+        i = next
+    }
+    source
+}
+
+
+pub fn table_row_before(row: TableRow) -> u64 {
+    let h: u64 = 0
+    for rule in row.bars {
+        if !rule.same_line { h += rule.above + rule.weight + rule.below }
+    }
+    h
+}
+
+pub fn table_span_width(spec: TableFormat, first: u64, span: u64) -> u64 {
+    let w: u64 = 0
+    for i in first..first + span {
+        if i >= spec.columns.len() { break }
+        let col = spec.columns[i]
+        w += col.left + col.width + col.right + table_bar_space(col.bars)
+    }
+    w
+}
+
+pub fn table_bar_space(count: u64) -> u64 {
+    if count == 0 { 0 } else { count * 40 + (count - 1) * 199 }
+}
+
+pub fn table_column_edges(mut spec: TableFormat) -> Vec<u64> {
+    let x: u64 = 0
+    let count: u64 = 0
+    for c in spec.columns {
+        x += c.left + c.width + c.right + table_bar_space(c.bars)
+        if c.flexible { count += 1 }
+    }
+    let edge = table_bar_space(spec.right_bars)
+    let target = if spec.target > 0 { spec.target } else if count > 0 { spec.width * 100 } else { 0 }
+    let room = if target > x + edge { target - x - edge } else { 0 }
+    let gaps = if spec.columns.len() > 1 { spec.columns.len() - 1 } else { 0 }
+    let positions: Vec<u64> = []
+    x = 0
+    for i in 0..spec.columns.len() {
+        positions.push(x)
+        if spec.columns[i].flexible && count > 0 {
+            let size = room / count
+            spec.columns[i].width = if size > 0 { size } else { 100 }
+            spec.columns[i].fixed = true
+            room -= size
+            count -= 1
+        } else if spec.spread && count == 0 && gaps > i {
+            let gap = room / (gaps - i)
+            spec.columns[i].right += gap
+            room -= gap
+        }
+        let col = spec.columns[i]
+        x += col.left + col.width + col.right + table_bar_space(col.bars)
+    }
+    positions.push(x)
+    positions
+}
+
+pub fn table_strut(size: u64, base: u64) -> u64 {
+    if size == 12 { 1445 } else if size == 11 { 1355 }
+    else if size == 10 { 1196 } else if size == 9 { 1096 }
+    else if size == 8 { 946 }
+    else if size == 7 { 797 } else if size == 6 { 697 }
+    else if size == 5 { 598 } else if size == 14 { 1793 }
+    else if size == 17 { 2192 } else if size == 0 { base * 120 } else { size * 120 }
+}
+
+test "table specifications preserve relative widths, prefixes, vertical separators and zero margins" {
+    let spec = table_spec("@{}>{\\raggedright\\arraybackslash}p{.42\\linewidth}|*{2}{c}X@{}", 400, 598)
+    assert spec.columns.len() == 4
+    assert spec.columns[0].width == 16800 && spec.columns[0].left == 0
+    assert spec.columns[0].align == 3 && spec.columns[1].bars == 1
+    assert spec.columns[1].align == 1 && spec.columns[2].align == 1
+    assert spec.columns[3].right == 0 && spec.columns[3].flexible
+    let edges = table_column_edges(mut spec)
+    assert edges.len() == 5 && edges[4] == 40000
+}
+
+test "table parsing retains cell markup and splits longtable sections" {
+    let doc = "\\begin{longtable}{lc}\\caption{List}\\label{tab:data}\\\\\\toprule A & B \\\\\\endfirsthead Head & B \\\\\\endhead\\bottomrule\\endfoot\\endlastfoot X\\&Y & \\textbf{Test} \\\\[3pt] \\multicolumn{2}{c}{\\multirow{2}{*}{Span}} \\\\ \\bottomrule\\end{longtable}"
+    let envs = env_match(doc)?
+    let table = table_source(doc, envs[0], 468, 0, 12, 598)
+    assert table.first_head && table.last_foot && table.format.longtable
+    assert table.rows.len() == 7
+    assert table.rows[0].caption && table.rows[0].part == TABLE_FIRST_HEAD
+    assert table.rows[1].bars[0].weight == 96
+    assert table.rows[2].part == TABLE_HEAD && table.rows[3].part == TABLE_FOOT
+    assert table.rows[4].cells.len() == 2 && table.rows[4].extra == 298
+    assert table.rows[4].cells[0].text == "X\\&Y" && table.rows[4].cells[1].text == "\\textbf{Test}"
+    let spanning = table.rows[5].cells[0]
+    assert spanning.text == "Span" && spanning.span == 2 && spanning.row_span == 2
+    assert table.rows[6].cells.is_empty() && table.rows[6].bars.len() == 1
+}
+

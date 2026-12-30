@@ -1,0 +1,686 @@
+namespace bloodtex
+
+// TeX stores dimensions in scaled points, including the intermediate values
+// of \dimexpr. Integer arithmetic keeps rounding independent of the host.
+pub const TEX_COUNT: u64 = 1
+pub const TEX_DIMEN: u64 = 2
+pub const TEX_TOKS: u64 = 3
+pub const TEX_GLUE: u64 = 4
+pub const TEX_MACRO: u64 = 5
+pub const TEX_ALIAS: u64 = 6
+pub const TEX_CATCODE: u64 = 7
+pub const TEX_COUNTER: u64 = 8
+pub const TEX_BOOL: u64 = 9
+pub const TEX_CHAR: u64 = 10
+
+@derive(Copy)
+pub struct TexFlex {
+    pub plus: i64 = 0,
+    pub plus_order: u64 = 0,
+    pub minus: i64 = 0,
+    pub minus_order: u64 = 0,
+}
+
+pub struct TexBinding {
+    pub name: str,
+    pub kind: u64,
+    pub level: u64 = 0,
+    pub value: i64 = 0,
+    pub flex: TexFlex = TexFlex {},
+    pub body: str = "",
+    pub signature: str = "",
+    pub arity: u64 = 0,
+}
+
+pub struct TexStore {
+    pub rows: Vec<TexBinding> = [],
+    pub groups: Vec<u64> = [],
+    pub special_codes: bool = false,
+    pub em: i64 = 655361,
+    pub ex: i64 = 282168,
+}
+
+pub fn tex_binding(store: TexStore, name: str) -> u64 {
+    let k = store.rows.len()
+    while k > 0 {
+        k -= 1
+        if store.rows[k].name == name { return k }
+    }
+    store.rows.len()
+}
+
+pub fn tex_resolve(store: TexStore, name: str) -> u64 {
+    let k = tex_binding(store, name)
+    let hops: u64 = 0
+    while k < store.rows.len() && store.rows[k].kind == TEX_ALIAS {
+        if hops >= 32 { return store.rows.len() }
+        k = tex_binding(store, store.rows[k].body)
+        hops += 1
+    }
+    k
+}
+
+pub fn tex_copy_binding(v: TexBinding, name: str) -> TexBinding {
+    TexBinding { name: name.clone(), kind: v.kind, value: v.value, flex: v.flex,
+        body: v.body.clone(), signature: v.signature.clone(), arity: v.arity }
+}
+
+// Shadow just the names assigned inside a group. A global assignment updates
+// all saved versions so that no pending restoration can undo it.
+pub fn tex_assign(mut store: TexStore, v: TexBinding, global: bool) {
+    let depth = store.groups.len()
+    let index = tex_binding(store, v.name)
+    if index < store.rows.len() {
+        if global {
+            let k = index + 1
+            while k > 0 {
+                k -= 1
+                if store.rows[k].name != v.name { continue }
+                let level = store.rows[k].level
+                let copy = tex_copy_binding(v, v.name)
+                copy.level = level
+                store.rows[k] = move copy
+                if level == 0 { return }
+            }
+        } else if store.rows[index].level == depth {
+            let copy = tex_copy_binding(v, v.name)
+            copy.level = depth
+            store.rows[index] = move copy
+            return
+        }
+    }
+    let fresh = tex_copy_binding(v, v.name)
+    fresh.level = if global { 0 } else { depth }
+    store.rows.push(move fresh)
+}
+
+pub fn tex_group_open(mut store: TexStore) {
+    let marker = store.rows.len()
+    store.groups.push(marker)
+}
+
+pub fn tex_group_close(mut store: TexStore) {
+    if store.groups.is_empty() { return }
+    let depth = store.groups.len() - 1
+    let marker = store.groups[depth]
+    store.groups.truncate(depth)
+    let kept = marker
+    for k in marker..store.rows.len() {
+        if store.rows[k].level > depth { continue }
+        if kept != k {
+            let copy = tex_copy_binding(store.rows[k], store.rows[k].name)
+            copy.level = store.rows[k].level
+            store.rows[kept] = move copy
+        }
+        kept += 1
+    }
+    store.rows.truncate(kept)
+}
+
+pub fn tex_category(store: TexStore, cp: u64) -> u64 {
+    if store.special_codes {
+        let i = tex_binding(store, "cat:$cp")
+        if i < store.rows.len() { return store.rows[i].value.to_u64() }
+    }
+    if cp == '\\' { return 0 }
+    if cp == '{' { return 1 }
+    if cp == '}' { return 2 }
+    if cp == '$' { return 3 }
+    if cp == '&' { return 4 }
+    if cp == 13 { return 5 }
+    if cp == '#' { return 6 }
+    if cp == '^' { return 7 }
+    if cp == '_' { return 8 }
+    if cp == 0 { return 9 }
+    if cp == ' ' || cp == 9 { return 10 }
+    if (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') { return 11 }
+    if cp == '~' { return 13 }
+    if cp == '%' { return 14 }
+    if cp == 127 { return 15 }
+    12
+}
+
+pub fn tex_command_end(store: TexStore, src: str, start: u64) -> u64 {
+    let j = start + 1
+    while j < src.len() {
+        let b = src.byte(j)
+        if store.special_codes {
+            if tex_category(store, b.to_u64()) != 11 { break }
+        } else if !cli_is_cmd_char(b) { break }
+        j += 1
+    }
+    if j == start + 1 && j < src.len() { j += uni_utf8_len(src, j) }
+    j
+}
+
+pub fn tex_skip(store: TexStore, src: str, start: u64) -> u64 {
+    if !store.special_codes { return cli_skip_ws_comments(src, start) }
+    let i = start
+    while i < src.len() {
+        let c = src.byte(i)
+        let cat = tex_category(store, c.to_u64())
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+        } else if c == 10 || c == 13 || cat == 9 || cat == 10 { i += 1 }
+        else { break }
+    }
+    i
+}
+
+pub fn tex_keyword(src: str, start: u64, key: str) -> bool {
+    if start + key.len() > src.len() { return false }
+    for k in 0..key.len() {
+        let b = src.byte(start + k)
+        if b >= 65 && b <= 90 { b += 32 }
+        if b != key.byte(k) { return false }
+    }
+    true
+}
+
+pub fn tex_after_equals(store: TexStore, src: str, start: u64) -> u64 {
+    let p = tex_skip(store, src, start)
+    if p < src.len() && src.byte(p) == '=' { tex_skip(store, src, p + 1) } else { p }
+}
+
+@derive(Copy)
+pub struct TexNumber {
+    pub value: i64 = 0,
+    pub next: u64,
+    pub error: u64 = 0,
+}
+
+priv fn tex_limit(v: i64, dimension: bool, next: u64) -> TexNumber {
+    let bound: i64 = if dimension { 1073741823 } else { 2147483647 }
+    if v > bound || v < -bound { return TexNumber { next, error: 2 } }
+    TexNumber { value: v, next }
+}
+
+priv fn tex_rounded(a: i64, b: i64) -> i64 {
+    let x = if a < 0 { -a } else { a }
+    let y = if b < 0 { -b } else { b }
+    let n = (x + y / 2) / y
+    if (a < 0) != (b < 0) { -n } else { n }
+}
+
+pub fn tex_register_key(kind: u64, index: i64) -> str {
+    "reg:$kind:$index"
+}
+
+pub fn tex_register_kind(cmd: str) -> u64 {
+    if cmd == "count" || cmd == "countdef" || cmd == "newcount" { return TEX_COUNT }
+    if cmd == "dimen" || cmd == "dimendef" || cmd == "newdimen" { return TEX_DIMEN }
+    if cmd == "toks" || cmd == "toksdef" || cmd == "newtoks" { return TEX_TOKS }
+    if cmd == "skip" || cmd == "skipdef" || cmd == "newskip" || cmd == "newlength" { return TEX_GLUE }
+    0
+}
+
+pub fn tex_character_number(store: TexStore, src: str, start: u64) -> TexNumber {
+    let i = start
+    if i < src.len() && src.byte(i) == '\\' {
+        let end = tex_command_end(store, src, i)
+        i += 1
+        if i >= src.len() || end != i + uni_utf8_len(src, i) { return TexNumber { next: start, error: 1 } }
+    } else if i < src.len() && tex_category(store, src.byte(i).to_u64()) == 14 {
+        return TexNumber { next: start, error: 1 }
+    }
+    if i >= src.len() { return TexNumber { next: start, error: 1 } }
+    let c = uni_decode_at(src, i)
+    if !c.valid { return TexNumber { next: start, error: 1 } }
+    TexNumber { value: c.codepoint.to_i64(), next: i + c.byte_len }
+}
+
+
+// Fixed units use the ratios from TeX's scanner. The conversion truncates
+// fractional scaled points after rounding the decimal input to 16 bits.
+priv fn tex_units(store: TexStore, src: str, p: u64, whole: i64, fraction: i64, depth: u64) -> TexNumber {
+    let pos = tex_skip(store, src, p)
+    if tex_keyword(src, pos, "true") { pos = tex_skip(store, src, pos + 4) }
+    let v = whole * 65536 + fraction
+    let end = pos + 2
+    if tex_keyword(src, pos, "sp") { return tex_limit(whole, true, end) }
+    if tex_keyword(src, pos, "pt") { return tex_limit(v, true, end) }
+    if tex_keyword(src, pos, "pc") { return tex_limit(v * 12, true, end) }
+    if tex_keyword(src, pos, "in") { return tex_limit(v * 7227 / 100, true, end) }
+    if tex_keyword(src, pos, "bp") { return tex_limit(v * 7227 / 7200, true, end) }
+    if tex_keyword(src, pos, "cm") { return tex_limit(v * 7227 / 254, true, end) }
+    if tex_keyword(src, pos, "mm") { return tex_limit(v * 7227 / 2540, true, end) }
+    if tex_keyword(src, pos, "dd") { return tex_limit(v * 1238 / 1157, true, end) }
+    if tex_keyword(src, pos, "cc") { return tex_limit(v * 14856 / 1157, true, end) }
+    if tex_keyword(src, pos, "nd") { return tex_limit(v * 685 / 642, true, end) }
+    if tex_keyword(src, pos, "nc") { return tex_limit(v * 1370 / 107, true, end) }
+    let unit: i64 = 0
+    if tex_keyword(src, pos, "em") { unit = store.em }
+    else if tex_keyword(src, pos, "ex") { unit = store.ex }
+    else if pos < src.len() && src.byte(pos) == '\\' {
+        let dim = tex_read_number(store, src, pos, true, depth + 1)
+        if dim.error != 0 { return dim }
+        unit = dim.value
+        end = dim.next
+    } else {
+        return TexNumber { next: pos, error: 3 }
+    }
+    tex_limit(whole * unit + fraction * unit / 65536, true, end)
+}
+
+priv fn tex_digits(src: str, start: u64, radix: i64) -> TexNumber {
+    let n: i64 = 0
+    let p = start
+    while p < src.len() {
+        let c = src.byte(p)
+        let digit: i64 = if c >= '0' && c <= '9' { c.to_i64() - 48 }
+            else if c >= 'A' && c <= 'F' { c.to_i64() - 55 }
+            else { 16 }
+        if digit >= radix { break }
+        n = n * radix + digit
+        if n > 2147483647 { return TexNumber { next: p, error: 2 } }
+        p += 1
+    }
+    TexNumber { value: n, next: p, error: if p == start { 1 } else { 0 } }
+}
+
+priv fn tex_fraction(src: str, start: u64) -> (i64, u64) {
+    let cur = start
+    while cur < src.len() && src.byte(cur) >= '0' && src.byte(cur) <= '9' { cur += 1 }
+    let a: i64 = 0
+    let k = if cur > start + 17 { start + 17 } else { cur }
+    while k > start {
+        k -= 1
+        a = (a + (src.byte(k).to_i64() - 48) * 131072) / 10
+    }
+    ((a + 1) / 2, cur)
+}
+
+priv fn tex_internal_number(store: TexStore, src: str, start: u64, dim: bool, depth: u64) -> TexNumber {
+    let end = tex_command_end(store, src, start)
+    let cmd = src[start + 1..end]
+    if cmd == "numexpr" || cmd == "dimexpr" {
+        let dimension = cmd == "dimexpr"
+        let v = tex_expression(store, src, end, dimension, false, depth + 1)
+        if v.error != 0 { return v }
+        if dim && !dimension { return tex_units(store, src, v.next, v.value, 0, depth) }
+        return v
+    }
+    if cmd == "the" || cmd == "number" {
+        return tex_read_number(store, src, end, dim, depth + 1)
+    }
+    if cmd == "catcode" {
+        let ch = tex_read_number(store, src, end, false, depth + 1)
+        if ch.error != 0 || ch.value < 0 || ch.value > 1114111 { return TexNumber { next: end, error: 1 } }
+        return TexNumber { value: tex_category(store, ch.value.to_u64()).to_i64(), next: ch.next }
+    }
+    let key = cmd.clone()
+    let next = end
+    let kind = tex_register_kind(cmd)
+    if cmd == "count" || cmd == "dimen" || cmd == "skip" {
+        let idx = tex_read_number(store, src, end, false, depth + 1)
+        if idx.error != 0 || idx.value < 0 || idx.value > 65535 { return TexNumber { next: end, error: 1 } }
+        key = tex_register_key(kind, idx.value)
+        next = idx.next
+    } else if cmd == "value" || cmd == "arabic" {
+        let (ok, name, last) = cli_read_braced(src, end)
+        if !ok { return TexNumber { next: end, error: 1 } }
+        key = "counter:$name"
+        next = last
+    }
+    let idx = tex_resolve(store, key)
+    if idx >= store.rows.len() && cmd.starts_with("the") && cmd.len() > 3 {
+        let counter = cmd[3..cmd.len()]
+        idx = tex_binding(store, "counter:$counter")
+    }
+    if idx >= store.rows.len() {
+        if cmd == "count" || cmd == "dimen" || cmd == "skip" { return TexNumber { next } }
+        return TexNumber { next: start, error: 1 }
+    }
+    let reg = store.rows[idx]
+    if reg.kind == TEX_MACRO && reg.arity == 0 {
+        let v = tex_read_number(store, reg.body, 0, dim, depth + 1)
+        if dim && v.error != 0 {
+            let integer = tex_read_number(store, reg.body, 0, false, depth + 1)
+            if integer.error == 0 && integer.next == reg.body.len() {
+                return tex_units(store, src, next, integer.value, 0, depth)
+            }
+        }
+        return TexNumber { value: v.value, next, error: v.error }
+    }
+    if reg.kind == TEX_COUNT || reg.kind == TEX_COUNTER || reg.kind == TEX_CHAR {
+        if dim { return tex_units(store, src, next, reg.value, 0, depth) }
+    } else if reg.kind != TEX_DIMEN && reg.kind != TEX_GLUE { return TexNumber { next: start, error: 1 } }
+    TexNumber { value: reg.value, next }
+}
+
+priv fn tex_unsigned(store: TexStore, src: str, start: u64, dim: bool, depth: u64) -> TexNumber {
+    if start >= src.len() { return TexNumber { next: start, error: 1 } }
+    let b = src.byte(start)
+    if b == '\\' { return tex_internal_number(store, src, start, dim, depth) }
+    let digits = if b == 96 { tex_character_number(store, src, start + 1) }
+        else if b == 39 { tex_digits(src, start + 1, 8) }
+        else if b == '"' { tex_digits(src, start + 1, 16) }
+        else { tex_digits(src, start, 10) }
+    if !dim || digits.error == 2 { return digits }
+    let next = digits.next
+    let fraction: i64 = 0
+    if next < src.len() && (src.byte(next) == '.' || src.byte(next) == ',') {
+        let (f, end) = tex_fraction(src, next + 1)
+        if digits.error != 0 && end == next + 1 { return digits }
+        next = end
+        fraction = f
+    } else if digits.error != 0 { return digits }
+    tex_units(store, src, next, digits.value, fraction, depth)
+}
+
+priv fn tex_signed(store: TexStore, src: str, start: u64, dim: bool, parens: bool, depth: u64) -> TexNumber {
+    if depth > 48 { return TexNumber { next: start, error: 6 } }
+    let p = tex_skip(store, src, start)
+    let sign: i64 = 1
+    while p < src.len() && (src.byte(p) == '-' || src.byte(p) == '+') {
+        if src.byte(p) == '-' { sign = -sign }
+        p = tex_skip(store, src, p + 1)
+    }
+    let n = if parens && p < src.len() && src.byte(p) == '(' {
+        tex_expression(store, src, p + 1, dim, true, depth + 1)
+    } else { tex_unsigned(store, src, p, dim, depth) }
+    if n.error != 0 { return n }
+    tex_limit(sign * n.value, dim, n.next)
+}
+
+pub fn tex_read_number(store: TexStore, src: str, start: u64, dimension: bool, depth: u64) -> TexNumber {
+    tex_signed(store, src, start, dimension, false, depth)
+}
+
+// e-TeX rounds division to nearest, with ties away from zero. A consecutive
+// multiply/divide pair uses the wide product before checking the result.
+priv fn tex_product(store: TexStore, src: str, start: u64, dim: bool, depth: u64) -> TexNumber {
+    let v = tex_signed(store, src, start, dim, true, depth)
+    while v.error == 0 {
+        let p = tex_skip(store, src, v.next)
+        if p >= src.len() || (src.byte(p) != '*' && src.byte(p) != '/') { break }
+        let other = tex_signed(store, src, p + 1, false, true, depth)
+        if other.error != 0 { return other }
+        let numerator = v.value
+        let divisor = other.value
+        let tail = other.next
+        if src.byte(p) == '*' {
+            numerator *= other.value
+            let next = tex_skip(store, src, other.next)
+            if next < src.len() && src.byte(next) == '/' {
+                let den = tex_signed(store, src, next + 1, false, true, depth)
+                if den.error != 0 { return den }
+                divisor = den.value
+                tail = den.next
+            } else { divisor = 1 }
+        }
+        if divisor == 0 { return TexNumber { next: p, error: 4 } }
+        v = tex_limit(tex_rounded(numerator, divisor), dim, tail)
+    }
+    v
+}
+
+priv fn tex_expression(store: TexStore, src: str, start: u64, dim: bool, nested: bool, depth: u64) -> TexNumber {
+    let v = tex_product(store, src, start, dim, depth)
+    while v.error == 0 {
+        let p = tex_skip(store, src, v.next)
+        if p >= src.len() || (src.byte(p) != '+' && src.byte(p) != '-') {
+            if nested {
+                if p >= src.len() || src.byte(p) != ')' { return TexNumber { next: p, error: 5 } }
+                v.next = p + 1
+            } else if p < src.len() && src.byte(p) == '\\' {
+                let end = tex_command_end(store, src, p)
+                if src[p + 1..end] == "relax" { v.next = end }
+            }
+            break
+        }
+        let other = tex_product(store, src, p + 1, dim, depth)
+        if other.error != 0 { return other }
+        let sum = if src.byte(p) == '+' { v.value + other.value } else { v.value - other.value }
+        v = tex_limit(sum, dim, other.next)
+    }
+    v
+}
+
+
+test "register groups restore locals and preserve global assignments" {
+    let store = TexStore {}
+    tex_assign(mut store, TexBinding { kind: TEX_COUNT, name: "n", value: 1 }, false)
+    tex_group_open(mut store)
+    tex_assign(mut store, TexBinding { kind: TEX_COUNT, name: "n", value: 2 }, false)
+    tex_group_open(mut store)
+    tex_assign(mut store, TexBinding { kind: TEX_COUNT, name: "n", value: 4 }, true)
+    tex_assign(mut store, TexBinding { kind: TEX_MACRO, name: "abc", body: "outer" }, true)
+    tex_group_close(mut store)
+    assert store.rows[tex_binding(store, "n")].value == 4
+    tex_assign(mut store, TexBinding { kind: TEX_COUNT, name: "n", value: 5 }, false)
+    assert store.rows[tex_binding(store, "n")].value == 5
+    tex_group_close(mut store)
+    assert store.rows.len() == 2
+    assert store.rows[tex_binding(store, "n")].value == 4
+    assert store.rows[tex_binding(store, "abc")].body == "outer"
+}
+
+test "dimension units round to the same scaled points as pdfTeX" {
+    let store = TexStore {}
+    let samples: Vec<str> = ["1em","1ex","1in","1bp","1cm","1mm","1pc","1sp","1dd","1cc","1nd","1nc",
+        "1.5cm","-1.5pt","1.99sp",".5in","1.5em","3.2ex"]
+    let expected: Vec<i64> = [655361,282168,4736286,65781,1864679,186467,786432,1,70124,841489,69925,839105,
+        2797019,-98304,1,2368143,983041,902936]
+    for i in 0..samples.len() {
+        let val = tex_read_number(store, samples[i], 0, true, 0)
+        assert val.error == 0 && val.next == samples[i].len()
+        assert val.value == expected[i]
+    }
+}
+
+test "e-TeX expressions apply precedence signs rounding and bounds" {
+    let store = TexStore {}
+    tex_assign(mut store, TexBinding { kind: TEX_DIMEN, name: "length", value: 131072 }, true)
+    assert tex_read_number(store, "\\numexpr 7 + 5 * (4-2)\\relax", 0, false, 0).value == 17
+    assert tex_read_number(store, "\\numexpr -7 / 2\\relax", 0, false, 0).value == -4
+    assert tex_read_number(store, "\\numexpr 2000000000 * 3 / 4\\relax", 0, false, 0).value == 1500000000
+    assert tex_read_number(store, "\\dimexpr 1pt+2.5\\length/2\\relax", 0, true, 0).value == 229376
+    assert tex_read_number(store, "\\numexpr 4/0", 0, false, 0).error == 4
+    assert tex_read_number(store, "\\numexpr 2147483647+1", 0, false, 0).error == 2
+    assert tex_read_number(store, "\\dimexpr 16384pt", 0, true, 0).error == 2
+    assert tex_read_number(store, "\\numexpr (4+1", 0, false, 0).error == 5
+    assert tex_read_number(store, "'77", 0, false, 0).value == 63
+    assert tex_read_number(store, "\"FF", 0, false, 0).value == 255
+}
+
+
+pub fn tex_format_dimen(sp: i64) -> str {
+    let neg = sp < 0
+    let magnitude = if neg { -sp } else { sp }
+    let out = std.bytes.Bytes.new()
+    if neg {
+        out.push_byte('-')
+    }
+    out.push_u64((magnitude / 65536).to_u64())
+    out.push_byte('.')
+    let f = (magnitude % 65536) * 10 + 5
+    let delta: i64 = 10
+    let active = true
+    while active {
+        if delta > 65536 {
+            f += 32768 - 50000
+        }
+        out.push_u64((f / 65536).to_u64())
+        f = 10 * (f % 65536)
+        delta *= 10
+        if f <= delta {
+            active = false
+        }
+    }
+    out.push_str("pt")
+    out.into_str_lossy()
+}
+
+priv fn tex_format_counter_roman(val: i64, upper: bool) -> str {
+    if val <= 0 {
+        return "0"
+    }
+    let n = val.to_u64()
+    let out = std.bytes.Bytes.new()
+    let vals: Vec<u64> = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+    let lo: Vec<str> = ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"]
+    let hi: Vec<str> = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
+    let i: u64 = 0
+    while i < vals.len() {
+        while n >= vals[i] {
+            out.push_str(if upper { hi[i] } else { lo[i] })
+            n -= vals[i]
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+pub fn tex_format_counter_val(val: i64, fmt: str) -> str {
+    if fmt == "roman" {
+        return tex_format_counter_roman(val, false)
+    }
+    if fmt == "Roman" {
+        return tex_format_counter_roman(val, true)
+    }
+    if fmt == "alph" && val >= 1 && val <= 26 {
+        return uni_encode_codepoint(0x60 + val.to_u64())
+    }
+    if fmt == "Alph" && val >= 1 && val <= 26 {
+        return uni_encode_codepoint(0x40 + val.to_u64())
+    }
+    let out = std.bytes.Bytes.new()
+    if val < 0 {
+        out.push_byte('-')
+        out.push_u64((-val).to_u64())
+    } else {
+        out.push_u64(val.to_u64())
+    }
+    out.into_str_lossy()
+}
+
+// Resolve a register without reading its value. \let aliases and numbered
+// access must address the same storage for subsequent assignments.
+pub fn tex_operand(store: TexStore, src: str, start: u64) -> (u64, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || src.byte(p) != '\\' { return (0, "", start) }
+    let end = tex_command_end(store, src, p)
+    let cmd = src[p + 1..end]
+    if cmd == "count" || cmd == "dimen" || cmd == "skip" || cmd == "toks" {
+        let index = tex_read_number(store, src, end, false, 0)
+        if index.error != 0 || index.value < 0 || index.value > 65535 { return (0, "", start) }
+        let kind = tex_register_kind(cmd)
+        return (kind, tex_register_key(kind, index.value), index.next)
+    }
+    if cmd == "value" {
+        let (ok, name, last) = cli_read_braced(src, end)
+        if !ok { return (0, "", start) }
+        let key = "counter:$name"
+        if tex_binding(store, key) < store.rows.len() { return (TEX_COUNTER, move key, last) }
+        return (0, "", start)
+    }
+    let k = tex_resolve(store, cmd)
+    if k >= store.rows.len() { return (0, "", start) }
+    let reg = store.rows[k]
+    if reg.kind <= TEX_GLUE || reg.kind == TEX_COUNTER || reg.kind == TEX_CHAR {
+        return (reg.kind, reg.name.clone(), end)
+    }
+    (0, "", start)
+}
+
+pub fn tex_value(store: TexStore, kind: u64, key: str) -> TexBinding {
+    let index = tex_binding(store, key)
+    if index < store.rows.len() { return tex_copy_binding(store.rows[index], key) }
+    TexBinding { name: key.clone(), kind }
+}
+
+priv fn tex_spring(store: TexStore, src: str, start: u64) -> (TexNumber, u64) {
+    let p = tex_skip(store, src, start)
+    let q = p
+    while q < src.len() {
+        let b = src.byte(q)
+        if !((b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' || b == ',' || b == ' ') { break }
+        q += 1
+    }
+    if tex_keyword(src, q, "fil") {
+        let order: u64 = 1
+        q += 3
+        while q < src.len() && src.byte(q) == 'l' && order < 3 { q += 1; order += 1 }
+        let size = src[p..q - order - 2].clone()
+        let val = tex_read_number(store, "${size}pt", 0, true, 0)
+        val.next = q
+        return (val, order)
+    }
+    (tex_read_number(store, src, p, true, 0), 0)
+}
+
+pub fn tex_glue(store: TexStore, src: str, start: u64) -> (TexNumber, TexFlex) {
+    let width = tex_read_number(store, src, start, true, 0)
+    let flex = TexFlex {}
+    if width.error != 0 { return (width, flex) }
+    let (kind, key, after) = tex_operand(store, src, start)
+    if kind == TEX_GLUE && after == width.next {
+        flex = tex_value(store, kind, key).flex
+        return (width, flex)
+    }
+    let p = tex_skip(store, src, width.next)
+    if tex_keyword(src, p, "plus") {
+        let (spring, order) = tex_spring(store, src, p + 4)
+        if spring.error != 0 { return (spring, flex) }
+        flex.plus = spring.value
+        flex.plus_order = order
+        width.next = spring.next
+        p = tex_skip(store, src, width.next)
+    }
+    if tex_keyword(src, p, "minus") {
+        let (spring, order) = tex_spring(store, src, p + 5)
+        if spring.error != 0 { return (spring, flex) }
+        flex.minus = spring.value
+        flex.minus_order = order
+        width.next = spring.next
+    }
+    (width, flex)
+}
+
+priv fn tex_add_spring(a: i64, ao: u64, b: i64, bo: u64) -> (i64, u64) {
+    if a == 0 || (bo > ao && b != 0) { return (b, bo) }
+    if b == 0 || ao > bo { return (a, ao) }
+    (a + b, ao)
+}
+
+pub fn tex_add_flex(a: TexFlex, b: TexFlex) -> TexFlex {
+    let (plus, plus_order) = tex_add_spring(a.plus, a.plus_order, b.plus, b.plus_order)
+    let (minus, minus_order) = tex_add_spring(a.minus, a.minus_order, b.minus, b.minus_order)
+    TexFlex { plus, plus_order, minus, minus_order }
+}
+
+priv fn tex_format_spring(value: i64, order: u64) -> str {
+    let size = tex_format_dimen(value)
+    if order == 0 { return size }
+    let n = size[0..size.len() - 2]
+    let unit = if order == 1 { "fil" } else if order == 2 { "fill" } else { "filll" }
+    "${n}${unit}"
+}
+
+pub fn tex_show_register(reg: TexBinding) -> str {
+    if reg.kind == TEX_TOKS { return reg.body.clone() }
+    if reg.kind == TEX_DIMEN || reg.kind == TEX_GLUE {
+        let out = tex_format_dimen(reg.value)
+        if reg.flex.plus != 0 {
+            out.push(" plus ")
+            out.push(tex_format_spring(reg.flex.plus, reg.flex.plus_order))
+        }
+        if reg.flex.minus != 0 {
+            out.push(" minus ")
+            out.push(tex_format_spring(reg.flex.minus, reg.flex.minus_order))
+        }
+        return out
+    }
+    tex_format_counter_val(reg.value, "arabic")
+}
+
+test "skip registers retain infinite stretch and fixed shrink orders" {
+    let store = TexStore {}
+    let (width, flex) = tex_glue(store, "10pt plus 1.5fill minus 2pt", 0)
+    assert width.error == 0 && flex.plus_order == 2 && flex.minus_order == 0
+    assert tex_show_register(TexBinding { kind: TEX_GLUE, name: "", value: width.value, flex }) == "10.0pt plus 1.5fill minus 2.0pt"
+    let plus = tex_add_flex(flex, TexFlex { plus: 100, plus_order: 1, minus: 65536 })
+    assert plus.plus == 98304 && plus.minus == 196608
+}
+

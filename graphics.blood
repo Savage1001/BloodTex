@@ -1,0 +1,701 @@
+namespace bloodtex
+
+// Geometry needed during reflow. Compressed pixels stay outside the layout
+// tree until the final page and position of each occurrence are known.
+pub struct GraphicSize {
+    pub search: u64 = 0,
+    pub page: u64 = 1,
+    pub pagebox: str = "/CropBox",
+    // Files with a fractional natural size must not lose precision
+    // before the first scale or rotation. w and h are in 1/100 bp.
+    pub exact_w: f64 = 0.0,
+    pub exact_h: f64 = 0.0,
+    pub path: str,
+    pub w: u64,
+    pub h: u64,
+}
+
+pub struct GraphicTransform {
+    // Columns of the oriented, fitted viewport in hundredths of a point.
+    pub a: i64 = 0, pub b: i64 = 0, pub c: i64 = 0, pub d: i64 = 0,
+    // Origin within the final box. Consecutive rotations can leave
+    // padding between the visible image and the edge of its TeX box.
+    pub x: i64 = 0, pub y: i64 = 0,
+    pub source_w: i64 = 0, pub source_h: i64 = 0,
+    pub left: i64 = 0, pub bottom: i64 = 0,
+    pub view_w: i64 = 0, pub view_h: i64 = 0,
+    pub clip: bool = false,
+}
+
+pub struct GraphicBox {
+    pub transform: GraphicTransform = GraphicTransform {},
+    pub depth: u64 = 0,
+    pub slot: u64 = 0,
+    pub w: u64 = 0,
+    pub h: u64 = 0,
+    pub start: u64 = 0,
+    pub after: u64 = 0,
+}
+
+pub fn graphic_length(raw: str, width: u64) -> u64 {
+    let value = cli_trim_reference(raw)
+    if value.is_empty() { return 0 }
+    for unit in ["\\linewidth", "\\textwidth", "\\columnwidth", "\\hsize"] {
+        if !value.ends_with(unit) { continue }
+        let factor = cli_trim_reference(value[0..value.len() - unit.len()])
+        if factor.is_empty() { return width * 100 }
+        let numerator: u64 = 0
+        let denominator: u64 = 1
+        let decimal = false
+        for c in std.bytes.of_str(factor) {
+            if c == '.' && !decimal { decimal = true; continue }
+            if c < '0' || c > '9' || numerator > 50000000 { return 0 }
+            if denominator == 10000000 { continue }
+            numerator = numerator * 10 + (c - '0').to_u64()
+            if decimal { denominator *= 10 }
+        }
+        if numerator > 0 && numerator <= 5 * denominator {
+            return (width * 100 * numerator + denominator / 2) / denominator
+        }
+        return 0
+    }
+    let (ok, fixed) = plot_dimension(value, 100)
+    if ok && fixed > 0 && fixed < 2000000 { return fixed.to_u64() }
+    let (valid, pt) = layout_parse_length_pt(value, 10)
+    if valid && pt < 20000 { pt * 100 } else { 0 }
+}
+
+pub fn graphic_page(opts: str) -> u64 {
+    if !opts.contains("page") { return 1 }
+    let raw = plot_option(opts, "page")
+    if raw.is_empty() { return 1 }
+    let value: u64 = 0
+    for c in std.bytes.of_str(raw) {
+        if c < '0' || c > '9' || value > 1000000 { return 0 }
+        value = value * 10 + (c - '0').to_u64()
+    }
+    value
+}
+
+pub fn graphic_pagebox(opts: str) -> str {
+    if !opts.contains("pagebox") { return "/CropBox" }
+    let raw = std.text.ascii_lower_str(plot_option(opts, "pagebox"))
+    if raw == "mediabox" { "/MediaBox" } else if raw == "bleedbox" { "/BleedBox" }
+    else if raw == "trimbox" { "/TrimBox" } else if raw == "artbox" { "/ArtBox" } else { "/CropBox" }
+}
+
+// Bounding box coordinates use bp by default. A driver-supplied
+// natural size affects the box but does not resample the underlying asset.
+priv fn graphic_coordinates(raw: str) -> Vec<i64> {
+    let fields: Vec<i64> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        if uni_is_ascii_ws(raw.byte(at)) { at += 1; continue }
+        let pos = at
+        while pos < raw.len() && !uni_is_ascii_ws(raw.byte(pos)) { pos += 1 }
+        let (ok, value) = plot_dimension(raw[at..pos], 100)
+        if !ok || fields.len() == 4 { return [] }
+        fields.push(value)
+        at = pos
+    }
+    fields
+}
+
+priv fn graphic_region(opts: str, pw: u64, ph: u64) -> GraphicTransform {
+    if !opts.contains("viewport") && !opts.contains("trim") && !opts.contains("bb")
+        && !opts.contains("natwidth") && !opts.contains("natheight") { return GraphicTransform {} }
+    let left: i64 = 0
+    let bottom: i64 = 0
+    let right = pw.to_i64()
+    let top = ph.to_i64()
+    let clip = false
+    let trim = false
+    let bounds: Vec<i64> = []
+    for token in plot_split(opts, ',') {
+        let (key, raw) = plot_key(token)
+        if key == "clip" { clip = raw != "false" }
+        else if key == "viewport" || key == "trim" {
+            trim = key == "trim"
+            bounds = graphic_coordinates(raw)
+        } else if key == "bb" {
+            let bb = graphic_coordinates(raw)
+            if bb.len() == 4 { left = bb[0]; bottom = bb[1]; right = bb[2]; top = bb[3] }
+        } else if key == "bbllx" || key == "bblly" || key == "bburx" || key == "bbury"
+            || key == "natwidth" || key == "natheight" {
+            let (ok, value) = plot_dimension(raw, 100)
+            if !ok { continue }
+            if key == "bbllx" { left = value } else if key == "bblly" { bottom = value }
+            else if key == "natwidth" { left = 0; right = value }
+            else if key == "natheight" { bottom = 0; top = value }
+            else if key == "bburx" { right = value } else { top = value }
+        }
+    }
+    if bounds.len() == 4 {
+        right = if trim { right - bounds[2] } else { left + bounds[2] }
+        top = if trim { top - bounds[3] } else { bottom + bounds[3] }
+        left += bounds[0]
+        bottom += bounds[1]
+    }
+    if left == 0 && bottom == 0 && right == pw.to_i64() && top == ph.to_i64() {
+        return GraphicTransform {}
+    }
+    GraphicTransform {
+        source_w: pw.to_i64(), source_h: ph.to_i64(), left, bottom,
+        view_w: right - left, view_h: top - bottom, clip,
+    }
+}
+
+pub struct GraphicContext {
+    pub width: u64,
+    pub size: u64,
+    pub line: u64,
+    pub column: u64,
+    pub text: u64,
+    pub height: u64,
+    pub sheet_w: u64,
+    pub sheet_h: u64,
+    pub em_sp: i64 = 0,
+}
+
+pub fn graphic_context(frame: PageFrame, width: u64, size: u64, mini: bool) -> GraphicContext {
+    let full = if frame.text_width_x100 > 0 { frame.text_width_x100 } else { frame.text_width * 100 }
+    let separation = if frame.column_sep_x100 > 0 { frame.column_sep_x100 } else { frame.column_sep * 100 }
+    let column = if frame.columns > 1 && full > separation {
+        (full - separation) / 2
+    } else { full }
+    let height = if frame.text_height_x100 > 0 { frame.text_height_x100 }
+        else if frame.height > frame.top + frame.bottom { (frame.height - frame.top - frame.bottom) * 100 }
+        else { frame.height * 100 }
+    let line = if !mini && width == frame.column_width() { column } else { width * 100 }
+    GraphicContext {
+        width, size, line, height,
+        column: if mini { line } else { column }, text: if mini { line } else { full },
+        sheet_w: frame.sheet_width(), sheet_h: frame.sheet_height(),
+    }
+}
+
+// Resolve only dimensions that occur in the argument. Multipliers and
+// dimexpr arithmetic share the normal register scanner and TeX rounding.
+priv fn graphic_length_in(raw: str, context: GraphicContext) -> u64 {
+    if raw.is_empty() || raw == "!" { return 0 }
+    if !raw.contains("\\") && !raw.ends_with("em") && !raw.ends_with("ex") {
+        return graphic_length(raw, context.width)
+    }
+    let value = text_dimension(raw, context) ?? 0
+    if value > 0 { value.to_u64() } else { 0 }
+}
+
+// Geometry and graphics share TeX's length scanner and register values.
+// Keep signed offsets and a valid zero distinct from a malformed length.
+pub fn text_dimension(raw: str, context: GraphicContext) -> Option<i64> {
+    let store = TexStore {}
+    if context.size != 10 {
+        store.em = context.size.to_i64() * 65536
+        store.ex = context.size.to_i64() * 28217
+    }
+    if context.em_sp > 0 { store.em = context.em_sp }
+    if raw.contains("\\") {
+        for name in ["linewidth", "columnwidth", "textwidth", "hsize", "textheight", "vsize", "paperwidth", "paperheight"] {
+            if !raw.contains(name) { continue }
+            let fixed = if name == "textwidth" { context.text }
+                else if name == "columnwidth" { context.column }
+                else if name == "textheight" || name == "vsize" { context.height }
+                else if name == "paperwidth" { context.sheet_w }
+                else if name == "paperheight" { context.sheet_h }
+                else { context.line }
+            let sp = (fixed * 7227 * 65536 + 360000) / 720000
+            tex_assign(mut store, TexBinding { kind: TEX_DIMEN, name: name.clone(), value: sp.to_i64() }, false)
+        }
+    }
+    let size = tex_read_number(store, raw, 0, true, 0)
+    if size.error != 0 || size.next != raw.len() { return .None }
+    let scaled = size.value * 720000
+    let half: i64 = 7227 * 32768
+    .Some((scaled + (if scaled >= 0 { half } else { -half })) / 7227 / 65536)
+}
+
+// The transformed image and its enclosing TeX box are distinct. Width
+// and height keys resize the box accumulated at each angle, so composing
+// the matrix alone loses padding when two rotations follow one another.
+priv struct GraphicMatrix {
+    a: f64, b: f64 = 0.0, c: f64 = 0.0, d: f64,
+    x: f64 = 0.0, y: f64 = 0.0,
+    w: f64, h: f64, depth: f64 = 0.0,
+}
+
+priv fn graphic_scalar(raw: str) -> f64 {
+    if raw.is_empty() { return 0.0 }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c != '.' && (c < '0' || c > '9') && !(i == 0 && (c == '+' || c == '-')) { return 0.0 }
+    }
+    let value = std.num.parse_f64(raw) ?? 0.0
+    if std.f64.is_finite(value) && std.f64.abs(value) <= 1000000.0 { value } else { 0.0 }
+}
+
+priv fn graphic_scale(mut m: GraphicMatrix, sx: f64, sy: f64) {
+    m.a *= sx
+    m.c *= sx
+    m.b *= sy
+    m.d *= sy
+    m.w *= std.f64.abs(sx)
+    m.h *= std.f64.abs(sy)
+    m.x = m.x * sx + if sx < 0.0 { m.w } else { 0.0 }
+    m.y = m.y * sy + if sy < 0.0 { m.h } else { 0.0 }
+    m.depth = m.depth * sy + if sy < 0.0 { m.h } else { 0.0 }
+}
+
+priv fn graphic_fit(mut m: GraphicMatrix, w: u64, h: u64, total: bool, keep: bool) {
+    if w == 0 && h == 0 { return }
+    let height = if total { m.h } else { m.h - m.depth }
+    let sx = if w > 0 { w.to_f64() / m.w } else { 0.0 }
+    let sy = if h > 0 && height > 0.00001 { h.to_f64() / height } else { 0.0 }
+    if sx == 0.0 { sx = sy }
+    if sy == 0.0 { sy = sx }
+    if keep { sx = std.f64.min(sx, sy); sy = sx }
+    if sx > 0.0 && sy > 0.0 { graphic_scale(mut m, sx, sy) }
+}
+
+priv fn graphic_rotate(mut m: GraphicMatrix, degrees: f64, origin: str) {
+    let radians = std.f64.rem_euclid(degrees, 360.0) * 0.017453292519943295
+    let (sin, cos) = std.f64.sin_cos(radians)
+    if std.f64.abs(cos) < 0.000000001 { cos = 0.0 }
+    if std.f64.abs(sin) < 0.000000001 { sin = 0.0 }
+    let ox = if origin.is_empty() || origin.contains("l") { 0.0 }
+        else if origin.contains("r") { m.w } else { m.w / 2.0 }
+    let oy = if origin.is_empty() || origin.contains("B") { m.depth }
+        else if origin.contains("t") { m.h } else if origin.contains("b") { 0.0 } else { m.h / 2.0 }
+    let left = std.f64.min(0.0, m.w * cos) + std.f64.min(0.0, -m.h * sin)
+    let bottom = std.f64.min(0.0, m.w * sin) + std.f64.min(0.0, m.h * cos)
+    let a = m.a * cos - m.b * sin
+    let c = m.c * cos - m.d * sin
+    let x = m.x * cos - m.y * sin - left
+    let w = std.f64.abs(m.w * cos) + std.f64.abs(m.h * sin)
+    m.depth += ox * sin + oy * cos - oy - bottom
+    m.b = m.a * sin + m.b * cos
+    m.d = m.c * sin + m.d * cos
+    m.y = m.x * sin + m.y * cos - bottom
+    m.h = std.f64.abs(m.w * sin) + std.f64.abs(m.h * cos)
+    m.a = a
+    m.c = c
+    m.x = x
+    m.w = w
+    // Wrapping a rotated box in a horizontal list never gives the list
+    // a negative height or depth. Preserve that space before the next fit.
+    if m.depth < 0.0 {
+        m.h -= m.depth
+        m.y -= m.depth
+        m.depth = 0.0
+    } else if m.depth > m.h { m.h = m.depth }
+}
+
+priv fn graphic_measure(item: GraphicSize, slot: u64, opts: str, context: GraphicContext) -> GraphicBox {
+    let view = graphic_region(opts, item.w, item.h)
+    let pw = item.w
+    let ph = item.h
+    if view.source_w != 0 {
+        if view.view_w <= 0 || view.view_h <= 0 { return GraphicBox {} }
+        pw = view.view_w.to_u64()
+        ph = view.view_h.to_u64()
+    }
+    if pw == 0 || ph == 0 || pw > 2000000000 || ph > 2000000000 { return GraphicBox {} }
+    let sw = if view.source_w == 0 && item.exact_w > 0.0 { item.exact_w } else { pw.to_f64() }
+    let sh = if view.source_h == 0 && item.exact_h > 0.0 { item.exact_h } else { ph.to_f64() }
+    let m = GraphicMatrix { w: sw, h: sh, a: sw, d: sh }
+    let origin = plot_option(opts, "origin")
+    let keep = opts.contains("keepaspectratio") && plot_option(opts, "keepaspectratio") != "false"
+    let width: u64 = 0
+    let height: u64 = 0
+    let total = false
+    for token in plot_split(opts, ',') {
+        let (key, raw) = plot_key(token)
+        if key == "width" { width = graphic_length_in(raw, context) }
+        else if key == "height" || key == "totalheight" {
+            height = graphic_length_in(raw, context)
+            total = key == "totalheight"
+        } else if key == "scale" {
+            let factor = graphic_scalar(raw)
+            if factor != 0.0 && std.f64.abs(factor) <= 1000.0 { graphic_scale(mut m, factor, factor) }
+        } else if key == "angle" {
+            graphic_fit(mut m, width, height, total, keep)
+            width = 0
+            height = 0
+            total = false
+            graphic_rotate(mut m, graphic_scalar(raw), origin)
+        }
+        if m.w < 0.00001 || m.h < 0.00001 || m.w > 2000000000.0 || m.h > 2000000000.0 {
+            return GraphicBox {}
+        }
+    }
+    graphic_fit(mut m, width, height, total, keep)
+    graphic_finish(m, move view, slot)
+}
+
+priv fn graphic_finish(m: GraphicMatrix, move view: GraphicTransform, slot: u64) -> GraphicBox {
+    if m.w < 0.5 || m.h < 0.5 || m.w > 2000000.0 || m.h > 2000000.0 { return GraphicBox {} }
+    let w = std.f64.round(m.w).to_u64()
+    let h = std.f64.round(m.h).to_u64()
+    let depth = std.f64.round(std.f64.max(0.0, std.f64.min(m.h, m.depth))).to_u64()
+    if view.source_w > 0 || m.a < 0.0 || m.d < 0.0 || m.b != 0.0 || m.c != 0.0 || m.x != 0.0 || m.y != 0.0 {
+        view.a = std.f64.round(m.a).to_i64()
+        view.b = std.f64.round(m.b).to_i64()
+        view.c = std.f64.round(m.c).to_i64()
+        view.d = std.f64.round(m.d).to_i64()
+        view.x = std.f64.round(m.x).to_i64()
+        view.y = std.f64.round(m.y).to_i64()
+    }
+    GraphicBox { slot, w, h, depth, transform: view }
+}
+
+pub fn graphic_scope(opts: str) -> u64 {
+    if !opts.contains("bloodscope") { return 0 }
+    let value = plot_option(opts, "bloodscope")
+    if value.len() > 16 { return 0 }
+    let scope: u64 = 0
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < '0' || c > '9' { return 0 }
+        scope = scope * 10 + (c - '0').to_u64()
+    }
+    scope
+}
+
+pub fn graphic_draft(opts: str) -> bool {
+    if !opts.contains("draft") { return false }
+    let draft = false
+    for token in plot_split(opts, ',') {
+        let (key, raw) = plot_key(token)
+        if key == "draft" { draft = std.text.ascii_lower_str(raw) != "false" }
+        else if key == "final" { draft = false }
+    }
+    draft
+}
+
+pub fn graphic_box(sizes: Vec<GraphicSize>, name: str, opts: str, context: GraphicContext) -> GraphicBox {
+    if graphic_draft(opts) { return GraphicBox {} }
+    let search = graphic_scope(opts)
+    let page = graphic_page(opts)
+    let pagebox = graphic_pagebox(opts)
+    for i in 0..sizes.len() {
+        if sizes[i].search == search && sizes[i].path == name && sizes[i].page == page && sizes[i].pagebox == pagebox {
+            return graphic_measure(sizes[i], i + 1, opts, context)
+        }
+    }
+    GraphicBox {}
+}
+
+pub fn graphic_options_start(tex: str, end: u64) -> u64 {
+    let pos = cli_skip_ws_comments(tex, end)
+    if pos < tex.len() && tex.byte(pos) == '*' { pos + 1 } else { pos }
+}
+
+pub fn graphic_read(sizes: Vec<GraphicSize>, src: str, start: u64, width: u64) -> GraphicBox {
+    graphic_read_in(sizes, src, start, graphic_context(PageFrame {}, width, 10, true))
+}
+
+priv fn graphic_read_in(sizes: Vec<GraphicSize>, src: str, start: u64, context: GraphicContext) -> GraphicBox {
+    graphic_read_nested(sizes, src, start, context, 0)
+}
+
+pub fn graphic_wrapper(cmd: str) -> bool {
+    cmd == "\\rotatebox" || cmd == "\\scalebox" || cmd == "\\resizebox" || cmd == "\\reflectbox"
+}
+
+// A graphic-only wrapper operates on the fitted box, not on the markup
+// spelling its body. Let the ordinary text path handle mixed contents.
+priv fn graphic_read_nested(
+    sizes: Vec<GraphicSize>, src: str, start: u64, context: GraphicContext, depth: u64,
+) -> GraphicBox {
+    if depth > 32 { return GraphicBox {} }
+    let at = cli_skip_ws_comments(src, start)
+    if at >= src.len() || src.byte(at) != '\\' { return GraphicBox {} }
+    if !tex_keyword(src, at, "\\includegraphics") {
+        let pos = at + 1
+        while pos < src.len() && cli_is_cmd_char(src.byte(pos)) { pos += 1 }
+        let cmd = src[at..pos]
+        if !graphic_wrapper(cmd) { return GraphicBox {} }
+        let total = cmd == "\\resizebox" && pos < src.len() && src.byte(pos) == '*'
+        if total { pos += 1 }
+        let options = ""
+        if cmd == "\\rotatebox" {
+            let (has, raw, stop) = cli_read_opt_bracket(src, pos)
+            if has { options = raw; pos = stop }
+        }
+        let first = ""
+        let second = ""
+        if cmd != "\\reflectbox" {
+            let (valid, raw, stop) = cli_read_braced(src, pos)
+            if !valid { return GraphicBox {} }
+            first = cli_trim_reference(raw)
+            pos = stop
+        }
+        if cmd == "\\scalebox" {
+            let (valid, raw, stop) = cli_read_opt_bracket(src, pos)
+            if valid { second = cli_trim_reference(raw); pos = stop }
+        } else if cmd == "\\resizebox" {
+            let (valid, raw, stop) = cli_read_braced(src, pos)
+            if !valid { return GraphicBox {} }
+            second = cli_trim_reference(raw)
+            pos = stop
+        }
+        pos = cli_skip_ws_comments(src, pos)
+        if pos >= src.len() || src.byte(pos) != '{' { return GraphicBox {} }
+        let inner = graphic_read_nested(sizes, src, pos + 1, context, depth + 1)
+        if inner.slot == 0 { return GraphicBox {} }
+        let close = cli_skip_ws_comments(src, inner.after)
+        if close >= src.len() || src.byte(close) != '}' { return GraphicBox {} }
+        let view = inner.transform
+        let w = inner.w.to_f64()
+        let h = inner.h.to_f64()
+        let m = GraphicMatrix { a: w, d: h, w, h, depth: inner.depth.to_f64() }
+        if view.a != 0 || view.b != 0 || view.c != 0 || view.d != 0 {
+            m.a = view.a.to_f64()
+            m.b = view.b.to_f64()
+            m.c = view.c.to_f64()
+            m.d = view.d.to_f64()
+            m.x = view.x.to_f64()
+            m.y = view.y.to_f64()
+        }
+        if cmd == "\\resizebox" {
+            let fit_w = graphic_length_in(first, context)
+            let fit_h = graphic_length_in(second, context)
+            graphic_fit(mut m, fit_w, fit_h, total, false)
+        } else if cmd == "\\rotatebox" {
+            let angle = graphic_scalar(first)
+            let units = graphic_scalar(plot_option(options, "units"))
+            if std.f64.abs(units) > 0.000001 { angle = angle * 360.0 / units }
+            let origin = plot_option(options, "origin")
+            if !options.is_empty() && origin.is_empty() { origin = "c" }
+            graphic_rotate(mut m, angle, origin)
+        } else if cmd == "\\reflectbox" {
+            graphic_scale(mut m, -1.0, 1.0)
+        } else {
+            let horizontal = graphic_scalar(first)
+            let vertical = if second.is_empty() { horizontal } else { graphic_scalar(second) }
+            graphic_scale(mut m, horizontal, vertical)
+        }
+        // The viewport and clip survive outer transforms. Replace, rather
+        // than compound, the coefficients inherited from the inner box.
+        view.a = 0
+        view.b = 0
+        view.c = 0
+        view.d = 0
+        view.x = 0
+        view.y = 0
+        let box = graphic_finish(m, move view, inner.slot)
+        box.start = inner.start
+        box.after = close + 1
+        return box
+    }
+    let start_opts = graphic_options_start(src, at + 16)
+    let (_, opts, after) = cli_read_opt_bracket(src, start_opts)
+    let (ok, name, end) = cli_read_braced(src, after)
+    if !ok { return GraphicBox {} }
+    let item = graphic_box(sizes, cli_trim_reference(name), opts, context)
+    if start_opts > at + 16 && src.byte(start_opts - 1) == '*' { item.transform.clip = true }
+    item.start = at
+    item.after = end
+    item
+}
+
+pub fn graphic_place(mut images: Vec<PdfImage>, box: GraphicBox, page: u64, x: u64, y: u64) {
+    if box.slot == 0 { return }
+    images.push(PdfImage {
+        slot: box.slot, transform: box.transform.clone(), page, x_x100: x, y_x100: y, w_x100: box.w, h_x100: box.h,
+        pixel_w: 0, pixel_h: 0, bits_per_comp: 8, colors: 3, is_jpeg: false, data: [],
+    })
+}
+
+
+// A line of images is one horizontal box. Compute its natural height
+// before choosing the sheet. In TeX the included images share a baseline,
+// so shorter pictures line up with the bottom of the tallest picture.
+pub struct GraphicRow {
+    pub items: Vec<GraphicBox> = [],
+    pub gaps: Vec<u64> = [],
+    pub flexible: Vec<bool> = [],
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub depth: u64 = 0,
+    pub fill: u64 = 0,
+    pub after: u64 = 0,
+    pub leading: i64 = 0,
+    pub forced: bool = false,
+}
+
+pub fn graphic_skip(raw: str, size: u64) -> i64 {
+    let value = cli_trim_reference(raw)
+    if value.is_empty() { return 0 }
+    let (ok, fixed) = plot_dimension(value, 100)
+    if value.ends_with("em") || value.ends_with("ex") {
+        let (numeric, factor, _) = layout_parse_signed_x100(value, 0)
+        if numeric && factor >= -100000 && factor <= 100000 {
+            let amount = factor * size.to_i64()
+            return if value.ends_with("ex") { amount * 43 / 100 } else { amount }
+        }
+    }
+    if ok && fixed > -2000000 && fixed < 2000000 { fixed } else { 0 }
+}
+
+// A local group around a single image still belongs to the horizontal
+// list. Resolve only nonprinting path declarations here. Other group
+// contents need normal layout, so leave the whole group untouched.
+priv fn graphic_row_item(
+    sizes: Vec<GraphicSize>, src: str, start: u64, context: GraphicContext,
+) -> GraphicBox {
+    let pos = cli_skip_ws_comments(src, start)
+    let groups: u64 = 0
+    while pos < src.len() {
+        if src.byte(pos) == '{' {
+            groups += 1
+            pos = cli_skip_ws_comments(src, pos + 1)
+            continue
+        }
+        let command = if tex_keyword(src, pos, "\\graphicspath") { "\\graphicspath" }
+            else if tex_keyword(src, pos, "\\declaregraphicsextensions") { "\\DeclareGraphicsExtensions" }
+            else { "" }
+        if command.is_empty() { break }
+        let (valid, _, next) = cli_read_braced(src, pos + command.len())
+        if !valid { return GraphicBox {} }
+        pos = cli_skip_ws_comments(src, next)
+    }
+    let box = graphic_read_in(sizes, src, pos, context)
+    if box.slot == 0 { return box }
+    while groups > 0 {
+        let close = cli_skip_ws_comments(src, box.after)
+        if close >= src.len() || src.byte(close) != '}' { return GraphicBox {} }
+        box.after = close + 1
+        groups -= 1
+    }
+    box
+}
+
+pub fn graphic_row(
+    sizes: Vec<GraphicSize>, src: str, start: u64, context: GraphicContext, allow_overflow: bool,
+) -> GraphicRow {
+    let row = GraphicRow {}
+    let width = context.width
+    let size = context.size
+    let pos = start
+    let gap: u64 = 0
+    let flexible = false
+    while pos < src.len() {
+        let box = graphic_row_item(sizes, src, pos, context)
+        if box.slot == 0 { break }
+        if !allow_overflow && !row.items.is_empty() && row.width + gap + box.w > width * 100 + 50 { break }
+        row.gaps.push(gap)
+        row.flexible.push(flexible)
+        if flexible { row.fill += 1 }
+        let above = std.num.max(row.height - row.depth, box.h - box.depth)
+        row.depth = std.num.max(row.depth, box.depth)
+        row.height = above + row.depth
+        row.width += box.w + gap
+        row.after = box.after
+        row.items.push(box)
+        pos = cli_skip_ws_comments(src, row.after)
+        if tex_keyword(src, pos, "\\\\") || tex_keyword(src, pos, "\\newline") {
+            let next = pos + if tex_keyword(src, pos, "\\\\") { 2 } else { 8 }
+            if next < src.len() && src.byte(next) == '*' { next += 1 }
+            let (_, raw, end) = cli_read_opt_bracket(src, next)
+            row.leading = graphic_skip(raw, size)
+            row.forced = true
+            row.after = end
+            break
+        }
+        flexible = false
+        gap = 0
+        if tex_keyword(src, pos, "\\hfill") {
+            flexible = true
+            pos += 6
+        } else if tex_keyword(src, pos, "\\hspace") {
+            let p = pos + 7
+            if p < src.len() && src.byte(p) == '*' { p += 1 }
+            let (has, skip, tail) = cli_read_braced(src, p)
+            if !has { break }
+            if cli_trim_reference(skip) == "\\fill" { flexible = true }
+            else { gap = graphic_length_in(skip, context) }
+            pos = tail
+        } else if tex_keyword(src, pos, "\\qquad") {
+            gap = size * 200
+            pos += 6
+        } else if tex_keyword(src, pos, "\\quad") {
+            gap = size * 100
+            pos += 5
+        } else if pos > row.after {
+            let sep = src[row.after..pos]
+            if sep.contains("\n\n") { break }
+            if !sep.starts_with("%") { gap = size * 25 }
+        }
+        pos = cli_skip_ws_comments(src, pos)
+    }
+    row
+}
+
+// Place an already measured row in the requested alignment. Keep the glue
+// cumulative, avoiding a rounding error at the far edge of a long row.
+pub fn graphic_place_row(
+    mut images: Vec<PdfImage>, row: GraphicRow, page: u64,
+    left: u64, available: u64, bottom: u64, align: u64,
+) {
+    let room = if available > row.width { available - row.width } else { 0 }
+    let x = left
+    if row.fill == 0 {
+        if align == 1 {
+            if available >= row.width { x += room / 2 }
+            else if (row.width - available) / 2 <= x { x -= (row.width - available) / 2 }
+        } else if align == 2 { x += room }
+    }
+    let used: u64 = 0
+    for i in 0..row.items.len() {
+        x += row.gaps[i]
+        if row.flexible[i] && row.fill > 0 {
+            x += (used + 1) * room / row.fill - used * room / row.fill
+            used += 1
+        }
+        graphic_place(mut images, row.items[i], page, x, bottom + row.depth - row.items[i].depth)
+        x += row.items[i].w
+    }
+}
+
+test "graphicx keeps the baseline through rotation and respects option order" {
+    let sizes: Vec<GraphicSize> = [GraphicSize { path: "p", w: 18000, h: 12000 }]
+    let context = graphic_context(PageFrame {}, 344, 10, true)
+    let repeated = graphic_box(sizes, "p", "scale=.75,scale=.5", context)
+    assert repeated.w == 6750 && repeated.h == 4500
+    let rotated = graphic_box(sizes, "p", "angle=90,origin=c", context)
+    assert rotated.w == 12000 && rotated.h == 18000 && rotated.depth == 3000
+    assert rotated.transform.b == 18000 && rotated.transform.c == -12000
+    let nested = graphic_read(sizes, r"\resizebox*{!}{90bp}{\rotatebox[origin=c]{90}{\includegraphics{p}}}", 0, 344)
+    assert nested.slot == 1 && nested.h >= 8998 && nested.h <= 9000
+    assert nested.depth == 1500
+    let mixed = graphic_read(sizes, r"\reflectbox{\includegraphics{p} and text}", 0, 344)
+    assert mixed.slot == 0
+}
+
+test "graphicx preserves natural dimensions and resolves nearby width registers" {
+    let frame = standard_page_frame(DocOptions { two_columns: true })
+    let context = graphic_context(frame, frame.column_width(), 10, false)
+    let full = graphic_length_in(r"\textwidth", context)
+    let column = graphic_length_in(r"\columnwidth", context)
+    assert full > 2 * column
+    let half = graphic_length_in(r"\dimexpr(\linewidth-8bp)/2\relax", context)
+    assert half * 2 + 799 <= column && half * 2 + 801 >= column
+    let mini = graphic_context(frame, 92, 10, true)
+    assert graphic_length_in(r".5\textwidth", mini) == 4600
+    let sizes: Vec<GraphicSize> = [GraphicSize { path: "p", w: 10000, h: 5000 }]
+    let view = graphic_box(sizes, "p", "pagebox=trimbox", context)
+    assert view.transform.source_w == 0
+    assert !graphic_draft("draft=true,draft=false")
+}
+
+test "graphicx picks a scoped resource for a nested image" {
+    let sizes: Vec<GraphicSize> = [
+        GraphicSize { path: "plot", w: 1000, h: 2000 },
+        GraphicSize { path: "plot", w: 4000, h: 3000, search: 1 },
+    ]
+    let src = r"\includegraphics{plot}\hfill{\graphicspath{{data/}}\reflectbox{\includegraphics[bloodscope=1]{plot}}}"
+    let row = graphic_row(sizes, src, 0, graphic_context(PageFrame {}, 300, 10, true), false)
+    assert row.items.len() == 2 && row.items[0].slot == 1 && row.items[1].slot == 2
+    assert row.fill == 1 && row.width == 5000 && row.after == src.len()
+    assert row.items[1].transform.a == -4000 && row.items[1].transform.x == 4000
+}

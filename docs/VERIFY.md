@@ -1,26 +1,16 @@
-# BloodTex Verification Guide and Status
+# Verifying BloodTex
 
-Status: **UNVERIFIED — NOT AT PARITY**. All 42 cases in [manifest.json](../tests/parity/manifest.json) remain `pending_unverified` for BloodTex. A 42-case reference LaTeX oracle run has completed (28 passed; 14 non-passed), but no BloodTex corpus parity or full Blood `0.0.22` project verification is claimed; `parity_claimed` remains `false`.
+Follow the [toolchain guide](TOOLCHAIN.md) to build with the version pinned in [package.blood](../package.blood). Run these commands from the repository root.
 
-## Current baseline and prior findings
+```powershell
+blood check
+blood lint
+blood test
+blood build
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\verify_extended_features.ps1
+```
 
-- **Pinned toolchain target**: [package.blood](../package.blood) pins `anomalyco/blood` toolchain `"0.0.22"`, entry `bloodtex.main`, capabilities `[.Fs, .Env, .Stdio]`.
-- **Prior isolated Blood `0.0.21` findings (not `0.0.22` verification)**:
-  - An initial isolated Blood `0.0.21` scratch check reported duplicate `bloodtex.is_ascii_ws` in [cli.blood](../cli.blood) and [layout.blood](../layout.blood), and an unterminated string at [parser.blood](../parser.blood#L321).
-  - After renaming the helpers (`cli_is_ascii_ws` in [cli.blood](../cli.blood), `layout_is_ascii_ws` in [layout.blood](../layout.blood)) and changing line 321 in [parser.blood](../parser.blood#L321) to `r"${x"`, the next isolated `0.0.21` check reported a `syntax_error` at [parser.blood](../parser.blood#L316) for `"${x$}"`.
-  - Do **not** claim Blood `0.0.22` verification from any `0.0.21` result.
-- **Observed CLI contract** (static inspection of [cli.blood](../cli.blood)):
-  - `bloodtex [options] <input.tex>`
-  - Options: `-o, --output <path>`, `-h, --help`, and `--` end-of-options marker.
-  - Exit codes: `0` on success/help, `1` on parse or I/O error, `2` on CLI usage error.
-  - Parse diagnostics format: `<path>:<line>:<column>: error: <message>` followed by the source line and caret line when available.
-- **Observed PDF writer behavior** (static inspection of [pdf.blood](../pdf.blood)):
-  - Emits PDF 1.4 (`%PDF-1.4\n` ... `%%EOF\n`), uncompressed content streams, Type1 `/Helvetica` and `/Helvetica-Bold` with `/Encoding /WinAnsiEncoding`, and a traditional 20-byte `xref` table.
-  - Note for Unicode cases (`uni-01`..`uni-04`): `pdf.blood` currently octal-escapes raw UTF-8 bytes inside `/WinAnsiEncoding` literal strings. Under PDF WinAnsiEncoding (Windows-1252), multi-byte UTF-8 sequences (e.g., `caf\303\251`) decode as mojibake (`cafÃ©`) rather than `é`. [run_parity.ps1](../tests/parity/run_parity.ps1) intentionally decodes single-byte PDF strings strictly as WinAnsi (unless UTF-16BE BOM or `pdftotext` is used) so this encoding gap is exposed instead of masked.
-- **Observed host environment**:
-  - Windows PowerShell `5.1.26100.10248`
-  - Python `3.11` (`$env:LOCALAPPDATA\Programs\Python\Python311\python.exe`)
-  - `pdftotext`, `pdfinfo`, `qpdf`, `pdftoppm`, `pdflatex`, `xelatex`: all `NOT_FOUND` on `PATH` during runner authoring.
+The [42-case manifest](../tests/parity/manifest.json) covers successful compilations and expected failures. For measured layout comparisons, see [fonts, page geometry, paragraph breaks, fixed figures and TikZ](PARITY.md). The [Refract checks](REFRACT.md#test-an-integration-without-editing-the-host) compile a temporary host and exercise its preview, selection and navigation paths, including pages with changed and restored margins.
 
 ## Parity runner usage
 
@@ -46,10 +36,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\parity\run_parit
 
 ### 3. Execute against a built BloodTex binary
 
-Once the Blood `0.0.22` build produces `bloodtex.exe`, run:
+Run the corpus against the executable from the current build.
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\parity\run_parity.ps1 -BloodTexPath <path\to\bloodtex.exe>
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\parity\run_parity.ps1 -BloodTexPath .\bloodtex.exe
 ```
 
 Useful flags:
@@ -92,17 +82,30 @@ Per-case artifacts written under `<OutputRoot>\<case-id>\`:
    - Extracts text via `pdftotext -enc UTF-8 <pdf> -` when available, otherwise via the built-in PDF content-stream tokenizer (`BT`/`ET`, case-sensitive `Tf`/`Tm`/`Td`/`TD`/`T*`/`Tj`/`TJ`/`'`/`"`, nested literal parens, octal/escape decoding, hex strings including UTF-16BE BOM, single `/FlateDecode` zlib decompression, and WinAnsi single-byte decoding).
    - Checks every string in `assertions.required_text` (exact match; notes whitespace-collapsed matches as failures with explanation) and rejects any string in `assertions.absent_text`.
 
-## Limitations and remaining gates before declaring parity
+## Interpreting results
 
-Passing `run_parity.ps1` alone does **not** establish LaTeX parity. All of the following remain required per [docs/PARITY.md](./PARITY.md):
+The runner records outcomes for the selected executable and test sources. Keep the toolchain version, the report files, and any failed case directories together. The manifest tracks fixtures, so its status fields alone do not describe a current build. Passing the corpus still leaves typography, package semantics and application integration to the separate comparisons above.
 
-1. **Blood `0.0.22` toolchain gate**: record actual `blood --version` (`0.0.22`), `blood check`, `blood lint`, `blood test`, and `blood build` outputs once the `0.0.22` toolchain is ready.
-2. **Real corpus execution**: run `run_parity.ps1 -BloodTexPath <built bloodtex.exe>` across all 42 cases and inspect `results.json`, `results.md`, stderr logs, and PDF artifacts. Keep cases `pending_unverified` in `manifest.json` until verified against real output.
-3. **External PDF validation**: `qpdf` 12.4.4 is now installed per-user and verified; use its explicit bin path or `-AdditionalSearchPaths` for PDF 1.5+ XRef streams and deep syntax checks. `pdfinfo` and `pdftotext` remain available. BloodTex PDF validation is still pending; the built-in extractor intentionally does not decode `/ToUnicode` CMaps or FlateDecode predictors > 1 and emits warnings when encountered.
-4. **Reference LaTeX oracle comparison**: run `pdflatex` (and `xelatex` for `uni-01`..`uni-04`) with `-interaction=nonstopmode -halt-on-error` into an isolated `out/reference/<case-id>/` directory when a TeX distribution is available.
-5. **Visual rendering inspection**: rasterize pages (e.g., `pdftoppm -png`) and visually verify font sizes (`sty-02`), style scoping/reversion (`sty-04`), math layout, table rules, headers/footers, float placement, link annotations, and complex/RTL script shaping (`uni-03`).
+## Historical runner notes for Blood 0.0.21 and 0.0.22
 
-## Executed verification log (this session)
+- **Prior isolated Blood `0.0.21` findings (not `0.0.22` verification)**:
+  - An initial isolated Blood `0.0.21` scratch check reported duplicate `bloodtex.is_ascii_ws` in [cli.blood](../cli.blood) and [layout.blood](../layout.blood), and an unterminated string at [parser.blood](../parser.blood#L321).
+  - After renaming the helpers (`cli_is_ascii_ws` in [cli.blood](../cli.blood), `layout_is_ascii_ws` in [layout.blood](../layout.blood)) and changing line 321 in [parser.blood](../parser.blood#L321) to `r"${x"`, the next isolated `0.0.21` check reported a `syntax_error` at [parser.blood](../parser.blood#L316) for `"${x$}"`.
+  - Do **not** claim Blood `0.0.22` verification from any `0.0.21` result.
+- **Observed CLI contract** (static inspection of [cli.blood](../cli.blood)):
+  - `bloodtex [options] <input.tex>`
+  - Options: `-o, --output <path>`, `-h, --help`, and `--` end-of-options marker.
+  - Exit codes: `0` on success/help, `1` on parse or I/O error, `2` on CLI usage error.
+  - Parse diagnostics format: `<path>:<line>:<column>: error: <message>` followed by the source line and caret line when available.
+- **Observed PDF writer behavior** (static inspection of [pdf.blood](../pdf.blood)):
+  - Emits PDF 1.4 (`%PDF-1.4\n` ... `%%EOF\n`), uncompressed content streams, Type1 `/Helvetica` and `/Helvetica-Bold` with `/Encoding /WinAnsiEncoding`, and a traditional 20-byte `xref` table.
+  - Note for Unicode cases (`uni-01`..`uni-04`): `pdf.blood` currently octal-escapes raw UTF-8 bytes inside `/WinAnsiEncoding` literal strings. Under PDF WinAnsiEncoding (Windows-1252), multi-byte UTF-8 sequences (e.g., `caf\303\251`) decode as mojibake (`cafÃ©`) rather than `é`. [run_parity.ps1](../tests/parity/run_parity.ps1) intentionally decodes single-byte PDF strings strictly as WinAnsi (unless UTF-16BE BOM or `pdftotext` is used) so this encoding gap is exposed instead of masked.
+- **Observed host environment**:
+  - Windows PowerShell `5.1.26100.10248`
+  - Python 3.11
+  - `pdftotext`, `pdfinfo`, `qpdf`, `pdftoppm`, `pdflatex`, `xelatex`: all `NOT_FOUND` on `PATH` during runner authoring.
+
+## Historical verification log
 
 Runner validation and synthetic self-tests were delegate-reported; the parent independently parsed the PowerShell scripts and ran manifest/dry-run validation. The parent also ran isolated Blood 0.0.21 scratch checks and a CLI smoke compilation; these are preliminary only and do not verify Blood 0.0.22. The 42-case reference LaTeX oracle run has now completed with real output (28 passed; 14 non-passed), and the parent independently validated its runner/report and all 31 PDFs/55 PNGs with Poppler and byte checks. **No BloodTex corpus execution or parity claim occurred; direct visual inspection remains pending because vision is disabled.**
 

@@ -1,0 +1,882 @@
+namespace bloodtex
+
+priv fn tex_substitute(body: str, args: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        if body.byte(i) == '#' && i + 1 < n {
+            let d = body.byte(i + 1)
+            if d >= '1' && d <= '9' {
+                let idx = (d - '1').to_u64()
+                if idx < args.len() {
+                    out.push_str(args[idx])
+                    i += 2
+                    continue
+                }
+            } else if d == '#' {
+                out.push_byte('#')
+                i += 2
+                continue
+            }
+        }
+        let step = uni_utf8_len(body, i)
+        let k: u64 = 0
+        while k < step && i + k < n {
+            out.push_byte(body.byte(i + k))
+            k += 1
+        }
+        i += if step == 0 { 1 } else { step }
+    }
+    out.into_str_lossy()
+}
+
+priv fn tex_layout_counter(name: str, declared: Vec<str>) -> bool {
+    for custom in declared { if custom == name { return true } }
+    division_rank(name) < 7 || name == "secnumdepth" || name == "tocdepth" || name == "page"
+        || name == "equation" || name == "figure" || name == "table" || name == "footnote"
+        || name == "enumi" || name == "enumii" || name == "enumiii" || name == "enumiv"
+}
+
+// One store per document. Arguments are expanded on demand in source order.
+// Numeric scans are bounded independently from replacement text expansion.
+priv struct TexMachine {
+    store: TexStore = TexStore {},
+    theorem_names: Vec<str> = [],
+    global_next: bool = false,
+    unless_next: bool = false,
+    remaining: u64 = 1000000,
+    emitted: u64 = 0,
+    offset: u64 = 0,
+    message: str = "",
+}
+
+pub struct TexExpansion {
+    pub text: str,
+    pub offset: u64 = 0,
+    pub message: str = "",
+}
+
+priv struct TexStep {
+    next: u64 = 0,
+    text: str = "",
+    expand: bool = false,
+}
+
+priv fn tex_error(mut m: TexMachine, msg: str) -> TexStep {
+    if m.message.is_empty() { m.message = msg.clone() }
+    TexStep {}
+}
+
+priv fn tex_number_error(mut m: TexMachine, code: u64, dim: bool) -> TexStep {
+    if code == 2 && dim { return tex_error(mut m, "Dimension too large") }
+    if code == 2 { return tex_error(mut m, "Arithmetic overflow") }
+    if code == 3 { return tex_error(mut m, "Illegal unit of measure (pt inserted)") }
+    if code == 4 { return tex_error(mut m, "Arithmetic overflow (division by zero)") }
+    if code == 5 { return tex_error(mut m, "Missing ) inserted for expression") }
+    if code == 6 { return tex_error(mut m, "TeX capacity exceeded while scanning a number") }
+    tex_error(mut m, "Missing number, treated as zero")
+}
+
+priv fn tex_read_group(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    if !store.special_codes { return cli_read_braced(src, start) }
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || tex_category(store, src.byte(p).to_u64()) != 1 { return (false, "", start) }
+    let i = p + 1
+    let depth: u64 = 1
+    while i < src.len() {
+        let cat = tex_category(store, src.byte(i).to_u64())
+        if cat == 0 { i = tex_command_end(store, src, i); continue }
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 1 { depth += 1 }
+        if cat == 2 {
+            depth -= 1
+            if depth == 0 { return (true, src[p + 1..i].clone(), i + 1) }
+        }
+        i += uni_utf8_len(src, i)
+    }
+    (false, "", start)
+}
+
+priv fn tex_argument(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 { return tex_read_group(store, src, p) }
+    let end = if cat == 0 { tex_command_end(store, src, p) } else { p + uni_utf8_len(src, p) }
+    (true, src[p..end].clone(), end)
+}
+
+priv fn tex_name_at(store: TexStore, src: str, start: u64) -> (str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return ("", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 13 {
+        let end = p + uni_utf8_len(src, p)
+        let c = src[p..end]
+        return ("active:$c", end)
+    }
+    if cat != 0 { return ("", start) }
+    let end = tex_command_end(store, src, p)
+    (src[p + 1..end].clone(), end)
+}
+
+priv fn tex_expanded_name(mut m: TexMachine, src: str, start: u64, depth: u64) -> (str, u64) {
+    let q = start
+    let nested: u64 = 0
+    while q < src.len() {
+        if src.byte(q) != '\\' { q += 1; continue }
+        let end = tex_command_end(m.store, src, q)
+        let cmd = src[q + 1..end]
+        if cmd == "csname" { nested += 1 }
+        if cmd == "endcsname" {
+            if nested == 0 {
+                let raw = tex_expand_run(mut m, src[start..q].clone(), depth + 1, true)
+                return (cli_trim_reference(raw), end)
+            }
+            nested -= 1
+        }
+        q = end
+    }
+    ("", start)
+}
+
+priv fn tex_target(mut m: TexMachine, src: str, start: u64, depth: u64) -> (str, u64) {
+    let (name, after) = tex_name_at(m.store, src, start)
+    if name == "csname" { return tex_expanded_name(mut m, src, after, depth) }
+    (name, after)
+}
+
+priv fn tex_definition(mut m: TexMachine, cmd: str, src: str, start: u64, depth: u64) -> TexStep {
+    let (name, p) = tex_target(mut m, src, start, depth)
+    if name.is_empty() { return tex_error(mut m, "Missing control sequence inserted") }
+    let global = m.global_next || cmd == "gdef" || cmd == "xdef"
+    m.global_next = false
+    if cmd == "let" {
+        let rhs = tex_after_equals(m.store, src, p)
+        let (target, next) = tex_name_at(m.store, src, rhs)
+        if !target.is_empty() {
+            let slot = tex_resolve(m.store, target)
+            if slot < m.store.rows.len() {
+                let orig = m.store.rows[slot]
+                let entry = if orig.kind <= TEX_GLUE || orig.kind == TEX_COUNTER {
+                    TexBinding { name: name.clone(), kind: TEX_ALIAS, body: orig.name.clone() }
+                } else { tex_copy_binding(orig, name) }
+                tex_assign(mut m.store, entry, global)
+            } else {
+                tex_assign(mut m.store, TexBinding { name, kind: TEX_ALIAS, body: target }, global)
+            }
+            return TexStep { next }
+        }
+        if rhs >= src.len() { return tex_error(mut m, "Missing token after let") }
+        let last = rhs + uni_utf8_len(src, rhs)
+        tex_assign(mut m.store, TexBinding { name, kind: TEX_MACRO, body: src[rhs..last].clone() }, global)
+        return TexStep { next: last }
+    }
+    let sig_start = tex_skip(m.store, src, p)
+    let q = sig_start
+    let arity: u64 = 0
+    while q < src.len() && tex_category(m.store, src.byte(q).to_u64()) != 1 {
+        if src.byte(q) == '#' {
+            if q + 1 >= src.len() || src.byte(q + 1).to_u64() != 49 + arity || arity >= 9 {
+                return tex_error(mut m, "Parameters must be numbered consecutively")
+            }
+            arity += 1
+            q += 2
+        } else { q += uni_utf8_len(src, q) }
+    }
+    let (ok, raw, after) = tex_read_group(m.store, src, q)
+    if !ok { return tex_error(mut m, "Runaway definition") }
+    let body = if cmd == "edef" || cmd == "xdef" {
+        tex_expand_run(mut m, raw, depth + 1, true)
+    } else { raw.clone() }
+    let def = TexBinding { name, kind: TEX_MACRO, arity, signature: src[sig_start..q].clone(), body }
+    tex_assign(mut m.store, def, global)
+    TexStep { next: after }
+}
+
+priv fn tex_delimited_argument(store: TexStore, src: str, start: u64, delimiter: str) -> (bool, str, u64) {
+    if delimiter.is_empty() { return tex_argument(store, src, start) }
+    let q = start
+    while q + delimiter.len() <= src.len() {
+        if src[q..q + delimiter.len()] == delimiter {
+            let (ok, arg, end) = tex_read_group(store, src, start)
+            let result = if ok && end == q { arg.clone() } else { src[start..q].clone() }
+            return (true, result, q + delimiter.len())
+        }
+        let cat = tex_category(store, src.byte(q).to_u64())
+        if cat == 1 {
+            let (ok, _, end) = tex_read_group(store, src, q)
+            if !ok { break }
+            q = end
+        } else if cat == 0 { q = tex_command_end(store, src, q) }
+        else { q += uni_utf8_len(src, q) }
+    }
+    (false, "", start)
+}
+
+priv fn tex_replacement(store: TexStore, def: TexBinding, src: str, after: u64) -> TexStep {
+    if def.arity == 0 && def.signature.is_empty() {
+        return TexStep { next: after, text: def.body.clone(), expand: true }
+    }
+    let args: Vec<str> = []
+    let cur = tex_skip(store, src, after)
+    let sig = def.signature
+    let p: u64 = 0
+    while p < sig.len() && sig.byte(p) != '#' { p += 1 }
+    if cur + p > src.len() || src[cur..cur + p] != sig[0..p] { return TexStep {} }
+    cur += p
+    while p + 1 < sig.len() {
+        p += 2
+        let d = p
+        while p < sig.len() && sig.byte(p) != '#' { p += 1 }
+        let (ok, arg, next) = tex_delimited_argument(store, src, cur, sig[d..p])
+        if !ok { return TexStep {} }
+        args.push(arg)
+        cur = next
+    }
+    TexStep { next: cur, text: tex_substitute(def.body, args), expand: true }
+}
+
+
+priv fn tex_condition(store: TexStore, name: str) -> bool {
+    if !name.starts_with("if") { return false }
+    if name == "if" || name == "ifx" || name == "iftrue" || name == "iffalse"
+            || name == "ifdim" || name == "ifnum" || name == "ifodd" || name == "ifcase"
+            || name == "ifdefined" || name == "ifcsname" || name == "ifcat" { return true }
+    let index = tex_resolve(store, name)
+    index < store.rows.len() && store.rows[index].kind == TEX_BOOL
+}
+
+priv fn tex_defined(store: TexStore, name: str) -> bool {
+    if name.is_empty() { return false }
+    if tex_binding(store, name) < store.rows.len() { return true }
+    let primitives = " relax def edef gdef xdef let expandafter csname endcsname string number the value if ifx ifcat ifnum ifdim iftrue iffalse ifodd ifcase ifdefined ifcsname else fi or numexpr dimexpr unexpanded detokenize noexpand begingroup endgroup bgroup egroup global count dimen toks skip countdef dimendef toksdef skipdef chardef newcount newskip newdimen newtoks catcode multiply advance divide "
+    primitives.contains(" $name ") || cli_is_known_control_word(name)
+}
+
+priv fn tex_compare_tokens(store: TexStore, a: str, b: str, cmd: str) -> bool {
+    if a == b { return true }
+    if a.is_empty() || b.is_empty() { return false }
+    let left_cs = a.byte(0) == '\\' && a.len() > 1
+    let right_cs = b.byte(0) == '\\' && b.len() > 1
+    if cmd == "ifcat" {
+        if left_cs || right_cs { return left_cs && right_cs }
+        return tex_category(store, a.byte(0).to_u64()) == tex_category(store, b.byte(0).to_u64())
+    }
+    if !left_cs || !right_cs { return false }
+    if cmd == "if" { return true }
+    let left = a[1..a.len()]
+    let right = b[1..b.len()]
+    let x = tex_resolve(store, left)
+    let y = tex_resolve(store, right)
+    if x >= store.rows.len() || y >= store.rows.len() {
+        return !tex_defined(store, left) && !tex_defined(store, right)
+    }
+    if x == y { return true }
+    let l = store.rows[x]
+    let r = store.rows[y]
+    if l.kind != r.kind { return false }
+    if l.kind == TEX_CHAR || l.kind == TEX_BOOL { return l.value == r.value }
+    l.kind == TEX_MACRO && l.signature == r.signature && l.arity == r.arity && l.body == r.body
+}
+
+priv fn tex_decide(mut m: TexMachine, cmd: str, src: str, pos: u64, depth: u64) -> (bool, u64, i64) {
+    if cmd == "iftrue" || cmd == "iffalse" { return (cmd == "iftrue", pos, 0) }
+    if cmd == "ifdefined" || cmd == "ifcsname" {
+        let (name, after) = if cmd == "ifcsname" { tex_expanded_name(mut m, src, pos, depth) }
+            else { tex_name_at(m.store, src, pos) }
+        return (tex_defined(m.store, name), after, 0)
+    }
+    if cmd == "ifnum" || cmd == "ifdim" || cmd == "ifodd" || cmd == "ifcase" {
+        let dim = cmd == "ifdim"
+        let lhs = tex_read_number(m.store, src, pos, dim, 0)
+        if lhs.error != 0 {
+            let _ = tex_number_error(mut m, lhs.error, dim)
+            return (false, pos, 0)
+        }
+        if cmd == "ifodd" { return (lhs.value % 2 != 0, lhs.next, 0) }
+        if cmd == "ifcase" { return (false, lhs.next, lhs.value) }
+        let op = tex_skip(m.store, src, lhs.next)
+        if op >= src.len() || (src.byte(op) != '<' && src.byte(op) != '>' && src.byte(op) != '=') {
+            let _ = tex_error(mut m, "Missing = inserted for conditional")
+            return (false, pos, 0)
+        }
+        let rhs = tex_read_number(m.store, src, op + 1, dim, 0)
+        if rhs.error != 0 {
+            let _ = tex_number_error(mut m, rhs.error, dim)
+            return (false, pos, 0)
+        }
+        let truth = if src.byte(op) == '<' { lhs.value < rhs.value }
+            else if src.byte(op) == '>' { lhs.value > rhs.value }
+            else { lhs.value == rhs.value }
+        return (truth, rhs.next, 0)
+    }
+    if cmd == "ifx" || cmd == "if" || cmd == "ifcat" {
+        let (ok1, l, a) = tex_argument(m.store, src, pos)
+        let (ok2, r, b) = tex_argument(m.store, src, a)
+        if !ok1 || !ok2 { return (false, pos, 0) }
+        if cmd == "ifx" { return (tex_compare_tokens(m.store, l, r, cmd), b, 0) }
+        let left = tex_expand_run(mut m, l, depth + 1, true)
+        let right = tex_expand_run(mut m, r, depth + 1, true)
+        return (tex_compare_tokens(m.store, left, right, cmd), b, 0)
+    }
+    let index = tex_resolve(m.store, cmd)
+    (index < m.store.rows.len() && m.store.rows[index].value != 0, pos, 0)
+}
+
+priv fn tex_choose(mut m: TexMachine, cmd: str, src: str, pos: u64, depth: u64) -> TexStep {
+    let invert = m.unless_next
+    m.unless_next = false
+    let (yes, first, choice) = tex_decide(mut m, cmd, src, pos, depth)
+    if !m.message.is_empty() { return TexStep {} }
+    let target = if cmd == "ifcase" { choice } else if yes != invert { 0 } else { -1 }
+    let branch: i64 = 0
+    let begin = first
+    let end = first
+    let have = false
+    let selected = false
+    let skip: u64 = 0
+    let i = first
+    while i < src.len() {
+        if src.byte(i) == '%' && tex_category(m.store, 37) == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if src.byte(i) != '\\' { i += 1; continue }
+        let next = tex_command_end(m.store, src, i)
+        let token = src[i + 1..next]
+        if tex_condition(m.store, token) {
+            skip += 1
+        } else if token == "fi" && skip > 0 {
+            skip -= 1
+        } else if skip == 0 && (token == "fi" || token == "else" || (cmd == "ifcase" && token == "or")) {
+            if !selected && (have || branch == target) {
+                selected = true
+                end = i
+            }
+            if token == "fi" {
+                let text = if selected { cli_trim_reference(src[begin..end]) } else { "" }
+                return TexStep { next, text, expand: true }
+            }
+            if !selected { begin = next }
+            have = token == "else"
+            branch += 1
+        }
+        i = next
+    }
+    tex_error(mut m, "Incomplete conditional (missing fi)")
+}
+
+
+priv fn tex_alloc(mut m: TexMachine, src: str, cmd: str, after: u64, depth: u64) -> TexStep {
+    let kind = tex_register_kind(cmd)
+    if cmd == "newlength" {
+        let (ok, raw, end) = tex_argument(m.store, src, after)
+        let (name, _) = tex_name_at(m.store, raw, 0)
+        if !ok || name.is_empty() { return tex_error(mut m, "Missing length register") }
+        tex_assign(mut m.store, TexBinding { name, kind }, true)
+        return TexStep { next: end }
+    }
+    let (name, p) = tex_target(mut m, src, after, depth)
+    if name.is_empty() { return tex_error(mut m, "Missing control sequence inserted") }
+    let global = m.global_next
+    m.global_next = false
+    if cmd.starts_with("new") {
+        tex_assign(mut m.store, TexBinding { name, kind }, true)
+        return TexStep { next: p }
+    }
+    let rhs = tex_after_equals(m.store, src, p)
+    let number = tex_read_number(m.store, src, rhs, false, 0)
+    if number.error != 0 { return tex_number_error(mut m, number.error, false) }
+    if number.value < 0 || number.value > 65535 { return tex_error(mut m, "Bad register code") }
+    if cmd == "chardef" {
+        tex_assign(mut m.store, TexBinding { name, kind: TEX_CHAR, value: number.value }, global)
+    } else {
+        let key = tex_register_key(kind, number.value)
+        if tex_binding(m.store, key) == m.store.rows.len() {
+            tex_assign(mut m.store, TexBinding { name: key.clone(), kind }, true)
+        }
+        tex_assign(mut m.store, TexBinding { name, kind: TEX_ALIAS, body: key }, global)
+    }
+    TexStep { next: number.next }
+}
+
+priv fn tex_token_list(mut m: TexMachine, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_after_equals(m.store, src, start)
+    let (kind, key, next) = tex_operand(m.store, src, p)
+    if kind == TEX_TOKS {
+        return (true, tex_value(m.store, kind, key).body.clone(), next)
+    }
+    let (cmd, tail) = tex_name_at(m.store, src, p)
+    if cmd == "expandafter" {
+        let (ok, body, end) = tex_read_group(m.store, src, tail)
+        if ok {
+            let (first, q) = tex_name_at(m.store, body, 0)
+            if first == "the" {
+                let (rk, name, pos) = tex_operand(m.store, body, q)
+                if rk > 0 {
+                    let value = tex_show_register(tex_value(m.store, rk, name))
+                    value.push(body[pos..body.len()])
+                    return (true, value, end)
+                }
+            }
+            return (true, body, end)
+        }
+    }
+    tex_read_group(m.store, src, p)
+}
+
+priv fn tex_reg_update(mut m: TexMachine, src: str, start: u64, kind: u64, name: str, op: str) -> TexStep {
+    let global = m.global_next
+    m.global_next = false
+    if kind == TEX_TOKS {
+        if op != "set" { return tex_error(mut m, "You can't use a token list in arithmetic") }
+        let (ok, text, after) = tex_token_list(mut m, src, start)
+        if !ok { return tex_error(mut m, "Missing { inserted for token list") }
+        tex_assign(mut m.store, TexBinding { name: name.clone(), kind, body: text }, global)
+        return TexStep { next: after }
+    }
+    let dim = kind == TEX_DIMEN || kind == TEX_GLUE
+    let scalar = op == "multiply" || op == "divide"
+    let p = if op == "set" { tex_after_equals(m.store, src, start) } else { tex_skip(m.store, src, start) }
+    if op != "set" && tex_keyword(src, p, "by") { p += 2 }
+    let (v, flex) = if kind == TEX_GLUE && !scalar { tex_glue(m.store, src, p) }
+        else { (tex_read_number(m.store, src, p, dim && !scalar, 0), TexFlex {}) }
+    if v.error != 0 { return tex_number_error(mut m, v.error, dim && !scalar) }
+    let reg = tex_value(m.store, kind, name)
+    if op == "advance" {
+        reg.value += v.value
+        reg.flex = tex_add_flex(reg.flex, flex)
+    } else if op == "multiply" {
+        reg.value *= v.value
+        reg.flex.plus *= v.value
+        reg.flex.minus *= v.value
+    } else if op == "divide" {
+        if v.value == 0 { return tex_number_error(mut m, 4, dim) }
+        reg.value /= v.value
+        reg.flex.plus /= v.value
+        reg.flex.minus /= v.value
+    } else {
+        reg.value = v.value
+        reg.flex = flex
+    }
+    let max: i64 = if dim { 1073741823 } else { 2147483647 }
+    if reg.value > max || reg.value < -max || reg.flex.plus > max || reg.flex.plus < -max
+            || reg.flex.minus > max || reg.flex.minus < -max {
+        return tex_error(mut m, "Arithmetic overflow")
+    }
+    tex_assign(mut m.store, reg, global)
+    TexStep { next: v.next }
+}
+
+priv fn tex_length_command(mut m: TexMachine, cmd: str, src: str, after: u64) -> TexStep {
+    let (ok1, reg, p) = tex_argument(m.store, src, after)
+    let (ok2, raw, q) = tex_read_group(m.store, src, p)
+    if !ok1 || !ok2 { return TexStep {} }
+    let (kind, key, _) = tex_operand(m.store, reg, 0)
+    if kind != TEX_GLUE && kind != TEX_DIMEN {
+        // Built-in layout lengths are owned by the page and paragraph passes.
+        let (ok, amount, _) = tex_argument(m.store, src, p)
+        if ok && amount.contains("\\") {
+            let v = tex_read_number(m.store, amount, 0, true, 0)
+            if v.error == 0 {
+                let pt = tex_format_dimen(v.value)
+                return TexStep { next: q, text: "\\${cmd}{${reg}}{${pt}}" }
+            }
+        }
+        return TexStep {}
+    }
+    let op = if cmd == "addtolength" { "advance" } else { "set" }
+    let _ = tex_reg_update(mut m, raw, 0, kind, key, op)
+    TexStep { next: q }
+}
+
+priv fn tex_print(mut m: TexMachine, cmd: str, src: str, after: u64, expand_only: bool) -> TexStep {
+    let p = tex_skip(m.store, src, after)
+    let (operand, tail) = tex_name_at(m.store, src, p)
+    let alias = tex_binding(m.store, operand)
+    let cat_alias = alias < m.store.rows.len() && m.store.rows[alias].kind == TEX_ALIAS
+        && m.store.rows[alias].body == "catcode"
+    if cat_alias || operand == "catcode" {
+        let code = tex_read_number(m.store, src, tail, false, 0)
+        if code.error != 0 || code.value < 0 || code.value > 1114111 { return TexStep {} }
+        let val = tex_category(m.store, code.value.to_u64())
+        return TexStep { next: code.next, text: "$val" }
+    }
+    if cmd == "the" {
+        let (kind, key, next) = tex_operand(m.store, src, p)
+        if kind > 0 {
+            let reg = tex_value(m.store, kind, key)
+            return TexStep { next, text: tex_show_register(reg), expand: kind == TEX_TOKS && !expand_only }
+        }
+    }
+    let dimension = operand == "dimexpr" && cmd == "the"
+    let n = tex_read_number(m.store, src, p, dimension, 0)
+    if n.error != 0 {
+        if operand == "dimexpr" || operand == "numexpr" { return tex_number_error(mut m, n.error, dimension) }
+        if cmd == "the" && !operand.is_empty() {
+            let layout = " textwidth textheight linewidth columnwidth paperwidth paperheight baselineskip parindent parskip hsize vsize "
+            if !layout.contains(" $operand ") { return tex_error(mut m, "You can't use this command after \\the") }
+        }
+        return TexStep {}
+    }
+    let text = if dimension { tex_format_dimen(n.value) }
+        else if cmd == "romannumeral" {
+            if n.value < 1 { "" } else { tex_format_counter_val(n.value, "roman") }
+        } else { tex_format_counter_val(n.value, "arabic") }
+    TexStep { next: n.next, text }
+}
+
+
+priv fn tex_reset_children(mut m: TexMachine, parent: str, depth: u64) {
+    if depth > 32 { return }
+    let children: Vec<str> = []
+    for reg in m.store.rows {
+        if reg.kind == TEX_COUNTER && reg.body == parent && reg.value != 0 {
+            children.push(reg.name.clone())
+        }
+    }
+    for key in children {
+        let child = tex_value(m.store, TEX_COUNTER, key)
+        child.value = 0
+        tex_assign(mut m.store, child, true)
+        let name = key[8..key.len()].clone()
+        tex_reset_children(mut m, name, depth + 1)
+    }
+}
+
+priv fn tex_counter(mut m: TexMachine, cmd: str, src: str, after: u64) -> TexStep {
+    let (ok, raw, p) = tex_read_group(m.store, src, after)
+    if !ok { return TexStep {} }
+    let name = cli_trim_reference(raw)
+    if tex_layout_counter(name, m.theorem_names) { return TexStep {} }
+    let key = "counter:$name"
+    if cmd == "newcounter" {
+        let (has, parent, end) = cli_read_opt_bracket(src, p)
+        let relation = if has { cli_trim_reference(parent) } else { "" }
+        tex_assign(mut m.store, TexBinding { name: key, kind: TEX_COUNTER, body: relation }, true)
+        return TexStep { next: if has { end } else { p } }
+    }
+    let slot = tex_binding(m.store, key)
+    if slot >= m.store.rows.len() { return TexStep {} }
+    let v = tex_value(m.store, TEX_COUNTER, key)
+    if cmd == "stepcounter" || cmd == "refstepcounter" {
+        v.value += 1
+        tex_assign(mut m.store, v, true)
+        tex_reset_children(mut m, name, 0)
+        if cmd == "refstepcounter" {
+            let display = tex_format_counter_val(v.value, "arabic")
+            return TexStep { next: p, text: "\\bloodcounter{${name}}{${display}}" }
+        }
+        return TexStep { next: p }
+    }
+    if cmd == "setcounter" || cmd == "addtocounter" {
+        let (valid, arg, end) = tex_read_group(m.store, src, p)
+        if !valid { return tex_error(mut m, "Missing counter value") }
+        let val = tex_read_number(m.store, arg, 0, false, 0)
+        if val.error != 0 { return tex_number_error(mut m, val.error, false) }
+        if cmd == "setcounter" { v.value = val.value } else { v.value += val.value }
+        if v.value > 2147483647 || v.value < -2147483647 { return tex_number_error(mut m, 2, false) }
+        tex_assign(mut m.store, v, true)
+        return TexStep { next: end }
+    }
+    TexStep { next: p, text: tex_format_counter_val(v.value, cmd) }
+}
+
+priv fn tex_cat_assignment(mut m: TexMachine, src: str, after: u64) -> TexStep {
+    let n = tex_read_number(m.store, src, after, false, 0)
+    if n.error != 0 { return TexStep {} }
+    let p = tex_after_equals(m.store, src, n.next)
+    let v = tex_read_number(m.store, src, p, false, 0)
+    if n.value < 0 || n.value > 1114111 || v.error != 0 || v.value < 0 || v.value > 15 {
+        return tex_error(mut m, "Invalid category code")
+    }
+    let code = n.value.to_u64()
+    m.store.special_codes = true
+    let global = m.global_next
+    m.global_next = false
+    tex_assign(mut m.store, TexBinding { name: "cat:$code", kind: TEX_CATCODE, value: v.value }, global)
+    TexStep { next: v.next }
+}
+
+priv fn tex_command(mut m: TexMachine, src: str, at: u64, after: u64, name: str, depth: u64, expand_only: bool) -> TexStep {
+    let cmd = name.clone()
+    let end = after
+    if cmd == "csname" {
+        let (target, next) = tex_expanded_name(mut m, src, end, depth)
+        if next == end { return tex_error(mut m, "Missing endcsname inserted") }
+        if !tex_defined(m.store, target) { return TexStep { next } }
+        cmd = target
+        end = next
+    }
+    let index = tex_binding(m.store, cmd)
+    if index < m.store.rows.len() {
+        let item = m.store.rows[index]
+        if item.kind == TEX_MACRO {
+            let result = tex_replacement(m.store, item, src, end)
+            if result.next == 0 { return tex_error(mut m, "Use of macro doesn't match its definition") }
+            return result
+        }
+        if item.kind == TEX_CHAR {
+            return TexStep { next: end, text: uni_encode_codepoint(item.value.to_u64()) }
+        }
+        if item.kind == TEX_ALIAS && tex_resolve(m.store, cmd) == m.store.rows.len() {
+            cmd = item.body.clone()
+        }
+    }
+    if cmd == "unless" {
+        m.unless_next = true
+        return TexStep { next: end }
+    }
+    if tex_condition(m.store, cmd) { return tex_choose(mut m, cmd, src, end, depth) }
+    if cmd == "number" || cmd == "the" || cmd == "romannumeral" {
+        return tex_print(mut m, cmd, src, end, expand_only)
+    }
+    if cmd == "unexpanded" || cmd == "detokenize" {
+        let (ok, raw, next) = tex_read_group(m.store, src, end)
+        if ok { return TexStep { next, text: raw } }
+    }
+    if cmd == "noexpand" || cmd == "string" {
+        let (ok, arg, next) = tex_argument(m.store, src, end)
+        if ok {
+            if cmd == "string" && arg.starts_with("\\") {
+                let suffix = arg[1..arg.len()]
+                return TexStep { next, text: "\\textbackslash{}$suffix" }
+            }
+            return TexStep { next, text: arg }
+        }
+    }
+    if cmd == "expandafter" {
+        let (first, a) = tex_name_at(m.store, src, end)
+        let second = tex_skip(m.store, src, a)
+        let (then, b) = tex_name_at(m.store, src, second)
+        if then == "csname" && (first == "def" || first == "gdef" || first == "edef" || first == "xdef" || first == "let") {
+            return tex_definition(mut m, first, src, second, depth)
+        }
+        if !first.is_empty() && !then.is_empty() && depth < 48 {
+            let step = tex_command(mut m, src, second, b, then, depth + 1, true)
+            if step.next >= b {
+                let inserted = step.text
+                let idx = tex_binding(m.store, first)
+                if idx < m.store.rows.len() && m.store.rows[idx].kind == TEX_MACRO {
+                    let joined = "\\${first} ${inserted}"
+                    return TexStep { next: step.next, text: joined, expand: true }
+                }
+                if first == "relax" { return TexStep { next: step.next, text: inserted.clone(), expand: true } }
+                return TexStep { next: step.next, text: "\\${first} ${inserted}" }
+            }
+        }
+        return TexStep { next: end }
+    }
+    if cmd == "space" { return TexStep { next: end, text: " " } }
+    if cmd == "arabic" || cmd == "roman" || cmd == "Roman" || cmd == "alph" || cmd == "Alph" || cmd == "value" {
+        return tex_counter(mut m, cmd, src, end)
+    }
+    if cmd.starts_with("the") && cmd.len() > 3 {
+        let suffix = cmd[3..cmd.len()]
+        let ci = tex_binding(m.store, "counter:$suffix")
+        if ci < m.store.rows.len() { return TexStep { next: end, text: tex_format_counter_val(m.store.rows[ci].value, "arabic") } }
+    }
+    if expand_only { return TexStep {} }
+    if cmd == "newif" {
+        let (flag, next) = tex_name_at(m.store, src, end)
+        if !flag.starts_with("if") || flag.len() <= 2 { return tex_error(mut m, "Expected a conditional after newif") }
+        tex_assign(mut m.store, TexBinding { kind: TEX_BOOL, name: flag }, false)
+        return TexStep { next }
+    }
+    if (cmd.len() > 4 && cmd.ends_with("true")) || (cmd.len() > 5 && cmd.ends_with("false")) {
+        let enabled = cmd.ends_with("true")
+        let stop = if enabled { cmd.len() - 4 } else { cmd.len() - 5 }
+        let base = cmd[0..stop]
+        let flag = "if$base"
+        let k = tex_binding(m.store, flag)
+        if k < m.store.rows.len() && m.store.rows[k].kind == TEX_BOOL {
+            let global = m.global_next
+            m.global_next = false
+            tex_assign(mut m.store, TexBinding { name: flag, kind: TEX_BOOL, value: if enabled { 1 } else { 0 } }, global)
+            return TexStep { next: end }
+        }
+    }
+    if cmd == "begin" || cmd == "end" {
+        let (ok, env, next) = cli_read_braced(src, end)
+        if ok && env != "document" {
+            if cmd == "begin" { tex_group_open(mut m.store) }
+            else { tex_group_close(mut m.store) }
+            return TexStep { next, text: src[at..next].clone() }
+        }
+    }
+    if cmd == "relax" || cmd == "long" || cmd == "protected" || cmd == "outer" { return TexStep { next: end } }
+    if cmd == "global" { m.global_next = true; return TexStep { next: end } }
+    if cmd == "begingroup" || cmd == "bgroup" {
+        tex_group_open(mut m.store)
+        return TexStep { next: end, text: "{" }
+    }
+    if cmd == "endgroup" || cmd == "egroup" {
+        if m.store.groups.is_empty() { return tex_error(mut m, "Extra endgroup") }
+        tex_group_close(mut m.store)
+        return TexStep { next: end, text: "}" }
+    }
+    if cmd == "def" || cmd == "gdef" || cmd == "edef" || cmd == "xdef" || cmd == "let" {
+        return tex_definition(mut m, cmd, src, end, depth)
+    }
+    if cmd == "catcode" { return tex_cat_assignment(mut m, src, end) }
+    if cmd == "makeatletter" || cmd == "makeatother" {
+        m.store.special_codes = true
+        tex_assign(mut m.store, TexBinding { name: "cat:64", kind: TEX_CATCODE, value: if cmd == "makeatletter" { 11 } else { 12 } }, false)
+        return TexStep { next: end }
+    }
+    if cmd == "newtheorem" {
+        let p = tex_skip(m.store, src, end)
+        if p < src.len() && src.byte(p) == '*' { p += 1 }
+        let (ok, cname, _) = cli_read_braced(src, p)
+        if ok { m.theorem_names.push(cli_trim_reference(cname)) }
+        return TexStep {}
+    }
+    if cmd == "newcounter" || cmd == "stepcounter" || cmd == "refstepcounter" || cmd == "setcounter" || cmd == "addtocounter" {
+        return tex_counter(mut m, cmd, src, end)
+    }
+    if cmd == "section" || cmd == "subsection" || cmd == "chapter" || cmd == "part" || cmd == "subsubsection" {
+        if end >= src.len() || src.byte(end) != '*' { tex_reset_children(mut m, cmd, 0) }
+        return TexStep {}
+    }
+    if cmd == "newcount" || cmd == "newdimen" || cmd == "newtoks" || cmd == "newlength" || cmd == "newskip"
+            || cmd == "countdef" || cmd == "dimendef" || cmd == "skipdef" || cmd == "toksdef" || cmd == "chardef" {
+        return tex_alloc(mut m, src, cmd, end, depth)
+    }
+    if cmd == "setlength" || cmd == "addtolength" { return tex_length_command(mut m, cmd, src, end) }
+    if cmd == "advance" || cmd == "multiply" || cmd == "divide" {
+        let (kind, key, p) = tex_operand(m.store, src, end)
+        if kind == 0 { return TexStep {} }
+        return tex_reg_update(mut m, src, p, kind, key, cmd)
+    }
+    if index < m.store.rows.len() || cmd == "count" || cmd == "dimen" || cmd == "skip" || cmd == "toks" {
+        let (kind, key, p) = tex_operand(m.store, src, at)
+        if kind > 0 {
+            let q = tex_skip(m.store, src, p)
+            if (kind == TEX_DIMEN || kind == TEX_GLUE) && (q >= src.len() || src.byte(q) == '}' || src.byte(q) == ']') {
+                let reg = tex_value(m.store, kind, key)
+                return TexStep { next: p, text: tex_format_dimen(reg.value) }
+            }
+            return tex_reg_update(mut m, src, p, kind, key, "set")
+        }
+    }
+    if cmd != name { return TexStep { next: end, text: "\\$cmd" } }
+    TexStep {}
+}
+
+
+priv fn tex_expand_run(mut m: TexMachine, src: str, depth: u64, expand_only: bool) -> str {
+    if depth > 48 {
+        let _ = tex_error(mut m, "TeX capacity exceeded (macro expansion depth)")
+        return ""
+    }
+    let verbatim: Vec<EnvMatch> = if src.contains("verbatim") || src.contains("lstlisting") || src.contains("minted") {
+        try { env_match(src)? } catch { EnvError { .. } => [], }
+    } else { [] }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = src.len()
+    let raw_index: u64 = 0
+    while i < n && m.message.is_empty() {
+        if depth == 0 { m.offset = i }
+        let b = src.byte(i)
+        let cat = if m.store.special_codes { tex_category(m.store, b.to_u64()) }
+            else if b == '\\' { 0 } else if b == '{' { 1 } else if b == '}' { 2 }
+            else if b == '%' { 14 } else if b == '~' { 13 } else { 12 }
+        let raw_end = env_skip_raw(verbatim, mut raw_index, i)
+        if raw_end > i {
+            out.push_str(src[i..raw_end])
+            i = raw_end
+            continue
+        }
+        if cat == 14 {
+            let from = i
+            while i < n && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            if b == '%' { out.push_str(src[from..i]) }
+            else if i < n { i += 1 }
+            continue
+        }
+        if cat == 1 || cat == 2 {
+            if cat == 1 {
+                if !expand_only { tex_group_open(mut m.store) }
+                out.push_byte('{')
+            } else {
+                if !expand_only { tex_group_close(mut m.store) }
+                out.push_byte('}')
+            }
+            i += 1
+            continue
+        }
+        if cat == 0 || cat == 13 {
+            let (cmd, end) = tex_name_at(m.store, src, i)
+            if cmd.is_empty() || end <= i { out.push_byte(b); i += 1; continue }
+            if cmd == "verb" {
+                let (ok, _, last) = cli_read_verb(src, end)
+                if ok { out.push_str(src[i..last]); i = last; continue }
+            }
+            if m.remaining == 0 || m.emitted > 33554432 || out.len() > 33554432 {
+                let _ = tex_error(mut m, "TeX capacity exceeded (replacement text)")
+                break
+            }
+            m.remaining -= 1
+            let step = tex_command(mut m, src, i, end, cmd, depth, expand_only)
+            if step.next > i {
+                if !step.text.is_empty() {
+                    if step.expand {
+                        m.emitted += step.text.len()
+                        let result = tex_expand_run(mut m, step.text, depth + 1, expand_only)
+                        out.push_str(result)
+                    } else {
+                        out.push_str(step.text)
+                    }
+                }
+                i = step.next
+            } else {
+                if cat == 0 && b != '\\' { out.push_byte('\\'); out.push_str(cmd) }
+                else { out.push_str(src[i..end]) }
+                i = end
+            }
+            continue
+        }
+        if m.store.special_codes {
+            if cat == 9 { i += 1; continue }
+            if cat == 10 { out.push_byte(' '); i += 1; continue }
+            if cat == 12 && (b == '%' || b == '$' || b == '&' || b == '{' || b == '}' || b == '_' || b == '#') {
+                out.push_byte('\\')
+            }
+            if cat == 3 && b != '$' { out.push_byte('$'); i += 1; continue }
+            if cat == 4 && b != '&' { out.push_byte('&'); i += 1; continue }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+pub fn tex_needs_expansion(src: str) -> bool {
+    src.contains("\\def") || src.contains("\\gdef") || src.contains("\\edef") || src.contains("\\xdef")
+        || src.contains("\\let") || src.contains("\\expandafter") || src.contains("\\csname")
+        || src.contains("\\if") || src.contains("\\newif") || src.contains("\\unless") || src.contains("\\catcode")
+        || src.contains("\\newcount") || src.contains("\\newdimen") || src.contains("\\newtoks")
+        || src.contains("\\newskip") || src.contains("\\newlength") || src.contains("\\advance")
+        || src.contains("\\multiply") || src.contains("\\divide") || src.contains("\\stepcounter")
+        || src.contains("\\refstepcounter") || src.contains("\\count") || src.contains("\\dimen")
+        || src.contains("\\toks") || src.contains("\\skip") || src.contains("\\chardef")
+        || src.contains("\\the\\") || src.contains("\\number") || src.contains("\\romannumeral")
+        || src.contains("\\dimexpr") || src.contains("\\numexpr") || src.contains("\\makeatletter")
+        || src.contains("\\begingroup") || src.contains("\\detokenize")
+}
+
+pub fn tex_expand_source(tex: str) -> TexExpansion {
+    if !tex_needs_expansion(tex) { return TexExpansion { text: tex.clone() } }
+    let options = layout_parse_preamble_options(tex, tex.len())
+    let m = TexMachine {}
+    if options.base_size == 11 { m.store.em = 717621; m.store.ex = 308974 }
+    if options.base_size == 12 { m.store.em = 770040; m.store.ex = 338603 }
+    let text = tex_expand_run(mut m, tex, 0, false)
+    TexExpansion { text, offset: m.offset, message: m.message }
+}

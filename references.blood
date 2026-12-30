@@ -1,0 +1,334 @@
+namespace bloodtex
+
+pub struct CliLabelValue {
+    // Physical sheet index, one-based. "logical" is its printed number,
+    // independent of whether the current page style has a visible footer.
+    pub page: u64,
+    pub logical: str = "",
+    pub offset: u64 = 0,
+    pub destination: str = "",
+    pub title: str = "",
+    pub key: str,
+    pub value: str,
+    pub grouped: bool = false,
+}
+
+priv struct ReferenceScope {
+    name: str,
+    value: str,
+    title: str,
+    destination: str,
+}
+
+pub fn enum_counter_name(depth: u64) -> str {
+    if depth == 1 { "enumi" } else if depth == 2 { "enumii" }
+    else if depth == 3 { "enumiii" } else { "enumiv" }
+}
+
+pub fn enum_start_value(options: str) -> u64 {
+    let raw = pkg_get_option(options, "start")
+    if raw.is_empty() { return 0 }
+    let (ok, v) = layout_parse_signed_int(raw)
+    if ok && v > 0 && v <= 2147483647 { v.to_u64() - 1 } else { 0 }
+}
+
+priv fn enum_reference(counters: Vec<u64>) -> str {
+    if counters.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_u64(counters[0])
+    if counters.len() > 1 {
+        if counters.len() > 2 { out.push_byte('(') }
+        out.push_str(layout_to_alpha(counters[1], false))
+        if counters.len() > 2 { out.push_byte(')') }
+    }
+    if counters.len() > 2 { out.push_str(layout_to_roman(counters[2], false)) }
+    if counters.len() > 3 { out.push_str(layout_to_alpha(counters[3], true)) }
+    out.into_str_lossy()
+}
+
+priv fn reference_scoped(name: str) -> bool {
+    name == "enumerate" || name == "itemize" || name == "description"
+        || name == "theorem" || name == "lemma" || name == "proof" || name == "remark"
+        || name == "equation" || name == "equation*" || name == "align" || name == "align*"
+        || name == "gather" || name == "gather*" || name == "multline" || name == "multline*"
+        || name == "eqnarray" || name == "eqnarray*" || name == "figure" || name == "figure*"
+        || name == "table" || name == "table*" || name == "longtable" || name == "minipage"
+}
+
+// Keep every \label in source order, including duplicates, as LaTeX writes
+// each record to the auxiliary file. The last definition wins on lookup.
+// Page estimates are initial guesses only. Layout resolves actual positions.
+pub fn analyze_labels(tex: str, envs: Vec<EnvMatch>, divisions: Divisions) -> Vec<CliLabelValue> {
+    let values: Vec<CliLabelValue> = []
+    let scopes: Vec<ReferenceScope> = []
+    let items: Vec<u64> = []
+    let division_index: u64 = 0
+    let caption_index: u64 = 0
+    let equation_index: u64 = 0
+    let theorem_index: u64 = 0
+    let item_no: u64 = 0
+    let title = ""
+    let value = ""
+    let destination = ""
+    let hyperref = uses_package(tex, "hyperref")
+    let chapters = divisions.chapters
+    let openright = tex.contains("openright") || (tex.contains("{book}") && !tex.contains("openany"))
+    let in_document = false
+    let page_has_output = false
+    let page: u64 = 1
+    let n = tex.len()
+    let i: u64 = 0
+    let raw_index: u64 = 0
+    while i < n {
+        let b = tex.byte(i)
+        if b == '%' {
+            while i < n && tex.byte(i) != '\n' && tex.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if b != '\\' || i + 1 >= n {
+            if chapters && in_document && !uni_is_ascii_ws(b) { page_has_output = true }
+            i += 1
+            continue
+        }
+        if !cli_is_cmd_char(tex.byte(i + 1)) || (env_skip_raw(envs, mut raw_index, i) > i) {
+            i += 2
+            continue
+        }
+        let start = i
+        i += 1
+        let from = i
+        while i < n && cli_is_cmd_char(tex.byte(i)) { i += 1 }
+        let cmd = tex[from..i]
+        if cmd == "bloodcounter" {
+            let (ok, counter, a) = cli_read_braced(tex, i)
+            let (has, number, b2) = cli_read_braced(tex, a)
+            if ok && has {
+                value = number.clone()
+                destination = "$counter.$number"
+                i = b2
+            }
+        } else if cmd == "verb" {
+            let (ok, _, end) = cli_read_verb(tex, i)
+            if ok { i = end }
+        } else if cmd == "begin" || cmd == "end" {
+            let (ok, raw, after) = cli_read_braced(tex, i)
+            if !ok { continue }
+            let name = cli_trim_reference(raw)
+            i = after
+            if name == "document" {
+                in_document = cmd == "begin"
+                if !in_document { break }
+                continue
+            }
+            if cmd == "end" {
+                if name == "titlepage" { page += 1 }
+                if !scopes.is_empty() && scopes[scopes.len() - 1].name == name {
+                    let idx = scopes.len() - 1
+                    value = scopes[idx].value.clone()
+                    title = scopes[idx].title.clone()
+                    destination = scopes[idx].destination.clone()
+                    scopes.truncate(idx)
+                    if name == "enumerate" && !items.is_empty() { items.truncate(items.len() - 1) }
+                }
+                continue
+            }
+            while theorem_index < divisions.theorems.len() && divisions.theorems[theorem_index].start < start {
+                theorem_index += 1
+            }
+            let theorem = theorem_index < divisions.theorems.len() && divisions.theorems[theorem_index].start == start
+            if theorem || reference_scoped(name) {
+                scopes.push(ReferenceScope {
+                    name: name.clone(), value: value.clone(), title: title.clone(), destination: destination.clone(),
+                })
+            }
+            if theorem {
+                let entry = divisions.theorems[theorem_index]
+                theorem_index += 1
+                if !entry.number.is_empty() {
+                    value = entry.number.clone()
+                    destination = entry.destination.clone()
+                    if hyperref && (entry.ams || !entry.note.is_empty()) { title = entry.note.clone() }
+                }
+                if chapters && in_document { page_has_output = true }
+            } else if name == "figure" || name == "table" || name == "figure*" || name == "table*" || name == "longtable" {
+                if chapters && in_document { page_has_output = true }
+            } else if name == "enumerate" {
+                let (has_opt, options, end) = cli_read_opt_bracket(tex, i)
+                if has_opt { i = end }
+                items.push(if has_opt { enum_start_value(options) } else { 0 })
+            }
+        } else if division_rank(cmd) < 7 {
+            while division_index < divisions.entries.len() && divisions.entries[division_index].start < start {
+                division_index += 1
+            }
+            if division_index == divisions.entries.len() || divisions.entries[division_index].start != start {
+                continue
+            }
+            let div = divisions.entries[division_index]
+            division_index += 1
+            if chapters && div.rank <= 1 && in_document {
+                if page_has_output { page += 1 }
+                if openright && page % 2 == 0 { page += 1 }
+                page_has_output = true
+            }
+            if !div.number.is_empty() {
+                value = div.number.clone()
+            }
+            if div.linked || !div.number.is_empty() { destination = div.destination.clone() }
+            if hyperref { title = div.short_title.clone() }
+        } else if cmd == "caption" || cmd == "captionof" {
+            while caption_index < divisions.captions.len() && divisions.captions[caption_index].start < start {
+                caption_index += 1
+            }
+            if caption_index == divisions.captions.len() || divisions.captions[caption_index].start != start {
+                continue
+            }
+            let cap = divisions.captions[caption_index]
+            if !cap.number.is_empty() {
+                value = cap.number.clone()
+                destination = cap.destination.clone()
+                if hyperref {
+                    title = cap.short_title.clone()
+                    if title.ends_with(".") { title = title[0..title.len() - 1].clone() }
+                }
+            }
+            caption_index += 1
+        } else if cmd == "item" && !items.is_empty() && !scopes.is_empty()
+                && scopes[scopes.len() - 1].name == "enumerate" {
+            let (explicit, _, after) = cli_read_opt_bracket(tex, i)
+            if explicit { i = after; continue }
+            let index = items.len() - 1
+            items[index] += 1
+            item_no += 1
+            value = enum_reference(items)
+            let counter = enum_counter_name(items.len())
+            let number = items[index]
+            destination = if hyperref { "Item.$item_no" } else { "$counter.$number" }
+        } else if cmd == "clearpage" || cmd == "newpage" || cmd == "cleardoublepage" {
+            if !chapters || !in_document || page_has_output { page += 1 }
+            if cmd == "cleardoublepage" && openright && page % 2 == 0 { page += 1 }
+            page_has_output = false
+        } else if (cmd == "tableofcontents" || cmd == "listoffigures" || cmd == "listoftables"
+                || cmd == "maketitle") && chapters && in_document {
+            if page_has_output { page += 1 }
+            if openright && page % 2 == 0 { page += 1 }
+            page_has_output = true
+        } else if cmd == "label" {
+            let (ok, raw_key, after) = cli_read_braced(tex, i)
+            if !ok { continue }
+            i = after
+            let key = cli_trim_reference(raw_key)
+            if !key.is_empty() {
+                while equation_index < divisions.equations.len() && divisions.equations[equation_index].start <= start {
+                    equation_index += 1
+                }
+                let current = if equation_index > 0 { equation_index - 1 } else { 0 }
+                let equation = equation_index > 0 && start < divisions.equations[current].after
+                values.push(CliLabelValue {
+                    key, page, title: title.clone(),
+                    value: if equation { divisions.equations[current].value.clone() } else { value.clone() },
+                    destination: if equation { divisions.equations[current].destination.clone() } else { destination.clone() },
+                    grouped: equation && divisions.equations[current].grouped,
+                    offset: start,
+                })
+            }
+        }
+    }
+    values
+}
+
+pub fn label_lookup(labels: Vec<CliLabelValue>, key: str) -> u64 {
+    let index = labels.len()
+    while index > 0 {
+        index -= 1
+        if labels[index].key == key { return index }
+    }
+    labels.len()
+}
+
+pub fn is_reference_command(cmd: str) -> bool {
+    cmd == "ref" || cmd == "pageref" || cmd == "eqref" || cmd == "autoref"
+        || cmd == "nameref" || cmd == "autopageref"
+}
+
+priv fn reference_prefix(target: str) -> str {
+    if target.starts_with("section.") { "section" }
+    else if target.starts_with("subsection.") { "subsection" }
+    else if target.starts_with("subsubsection.") { "subsubsection" }
+    else if target.starts_with("paragraph.") { "paragraph" }
+    else if target.starts_with("subparagraph.") { "subparagraph" }
+    else if target.starts_with("appendix.") { "Appendix" }
+    else if target.starts_with("chapter.") { "chapter" }
+    else if target.starts_with("part.") { "Part" }
+    else if target.starts_with("equation.") { "Equation" }
+    else if target.starts_with("figure.") { "Figure" }
+    else if target.starts_with("table.") { "Table" }
+    else if target.starts_with("theorem.") { "Theorem" }
+    else if target.starts_with("Item.") || target.starts_with("enum") { "item" }
+    else if target.starts_with("footnote.") || target.starts_with("Hfootnote.") { "footnote" }
+    else { "" }
+}
+
+pub fn reference_text(cmd: str, label: CliLabelValue) -> str {
+    let number = label.value
+    if cmd == "eqref" { return "($number)" }
+    if cmd == "nameref" { return label.title.clone() }
+    if cmd == "pageref" || cmd == "autopageref" {
+        let sheet = label.page
+        let page = if !label.logical.is_empty() { label.logical.clone() } else { "$sheet" }
+        return if cmd == "autopageref" { "page $page" } else { page }
+    }
+    if cmd == "autoref" {
+        let prefix = reference_prefix(label.destination)
+        if !prefix.is_empty() { return "$prefix $number" }
+    }
+    number.clone()
+}
+
+// Explicit hyperref bodies often contain starred references. Resolve those
+// textually so a single clickable region surrounds the whole phrase.
+pub fn reference_body(body: str, labels: Vec<CliLabelValue>) -> str {
+    if !body.contains("\\") { return body.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let run: u64 = 0
+    while i < body.len() {
+        if body.byte(i) != '\\' || i + 1 >= body.len() { i += 1; continue }
+        if !cli_is_cmd_char(body.byte(i + 1)) { i += 2; continue }
+        let start = i
+        i += 1
+        let from = i
+        while i < body.len() && cli_is_cmd_char(body.byte(i)) { i += 1 }
+        let cmd = body[from..i]
+        if !is_reference_command(cmd) { continue }
+        if i < body.len() && body.byte(i) == '*' { i += 1 }
+        let (ok, key, end) = cli_read_braced(body, i)
+        if !ok { continue }
+        let idx = label_lookup(labels, cli_trim_reference(key))
+        out.push_str(body[run..start])
+        out.push_str(if idx == labels.len() { "??" } else { reference_text(cmd, labels[idx]) })
+        i = end
+        run = i
+    }
+    out.push_str(body[run..body.len()])
+    out.into_str_lossy()
+}
+
+test "labels restore enclosing list counters and preserve repeated definitions" {
+    let tex = r"\begin{document}\section{Top}\label{key}\begin{enumerate}\item A\label{a}\begin{enumerate}\item B\label{b}\item C\label{c}\end{enumerate}\item D\label{d}\end{enumerate}\section{Other}\label{key}\end{document}"
+    let envs = env_match(tex)?
+    let labels = analyze_labels(tex, envs, scan_divisions(tex, envs))
+    assert labels.len() == 6 && labels[0].value == "1" && labels[5].value == "2"
+    assert labels[1].value == "1" && labels[2].value == "1a" && labels[3].value == "1b"
+    assert labels[4].value == "2" && labels[4].destination == "enumi.2"
+    assert label_lookup(labels, "key") == 5
+}
+
+test "named, starred and typed references use short titles and actual targets" {
+    let tex = r"\documentclass{article}\usepackage[unicode]{amsmath,hyperref}\begin{document}\tableofcontents\section[Short]{Long}\label{sec}\appendix\section{Other}\label{app}\end{document}"
+    let envs = env_match(tex)?
+    let labels = analyze_labels(tex, envs, scan_divisions(tex, envs))
+    assert labels.len() == 2
+    assert reference_body(r"\autoref{sec}, \nameref*{sec}, \autoref{app}", labels) == "section 1, Short, Appendix A"
+    assert reference_body(r"\ref*{sec} on \autopageref{app}", labels) == "1 on page 1"
+}

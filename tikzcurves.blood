@@ -1,0 +1,129 @@
+namespace bloodtex
+
+// The rectangle command forms its corners in the local Cartesian frame,
+// after resolving the x and y basis vectors but before the canvas transform.
+priv fn tikz_rectangle(mut path: TikzPath, a: PlotPoint, b: PlotPoint, tf: TikzTransform) {
+    if tf.b == 0.0 && tf.c == 0.0 {
+        path.rectangle = true
+        path.segments.push(PlotSegment { end: b })
+        return
+    }
+    let (oka, pa) = tikz_inverse(tf, tikz_vector(a))
+    let (okb, pb) = tikz_inverse(tf, tikz_vector(b))
+    if !oka || !okb { return }
+    let offset = tikz_linear(tf, TikzVector { y: pb.y - pa.y })
+    let p = tikz_sum(tikz_vector(a), offset)
+    let q = tikz_sum(tikz_vector(b), tikz_multiple(offset, -1.0))
+    if !tikz_inside(p) || !tikz_inside(q) { return }
+    path.segments.push(PlotSegment { end: tikz_canvas(p) })
+    path.segments.push(PlotSegment { end: b })
+    path.segments.push(PlotSegment { end: tikz_canvas(q) })
+    path.closed = true
+}
+
+@derive(Copy)
+priv struct TikzArc {
+    start: f64 = 0.0,
+    sweep: f64 = 360.0,
+    u: TikzVector = TikzVector {},
+    v: TikzVector = TikzVector {},
+}
+
+priv fn tikz_read_arc(src: str, pos: u64, tf: TikzTransform, arc: bool) -> (bool, TikzArc, u64) {
+    let invalid = (false, TikzArc {}, pos)
+    let (legacy, raw, tail) = tab_read_delimited(src, pos, src.len(), '(', ')')
+    let result = TikzArc {}
+    let x = ""
+    let y = ""
+    if legacy {
+        let radii = raw.clone()
+        if arc {
+            let args = plot_split(raw, ':')
+            if args.len() != 3 { return invalid }
+            let (oka, a) = tikz_number(args[0])
+            let (okb, b) = tikz_number(args[1])
+            if !oka || !okb { return invalid }
+            result.start = a
+            result.sweep = b - a
+            radii = args[2].clone()
+        }
+        let sep: u64 = 0
+        while sep < radii.len() && !tex_keyword(radii, sep, "and") { sep += 1 }
+        x = radii[0..sep].clone()
+        if sep < radii.len() { y = radii[sep + 3..radii.len()].clone() }
+    } else {
+        let (ok, opts, end) = cli_read_opt_bracket(src, pos)
+        if !ok { return invalid }
+        tail = end
+        let radius = plot_option(opts, "radius")
+        x = plot_option(opts, "x radius")
+        y = plot_option(opts, "y radius")
+        if x.is_empty() { x = radius.clone() }
+        if y.is_empty() { y = radius.clone() }
+        if arc {
+            let (ha, a) = tikz_number(plot_option(opts, "start angle"))
+            let (hb, b) = tikz_number(plot_option(opts, "end angle"))
+            let (hd, delta) = tikz_number(plot_option(opts, "delta angle"))
+            if !hd && !(ha && hb) { return invalid }
+            result.start = if ha { a } else if hb { b - delta } else { 0.0 }
+            result.sweep = if hd { delta } else { b - a }
+        }
+    }
+    if y.is_empty() { y = x.clone() }
+    if std.f64.abs(result.sweep) > 3600.0 || result.sweep == 0.0 { return invalid }
+    let (ox, u) = tikz_axis(x, tf.ux, false)
+    let (oy, v) = tikz_axis(y, tf.uy, true)
+    result.u = tikz_linear(tf, u)
+    result.v = tikz_linear(tf, v)
+    if !ox || !oy || !tikz_inside(result.u) || !tikz_inside(result.v) { return invalid }
+    (true, result, tail)
+}
+
+priv fn tikz_arc_point(arc: TikzArc, degrees: f64) -> (TikzVector, TikzVector) {
+    let (s, c) = tikz_sin_cos(degrees)
+    (tikz_sum(tikz_multiple(arc.u, c), tikz_multiple(arc.v, s)),
+        tikz_sum(tikz_multiple(arc.u, -s), tikz_multiple(arc.v, c)))
+}
+
+// A circular arc is a sequence of cubic Bezier segments. Transform
+// both the points and tangents to retain rotation, reflection and shear.
+priv fn tikz_trace_arc(mut path: TikzPath, cur: PlotPoint, arc: TikzArc, whole: bool) -> bool {
+    if whole && arc.u.y == 0.0 && arc.v.x == 0.0 {
+        path.ellipse = true
+        path.radii = tikz_canvas(TikzVector { x: std.f64.abs(arc.u.x), y: std.f64.abs(arc.v.y) })
+        return true
+    }
+    let (p0, t0) = tikz_arc_point(arc, arc.start)
+    let center = tikz_vector(cur)
+    if !whole { center = tikz_sum(center, tikz_multiple(p0, -1.0)) }
+    let start = tikz_sum(center, p0)
+    if !tikz_inside(start) { return false }
+    let before = path.segments.len()
+    let pos = start
+    let angle = arc.start
+    let left = std.f64.abs(arc.sweep)
+    let direction = if arc.sweep < 0.0 { -1.0f64 } else { 1.0f64 }
+    while left > 0.0 {
+        let step = if left > 115.0 { 90.0 } else if left > 90.0 { 60.0 } else { left }
+        let inc = direction * step
+        let k = 4.0 / 3.0 * std.f64.tan(inc * 0.004363323129985824)
+        angle += inc
+        let (p1, t1) = tikz_arc_point(arc, angle)
+        let end = tikz_sum(center, p1)
+        let a = tikz_sum(pos, tikz_multiple(t0, k))
+        let b = tikz_sum(end, tikz_multiple(t1, -k))
+        if !tikz_inside(a) || !tikz_inside(b) || !tikz_inside(end) {
+            path.segments.truncate(before)
+            return false
+        }
+        path.segments.push(PlotSegment { end: tikz_canvas(end), first: tikz_canvas(a), second: tikz_canvas(b), curve: true })
+        t0 = t1
+        pos = end
+        left -= step
+    }
+    if whole {
+        path.start = tikz_canvas(start)
+        path.closed = true
+    }
+    true
+}

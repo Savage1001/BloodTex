@@ -1,0 +1,32 @@
+namespace bloodtex
+
+// Single source of truth for the BloodTex application version and the
+// pinned Blood toolchain version. Keep these distinct.
+pub fn bloodtex_version() -> str {
+    "0.0.8"
+}
+
+pub fn blood_toolchain_version() -> str {
+    "0.0.26"
+}
+
+pub fn version_label() -> str {
+    "${pdf_producer_label()} (Blood ${blood_toolchain_version()})"
+}
+
+pub fn log_banner() -> str {
+    "This is ${version_label()}\n"
+}
+
+pub fn pdf_producer_label() -> str {
+    "BloodTex ${bloodtex_version()}"
+}
+
+test "bloodtex version labels keep app and toolchain versions distinct" {
+    let app = bloodtex_version()
+    let tool = blood_toolchain_version()
+    assert !app.is_empty() && !tool.is_empty()
+    assert version_label() == "BloodTex $app (Blood $tool)"
+    assert log_banner() == "This is BloodTex $app (Blood $tool)\n"
+    assert pdf_producer_label() == "BloodTex $app"
+}

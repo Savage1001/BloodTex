@@ -1,0 +1,223 @@
+namespace bloodtex
+
+// A declaration owns the heading style. Several declarations can refer to
+// one counter, and the parent that resets it belongs to that counter.
+pub struct TheoremEntry {
+    pub start: u64,
+    pub name: str,
+    pub heading: str,
+    pub note: str,
+    pub style: u64,
+    pub number: str,
+    pub destination: str,
+    pub ams: bool,
+    pub swap: bool,
+}
+
+pub struct TheoremSpec {
+    pub name: str,
+    pub heading: str,
+    pub owner: str,
+    pub parent: str,
+    pub style: u64,
+    pub swap: bool,
+    pub count: i64 = 0,
+    pub last: str = "",
+    pub automatic: bool = false,
+}
+
+pub struct TheoremState {
+    pub ams: bool,
+    pub style: u64 = ENV_THM_STYLE_PLAIN,
+    pub swap: bool = false,
+    pub sequence: u64 = 0,
+    pub declarations: Vec<TheoremSpec> = [],
+    pub entries: Vec<TheoremEntry> = [],
+}
+
+priv fn theorem_lookup(state: TheoremState, name: str) -> u64 {
+    let i = state.declarations.len()
+    while i > 0 {
+        i -= 1
+        if state.declarations[i].name == name { return i }
+    }
+    state.declarations.len()
+}
+
+// Consume declarations in source order. The optional shared counter comes
+// before the heading, whereas a reset counter comes after it.
+pub fn theorem_declare(mut state: TheoremState, tex: str, cmd: str, pos: u64) -> u64 {
+    if cmd == "swapnumbers" {
+        state.swap = !state.swap
+        return pos
+    }
+    if cmd == "theoremstyle" {
+        let (ok, raw, end) = cli_read_braced(tex, pos)
+        if !ok { return pos }
+        let style = cli_trim_reference(raw)
+        state.style = if style == "definition" { ENV_THM_STYLE_DEFINITION }
+            else if style == "remark" { ENV_THM_STYLE_REMARK } else { ENV_THM_STYLE_PLAIN }
+        return end
+    }
+    let p = cli_skip_ws_comments(tex, pos)
+    let star = p < tex.len() && tex.byte(p) == '*'
+    if star { p += 1 }
+    let (ok, raw, end) = cli_read_braced(tex, p)
+    if !ok { return pos }
+    let name = cli_trim_reference(raw)
+    let (shared, other, next) = cli_read_opt_bracket(tex, end)
+    let (valid, heading, after) = cli_read_braced(tex, if shared { next } else { end })
+    if !valid || name.is_empty() { return end }
+    let (within, parent, finish) = cli_read_opt_bracket(tex, after)
+    let owner = if star { "" } else if shared { cli_trim_reference(other) } else { name.clone() }
+    // Resolve aliases at declaration time, including chains of shared counters.
+    if shared {
+        let idx = theorem_lookup(state, owner)
+        if idx < state.declarations.len() { owner = state.declarations[idx].owner.clone() }
+    }
+    state.declarations.push(TheoremSpec {
+        name, owner, heading: cli_trim_reference(heading), style: state.style, swap: state.swap,
+        parent: if within && !shared && !star { cli_trim_reference(parent) } else { "" },
+    })
+    if within { finish } else { after }
+}
+
+pub fn theorem_reset(mut state: TheoremState, rank: u64) {
+    for spec in mut state.declarations {
+        let parent = division_rank(spec.parent)
+        if parent < 7 && (rank == parent || (rank > 0 && rank < parent)) {
+            spec.count = 0
+            spec.last = ""
+        }
+    }
+}
+
+pub fn theorem_adjust(mut state: TheoremState, name: str, value: i64, add: bool) {
+    let index = theorem_lookup(state, name)
+    if index == state.declarations.len() { return }
+    let owner = theorem_lookup(state, state.declarations[index].owner)
+    if owner < state.declarations.len() {
+        let current = state.declarations[owner].count
+        state.declarations[owner].count = division_adjust(current, value, add)
+    }
+}
+
+pub fn theorem_set_parent(mut state: TheoremState, name: str, parent: str) {
+    let i = theorem_lookup(state, name)
+    if i < state.declarations.len() { state.declarations[i].parent = parent.clone() }
+}
+
+// Older BloodTex documents may use theorem/lemma without any declaration.
+// Keep their shared section counter, but let explicit declarations take precedence.
+priv fn theorem_default(mut state: TheoremState, name: str) {
+    let style = env_theorem_style(name)
+    if style == 0 { return }
+    if name == "lemma" && theorem_lookup(state, "theorem") == state.declarations.len() {
+        state.declarations.push(TheoremSpec {
+            name: "theorem", heading: "Theorem", owner: "theorem", parent: "section",
+            style: ENV_THM_STYLE_PLAIN, swap: false, automatic: true,
+        })
+    }
+    let text = env_theorem_heading(name, "")
+    let numbered = name == "theorem" || name == "lemma"
+    state.declarations.push(TheoremSpec {
+        name: name.clone(), heading: text[0..text.len() - 1].clone(), style,
+        owner: if numbered { "theorem" } else { "" },
+        parent: if numbered { "section" } else { "" }, swap: false, automatic: true,
+    })
+}
+
+pub fn theorem_begin(
+    mut state: TheoremState, tex: str, start: u64, after: u64, name: str,
+    counters: Vec<i64>, format: DivisionFormat, linked: bool, mut eq: EquationState,
+) -> u64 {
+    let index = theorem_lookup(state, name)
+    if index == state.declarations.len() {
+        theorem_default(mut state, name)
+        if index == state.declarations.len() { return after }
+        index = state.declarations.len() - 1
+    }
+    let spec = state.declarations[index]
+    let (has_note, raw_note, finish) = cli_read_opt_bracket(tex, after)
+    let note = if has_note { cli_trim_reference(raw_note) } else { "" }
+    let owner = spec.owner.clone()
+    let heading = spec.heading.clone()
+    let style = spec.style
+    let swap = spec.swap
+    let number = ""
+    let destination = ""
+    let ams = state.ams || spec.automatic
+    if !owner.is_empty() {
+        let root = theorem_lookup(state, owner)
+        let value: i64 = 0
+        let parent = ""
+        let automatic = false
+        if owner == "equation" {
+            eq.count = division_adjust(eq.count, 1, true)
+            value = eq.count
+            if eq.within < 7 && (eq.within != 1 || counters[1] > 0) { parent = division_name(eq.within) }
+        } else if root < state.declarations.len() {
+            value = division_adjust(state.declarations[root].count, 1, true)
+            state.declarations[root].count = value
+            parent = state.declarations[root].parent.clone()
+            automatic = state.declarations[root].automatic
+        }
+        let rank = division_rank(parent)
+        let prefix = ""
+        let anchor = ""
+        if rank < 7 && (!automatic || counters[rank] > 0) {
+            prefix = division_number(counters, rank, format)
+            anchor = if format.appendix && !linked {
+                division_number(counters, rank, DivisionFormat { chapters: format.chapters, appendix: false })
+            } else { prefix.clone() }
+        } else if !parent.is_empty() && rank == 7 {
+            let p = theorem_lookup(state, parent)
+            if p < state.declarations.len() {
+                prefix = state.declarations[p].last.clone()
+                if prefix.is_empty() { prefix = "0" }
+                anchor = prefix.clone()
+            }
+        }
+        number = if prefix.is_empty() { "$value" } else { "$prefix.$value" }
+        if root < state.declarations.len() { state.declarations[root].last = number.clone() }
+        for child in mut state.declarations {
+            if child.parent == owner { child.count = 0; child.last = "" }
+        }
+        if ams || linked {
+            destination = if anchor.is_empty() { "$owner.$value" } else { "$owner.$anchor.$value" }
+        } else {
+            state.sequence += 1
+            let sequence = state.sequence
+            destination = "target*.$sequence"
+        }
+    }
+    state.entries.push(TheoremEntry {
+        start, name: name.clone(), heading, note, style,
+        number, destination, ams, swap,
+    })
+    if has_note { finish } else { after }
+}
+
+
+test "numbered theorem aliases reset together and unnumbered entries leave the counter alone" {
+    let tex = "\\documentclass{article}\\usepackage{amsthm}\\newtheorem{prop}{Proposition}[section]\\newtheorem{lem}[prop]{Lemma}\\theoremstyle{definition}\\newtheorem*{aside}{Example}\\begin{document}\\section{A}\\begin{prop}[First]A\\end{prop}\\begin{aside}B\\end{aside}\\begin{lem}C\\end{lem}\\section{B}\\begin{lem}D\\end{lem}\\end{document}"
+    let entries = scan_divisions(tex, env_match(tex)?)
+    assert entries.theorems.len() == 4
+    assert entries.theorems[0].note == "First"
+    assert entries.theorems[0].number == "1.1"
+    assert entries.theorems[1].style == ENV_THM_STYLE_DEFINITION
+    assert entries.theorems[1].number.is_empty()
+    assert entries.theorems[2].destination == "prop.1.2"
+    assert entries.theorems[3].number == "2.1"
+}
+
+test "theorem counter edits and optional body text survive declaration expansion" {
+    let tex = "\\documentclass{article}\\newtheorem{fact}{Result}\\begin{document}\\setcounter{fact}{3}\\begin{fact}[A]Body\\end{fact}\\addtocounter{fact}{2}\\begin{fact}Next\\end{fact}\\end{document}"
+    let doc = layout_blocks(tex, parse(tex)?)
+    let rendered = ""
+    for line in doc.lines { rendered.push(line.text) }
+    assert rendered.contains("Result 4")
+    assert rendered.contains("Body")
+    assert rendered.contains("Result 7")
+    assert rendered.contains("Next")
+}

@@ -1,0 +1,160 @@
+namespace bloodtex
+
+// Body coordinates are measured in PDF points. top and bottom are the
+// distances from the respective sheet edges to the text area.
+@derive(Eq)
+pub struct PageFrame {
+    pub width: u64 = 612,
+    pub height: u64 = 792,
+    pub width_x100: u64 = 0,
+    pub height_x100: u64 = 0,
+    pub column_sep_x100: u64 = 0,
+    pub head_height_x100: u64 = 1196,
+    pub head_sep_x100: u64 = 0,
+    pub top_x100: u64 = 0,
+    pub odd_left_x100: u64 = 0,
+    pub even_left_x100: u64 = 0,
+    pub foot_skip_x100: u64 = 0,
+    pub odd_left: u64 = 72,
+    pub even_left: u64 = 72,
+    pub text_width: u64 = 468,
+    // Keep fractional class dimensions available to graphicx. Page
+    // coordinates for the paragraph builder are still whole PDF points.
+    pub text_width_x100: u64 = 0,
+    pub text_height_x100: u64 = 0,
+    pub top: u64 = 72,
+    pub bottom: u64 = 72,
+    pub footskip: u64 = 36,
+    pub headsep: u64 = 25,
+    pub base_size: u64 = 11,
+    pub baseline_x100: u64 = 1500,
+    pub indent: u64 = 15,
+    pub columns: u64 = 1,
+    pub column_sep: u64 = 10,
+    pub standard: bool = false,
+    pub flush_bottom: bool = false,
+    pub twoside: bool = false,
+}
+
+pub fn PageFrame.sheet_width(f: PageFrame) -> u64 {
+    if f.width_x100 > 0 { f.width_x100 } else { f.width * 100 }
+}
+
+pub fn PageFrame.sheet_height(f: PageFrame) -> u64 {
+    if f.height_x100 > 0 { f.height_x100 } else { f.height * 100 }
+}
+
+pub fn PageFrame.left(f: PageFrame, page: u64) -> u64 {
+    if page % 2 == 0 { f.odd_left } else { f.even_left }
+}
+
+pub fn PageFrame.column_width(f: PageFrame) -> u64 {
+    if f.columns > 1 && f.text_width > f.column_sep {
+        (f.text_width - f.column_sep) / 2
+    } else {
+        f.text_width
+    }
+}
+
+pub fn PageFrame.footer(f: PageFrame) -> u64 {
+    if f.bottom > f.footskip + 8 { f.bottom - f.footskip } else { 10 }
+}
+
+// Use thousandths of a TeX point during class calculations. Rounding
+// happens at the class's integer-pt boundaries, then at PDF output.
+pub fn page_sheet(paper: str) -> (u64, u64) {
+    if paper == "a4paper" { (597508, 845047) }
+    else if paper == "a5paper" { (421101, 597508) }
+    else if paper == "b5paper" { (500769, 711319) }
+    else if paper == "legalpaper" { (614295, 1011780) }
+    else if paper == "executivepaper" { (523957, 758835) }
+    else if paper == "a3paper" { (845047, 1195016) }
+    else { (614295, 794970) }
+}
+
+pub fn page_bp(pt_x1000: u64) -> u64 {
+    (pt_x1000 * 72 + 36135) / 72270
+}
+
+pub struct DocOptions {
+    pub paragraph_skip: Option<u64> = .None,
+    pub paragraph_shrink: u64 = 0,
+    pub paragraph_indent: Option<u64> = .None,
+    pub doc_class: str = "article",
+    pub has_class: bool = false,
+    pub opentype: bool = false,
+    pub paper: str = "letterpaper",
+    pub landscape: bool = false,
+    pub two_columns: bool = false,
+    pub base_size: u64 = 10,
+    pub twoside: bool = false,
+    pub openright: bool = false,
+    pub left_tags: bool = false,
+    pub flush_math: bool = false,
+    pub demo_graphics: bool = false,
+    pub title_page: bool = false,
+    pub style: u64 = PAGE_PLAIN,
+}
+
+pub fn standard_page_frame(options: DocOptions) -> PageFrame {
+    let size = options.base_size
+    let landscape = options.landscape
+    let twoside = options.twoside
+    let book = options.doc_class == "book"
+    let two_columns = options.two_columns
+    let paper = options.paper
+    let (w, h) = page_sheet(paper)
+    let pw = if landscape { h } else { w }
+    let ph = if landscape { w } else { h }
+    let one_in: u64 = 72270
+    let max_col: u64 = if size == 10 { 345000 } else if size == 12 { 390000 } else { 360000 }
+    let max_text = if two_columns { max_col * 2 } else { max_col }
+    let available = pw - 2 * one_in
+    let tw = (if available < max_text { available } else { max_text }) / 1000 * 1000
+    let side = (pw - tw) * (if twoside { 4 } else { 5 }) / 10
+    // TeX truncates a negative side margin toward zero relative to the
+    // one-inch origin. This occurs on small paper and two-column versos.
+    let odd = if side >= one_in {
+        one_in + (side - one_in) / 1000 * 1000
+    } else {
+        one_in - (one_in - side) / 1000 * 1000
+    }
+    let even = if twoside && pw >= tw + odd + one_in {
+        one_in + (pw - tw - odd - one_in) / 1000 * 1000
+    } else { odd }
+    let baseline: u64 = if size == 10 { 12000 } else if size == 12 { 14500 } else { 13600 }
+    let rows = (ph - 7 * one_in / 2) / baseline
+    let th = rows * baseline + size * 1000
+    let headsep: u64 = if !book { 25000 } else if size == 10 { 18067 } else { 19874 }
+    let footskip: u64 = if !book || size == 12 { 30000 } else if size == 10 { 25295 } else { 27463 }
+    let head = 12000 + headsep
+    let top = one_in + head + (ph - 2 * one_in - th - head - footskip) / 2000 * 1000
+    let indent: u64 = if two_columns { size } else if size == 10 { 15 } else if size == 11 { 17 } else { 18 }
+    PageFrame {
+        width: page_bp(pw), height: page_bp(ph),
+        width_x100: page_bp(pw * 100), height_x100: page_bp(ph * 100),
+        top_x100: page_bp(top * 100), head_sep_x100: page_bp(headsep * 100),
+        odd_left_x100: page_bp(odd * 100), even_left_x100: page_bp(even * 100),
+        foot_skip_x100: page_bp(footskip * 100),
+        odd_left: page_bp(odd), even_left: page_bp(even),
+        text_width_x100: page_bp(tw * 100), text_height_x100: page_bp(th * 100),
+        text_width: page_bp(tw), top: page_bp(top), bottom: page_bp(ph - top - th),
+        headsep: page_bp(headsep), footskip: page_bp(footskip),
+        base_size: size, baseline_x100: (baseline * 7200 + 36135) / 72270,
+        indent, columns: if two_columns { 2 } else { 1 }, standard: true,
+        flush_bottom: two_columns || twoside, twoside,
+    }
+}
+
+test "standard class dimensions honor TeX units and the baseline grid" {
+    let a = standard_page_frame(DocOptions {})
+    assert a.width == 612 && a.height == 792 && a.text_width == 344
+    assert a.left(0) == 134 && a.left(1) == 134 && a.top == 125 && a.footer() == 89
+    let b = standard_page_frame(DocOptions { base_size: 11, twoside: true })
+    assert b.left(0) == 101 && b.left(1) == 152 && b.text_width == 359
+    assert b.top == 130 && b.baseline_x100 == 1355
+    let c = standard_page_frame(DocOptions { paper: "a4paper", base_size: 12 })
+    assert c.width == 595 && c.height == 842 && c.left(0) == 103 && c.text_width == 389
+    let d = standard_page_frame(DocOptions { paper: "a5paper", base_size: 11, landscape: true, two_columns: true })
+    assert d.width == 595 && d.height == 420 && d.column_width() == 220
+}

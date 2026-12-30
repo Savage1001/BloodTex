@@ -1,0 +1,137 @@
+namespace bloodtex
+
+// Bare node names select an automatic border anchor. Explicit anchors,
+// even .center, and coordinates in expressions remain fixed points.
+priv fn tikz_implicit(state: TikzState, src: str, at: u64) -> TikzShape {
+    if state.coords.is_empty() { return TikzShape {} }
+    let (ok, raw, _) = tab_read_delimited(src, at, src.len(), '(', ')')
+    if !ok || raw.contains(",") || raw.contains("$") { return TikzShape {} }
+    tikz_find_shape(state, cli_trim_reference(raw))
+}
+
+priv fn tikz_border(center: PlotPoint, shape: TikzShape, toward: TikzVector) -> PlotPoint {
+    if shape.rx <= 0 || shape.ry <= 0 { return center }
+    let x = toward.x / shape.rx.to_f64()
+    let y = toward.y / shape.ry.to_f64()
+    let n = if shape.circle { std.f64.hypot(x, y) } else { std.f64.max(std.f64.abs(x), std.f64.abs(y)) }
+    if n < 0.00000001 { return center }
+    let v = tikz_sum(tikz_vector(center), tikz_multiple(toward, 1.0 / n))
+    if !tikz_inside(v) { return center }
+    tikz_canvas(v)
+}
+
+priv fn tikz_between_points(a: PlotPoint, b: PlotPoint) -> TikzVector {
+    TikzVector { x: (b.x - a.x).to_f64(), y: (b.y - a.y).to_f64() }
+}
+
+priv fn tikz_direction(degrees: f64) -> TikzVector {
+    let (s, c) = tikz_sin_cos(degrees)
+    TikzVector { x: c, y: s }
+}
+
+@derive(Copy)
+priv struct TikzBend {
+    curve: bool = false,
+    relative: bool = false,
+    outgoing: f64 = 45.0,
+    incoming: f64 = 135.0,
+}
+
+priv fn tikz_bend(opts: str) -> TikzBend {
+    let bend = TikzBend {}
+    let angle: f64 = 30.0
+    for item in plot_split(opts, ',') {
+        let (key, raw) = plot_key(item)
+        if key == "bend left" || key == "bend right" || key == "bend angle" {
+            let (ok, n) = tikz_number(raw)
+            if ok { angle = n }
+            if key == "bend angle" { continue }
+            bend.curve = true
+            bend.relative = true
+            bend.outgoing = if key == "bend right" { -angle } else { angle }
+            bend.incoming = 180.0 - bend.outgoing
+        } else if key == "in" || key == "out" {
+            let (ok, n) = tikz_number(raw)
+            if !ok { continue }
+            bend.curve = true
+            if key == "out" { bend.outgoing = n } else { bend.incoming = n }
+        } else if key == "relative" {
+            bend.relative = raw != "false"
+        } else if key == "curve to" || key == "looseness" || key == "distance" {
+            bend.curve = true
+        }
+    }
+    bend
+}
+
+priv fn tikz_bend_distance(opts: str, direction: str, length: f64) -> f64 {
+    let loosen: f64 = 1.0
+    let minimum: f64 = 0.0
+    let maximum: f64 = 2000000.0
+    for item in plot_split(opts, ',') {
+        let (key, raw) = plot_key(item)
+        if key == "looseness" || key == "$direction looseness" {
+            let (ok, n) = tikz_number(raw)
+            if ok { loosen = n }
+        } else if key.ends_with("distance") {
+            let (ok, d) = tikz_length(raw)
+            if !ok { continue }
+            if key == "distance" || key == "$direction distance" { minimum = d; maximum = d }
+            if key == "min distance" || key == "$direction min distance" { minimum = d }
+            if key == "max distance" || key == "$direction max distance" { maximum = d }
+        }
+    }
+    std.f64.max(minimum, std.f64.min(maximum, 0.3915 * length * loosen))
+}
+
+// Compute the tangents at the node borders, then apply the control
+// distances to the visible chord instead of the original center line.
+priv fn tikz_connector(a: PlotPoint, b: PlotPoint, from: TikzShape, into: TikzShape,
+        segment: PlotSegment, orthogonal: u64, opts: str) -> (PlotPoint, PlotSegment) {
+    let bend = if opts.is_empty() { TikzBend {} } else { tikz_bend(opts) }
+    if !bend.curve && from.rx == 0 && into.rx == 0 { return (a, segment) }
+    let u = tikz_between_points(a, b)
+    let v = tikz_multiple(u, -1.0)
+    if bend.curve {
+        let offset = if bend.relative { std.f64.atan2(u.y, u.x) * 57.29577951308232 } else { 0.0 }
+        u = tikz_direction(offset + bend.outgoing)
+        v = tikz_direction(offset + bend.incoming)
+    } else if segment.curve {
+        u = tikz_between_points(a, segment.first)
+        v = tikz_between_points(b, segment.second)
+    } else if orthogonal == 1 {
+        u.y = 0.0
+        v.x = 0.0
+    } else if orthogonal == 2 {
+        u.x = 0.0
+        v.y = 0.0
+    }
+    let p = tikz_border(a, from, u)
+    let q = tikz_border(b, into, v)
+    let result = segment
+    result.end = q
+    if bend.curve {
+        let chord = tikz_between_points(p, q)
+        // PGF projects onto the larger component, using a quantized
+        // normalized vector to recover the length of the chord.
+        let length = std.f64.hypot(chord.x, chord.y)
+        if length > 0.0 {
+            let component = std.f64.max(std.f64.abs(chord.x), std.f64.abs(chord.y))
+            let divisor = std.f64.floor(65536.0 * component / (255.0 * length))
+            length = 256.0 * component / divisor
+        }
+        if bend.relative {
+            let offset = std.f64.atan2(chord.y, chord.x) * 57.29577951308232
+            u = tikz_direction(offset + bend.outgoing)
+            v = tikz_direction(offset + bend.incoming)
+        }
+        let first = tikz_sum(tikz_vector(p), tikz_multiple(u, tikz_bend_distance(opts, "out", length)))
+        let second = tikz_sum(tikz_vector(q), tikz_multiple(v, tikz_bend_distance(opts, "in", length)))
+        if tikz_inside(first) && tikz_inside(second) {
+            result.first = tikz_canvas(first)
+            result.second = tikz_canvas(second)
+            result.curve = true
+        }
+    }
+    (p, result)
+}

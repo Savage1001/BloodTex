@@ -1,5 +1,29 @@
 namespace bloodtex
 
+@derive(Copy, Eq)
+pub struct PdfGidMap {
+    pub codepoint: u64,
+    pub gid: u64,
+}
+
+pub struct PdfUnicodeFont {
+    pub data: Vec<u8>,
+    pub map: Vec<PdfGidMap>,
+    pub name: str = "ArialUnicodeMS",
+    pub descriptor: str = " /Flags 32 /FontBBox [-1011 -330 2260 1078] /ItalicAngle 0 /Ascent 1069 /Descent -271 /CapHeight 716 /StemV 80",
+}
+
+pub struct PdfType1Font {
+    pub greek: bool = false,
+    pub font_id: u64,
+    pub name: str,
+    pub data: Vec<u8>,
+    pub length1: u64,
+    pub length2: u64,
+    pub length3: u64,
+    pub descriptor: str,
+}
+
 priv fn push_pdf_escaped_bytes_from(mut out: std.bytes.Bytes, src: [u8], start: u64) {
     let n = src.len()
     if start >= n {
@@ -68,6 +92,20 @@ priv fn push_pdf_escaped_bytes(mut out: std.bytes.Bytes, src: [u8]) {
         return
     }
     let i: u64 = 0
+    if n >= 32 {
+        let v_bs = std.simd.u8x32.splat('\\')
+        let v_lp = std.simd.u8x32.splat('(')
+        let v_rp = std.simd.u8x32.splat(')')
+        while i + 32 <= n {
+            let v = std.simd.u8x32.load_slice(src, i)
+            let printable = std.simd.u8x32.in_range(v, 32, 126)
+            let bad = !printable | (v == v_bs) | (v == v_lp) | (v == v_rp)
+            if std.simd.boolx32.bitmask(bad) != 0 {
+                break
+            }
+            i += 32
+        }
+    }
     while i < n {
         let b = src[i]
         if b < 32 || b > 126 || b == '\\' || b == '(' || b == ')' {
@@ -122,115 +160,1877 @@ priv fn push_obj_header(mut out: std.bytes.Bytes, mut offsets: Vec<u64>, obj_id:
     out.push_str(" 0 obj\n")
 }
 
-priv fn push_pdf_y_small(mut stream: std.bytes.Bytes, y: u64) {
-    if y < 1000 && y >= 100 {
-        let d0 = y / 100
-        let rem = y - d0 * 100
-        let d1 = rem / 10
-        let d2 = rem - d1 * 10
-        let buf: [u8; 3] = ['0' + d0.to_u8(), '0' + d1.to_u8(), '0' + d2.to_u8()]
-        stream.push_bytes(buf[0..3])
-    } else if y < 100 && y >= 10 {
-        let d0 = y / 10
-        let d1 = y - d0 * 10
-        let buf: [u8; 2] = ['0' + d0.to_u8(), '0' + d1.to_u8()]
-        stream.push_bytes(buf[0..2])
-    } else {
-        stream.push_u64(y)
+priv fn pdf_u64_to_u8(v: u64) -> u8 {
+    let r: u8 = 0
+    if (v & 1) != 0 { r = r + 1 }
+    if (v & 2) != 0 { r = r + 2 }
+    if (v & 4) != 0 { r = r + 4 }
+    if (v & 8) != 0 { r = r + 8 }
+    if (v & 16) != 0 { r = r + 16 }
+    if (v & 32) != 0 { r = r + 32 }
+    if (v & 64) != 0 { r = r + 64 }
+    if (v & 128) != 0 { r = r + 128 }
+    r
+}
+
+priv fn pdf_hex_digit(v: u64) -> u8 {
+    if v < 10 {
+        return '0' + pdf_u64_to_u8(v)
+    }
+    'A' + pdf_u64_to_u8(v - 10)
+}
+
+/// Append exactly four hexadecimal digits for a 16-bit PDF character code.
+priv fn push_pdf_hex16(mut out: std.bytes.Bytes, value: u64) {
+    let divisor: u64 = 4096
+    while divisor > 0 {
+        out.push_byte(pdf_hex_digit((value / divisor) % 16))
+        divisor /= 16
     }
 }
 
-priv fn push_pdf_line_header(mut stream: std.bytes.Bytes, font_id: u64, font_size: u64, x: u64, y: u64) {
-    if x == MARGIN_LEFT && y >= 100 && y < 1000 {
-        let d0 = y / 100
-        let rem = y - d0 * 100
-        let d1 = rem / 10
-        let d2 = rem - d1 * 10
-        let c0 = '0' + d0.to_u8()
-        let c1 = '0' + d1.to_u8()
-        let c2 = '0' + d2.to_u8()
-        if font_id == FONT_BODY && font_size == BODY_FONT_SIZE {
-            let hdr: [u8; 30] = [
-                '/', 'F', '1', ' ', '1', '1', ' ', 'T', 'f', '\n',
-                '1', ' ', '0', ' ', '0', ' ', '1', ' ', '7', '2', ' ',
-                c0, c1, c2, ' ', 'T', 'm', '\n', '(', '\0',
-            ]
-            stream.push_bytes(hdr[0..29])
-            return
-        }
-        if font_id == FONT_BOLD && font_size == SECTION_FONT_SIZE {
-            let hdr: [u8; 30] = [
-                '/', 'F', '2', ' ', '1', '6', ' ', 'T', 'f', '\n',
-                '1', ' ', '0', ' ', '0', ' ', '1', ' ', '7', '2', ' ',
-                c0, c1, c2, ' ', 'T', 'm', '\n', '(', '\0',
-            ]
-            stream.push_bytes(hdr[0..29])
-            return
-        }
-        if font_id == FONT_BOLD && font_size == SUBSECTION_FONT_SIZE {
-            let hdr: [u8; 30] = [
-                '/', 'F', '2', ' ', '1', '3', ' ', 'T', 'f', '\n',
-                '1', ' ', '0', ' ', '0', ' ', '1', ' ', '7', '2', ' ',
-                c0, c1, c2, ' ', 'T', 'm', '\n', '(', '\0',
-            ]
-            stream.push_bytes(hdr[0..29])
-            return
-        }
-    }
-    if x == MARGIN_LEFT {
-        if font_id == FONT_BODY && font_size == BODY_FONT_SIZE {
-            stream.push_str("/F1 11 Tf\n1 0 0 1 72 ")
-            push_pdf_y_small(mut stream, y)
-            stream.push_str(" Tm\n(")
-            return
-        }
-        if font_id == FONT_BOLD && font_size == SECTION_FONT_SIZE {
-            stream.push_str("/F2 16 Tf\n1 0 0 1 72 ")
-            push_pdf_y_small(mut stream, y)
-            stream.push_str(" Tm\n(")
-            return
-        }
-        if font_id == FONT_BOLD && font_size == SUBSECTION_FONT_SIZE {
-            stream.push_str("/F2 13 Tf\n1 0 0 1 72 ")
-            push_pdf_y_small(mut stream, y)
-            stream.push_str(" Tm\n(")
-            return
+priv fn push_pdf_hex8(mut out: std.bytes.Bytes, value: u64) {
+    out.push_byte(pdf_hex_digit((value / 16) % 16))
+    out.push_byte(pdf_hex_digit(value % 16))
+}
+
+priv fn pdf_build_type1_to_unicode(face: u64, greek: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/CIDInit /ProcSet findresource begin\n")
+    out.push_str("12 dict begin\n")
+    out.push_str("begincmap\n")
+    out.push_str("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n")
+    out.push_str("/CMapName /Adobe-Identity-UCS def\n")
+    out.push_str("/CMapType 2 def\n")
+    out.push_str("1 begincodespacerange\n<00> <FF>\nendcodespacerange\n")
+    let math = face >= CM_TEXT_FACE_COUNT
+    let first: u64 = if math || greek { 0 } else { 32 }
+    let upper: u64 = if math || cm_style(face) == FONT_MONO { 128 } else { 127 }
+    let entries = std.bytes.Bytes.new()
+    let n: u64 = 0
+    for slot in first..upper {
+        let cp = if math || slot < 32 { cm_math_unicode(face, slot) }
+            else if slot == 127 { 0x2423 } else { slot }
+        if cp == 0 { continue }
+        entries.push_byte('<')
+        push_pdf_hex8(mut entries, slot)
+        entries.push_str("> <")
+        push_pdf_unicode_utf16(mut entries, cp)
+        entries.push_str(">\n")
+        n += 1
+        if n == 100 {
+            out.push_str("100 beginbfchar\n")
+            out.push_bytes(entries.view_of())
+            out.push_str("endbfchar\n")
+            entries = std.bytes.Bytes.new()
+            n = 0
         }
     }
+    if n > 0 {
+        out.push_u64(n)
+        out.push_str(" beginbfchar\n")
+        out.push_bytes(entries.view_of())
+        out.push_str("endbfchar\n")
+    }
+    out.push_str("endcmap\n")
+    out.push_str("CMapName currentdict /CMap defineresource pop\n")
+    out.push_str("end\n")
+    out.push_str("end\n")
+    out
+}
+
+/// Append a Unicode scalar as UTF-16BE hexadecimal digits for a ToUnicode CMap.
+priv fn push_pdf_unicode_utf16(mut out: std.bytes.Bytes, cp: u64) {
+    if cp <= 0xFFFF {
+        push_pdf_hex16(mut out, cp)
+    } else {
+        let adjusted = cp - 0x10000
+        push_pdf_hex16(mut out, 0xD800 + (adjusted / 1024))
+        push_pdf_hex16(mut out, 0xDC00 + (adjusted % 1024))
+    }
+}
+
+pub fn pdf_line_has_non_ascii(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) >= 0x80 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Return the 1-based sequential character code for a codepoint, or zero if absent.
+priv fn pdf_unicode_code(codes: Vec<u64>, cp: u64) -> u64 {
+    let i: u64 = 0
+    while i < codes.len() {
+        if codes[i] == cp {
+            return i + 1
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn pdf_unicode_add(mut codes: Vec<u64>, cp: u64) -> u64 {
+    let existing = pdf_unicode_code(codes, cp)
+    if existing > 0 {
+        return existing
+    }
+    codes.push(cp)
+    codes.len()
+}
+
+/// Collect every codepoint that needs a CID mapping, including ASCII in Unicode lines.
+pub fn pdf_collect_unicode_codes(doc: DocumentLayout) -> Vec<u64> {
+    pdf_collect_font_codes(doc, [])
+}
+
+priv fn pdf_uses_math_font(line: PositionedLine, fonts: Vec<PdfType1Font>) -> bool {
+    line.native_code > 0 && pdf_type1_font_slot(fonts, line.font_id) < fonts.len()
+}
+
+/// A single embedded text face. Each face owns its CID numbering and widths.
+pub struct PdfTextFace {
+    pub scale: u64 = FONT_SCALE_ONE,
+    pub font_id: u64,
+    pub codes: Vec<u64>,
+    pub font: PdfUnicodeFont,
+}
+
+priv fn pdf_text_slot(faces: Vec<PdfTextFace>, id: u64) -> u64 {
+    for i in 0..faces.len() {
+        if faces[i].font_id == id { return i }
+    }
+    faces.len()
+}
+
+priv fn pdf_add_text_codes(mut codes: Vec<u64>, text: str) {
+    let cps = Vec.new<u64>()
+    let i: u64 = 0
+    while i < text.len() {
+        let d = uni_decode_at(text, i)
+        if d.byte_len == 0 {
+            break
+        }
+        cps.push(d.codepoint)
+        i += d.byte_len
+    }
+    let shaped = if pdf_has_deva_short_i(cps) { pdf_deva_cids(uni_shape_arabic(cps)) } else { uni_shape_text(cps) }
+    for cp in shaped { pdf_unicode_add(mut codes, cp) }
+}
+
+pub fn pdf_collect_text_codes(doc: DocumentLayout, id: u64) -> Vec<u64> {
+    let codes = Vec.new<u64>()
+    for line in doc.lines {
+        if line.font_id == id { pdf_add_text_codes(mut codes, line.text) }
+    }
+    codes
+}
+
+pub fn pdf_collect_font_codes(doc: DocumentLayout, fonts: Vec<PdfType1Font>) -> Vec<u64> {
+    let codes = Vec.new<u64>()
+    for line in doc.lines {
+        if !pdf_uses_math_font(line, fonts) && pdf_line_has_non_ascii(line.text)
+            && pdf_text_slot(doc.text_faces, line.font_id) == doc.text_faces.len() {
+            pdf_add_text_codes(mut codes, line.text)
+        }
+    }
+    codes
+}
+
+priv fn pdf_gid_for_codepoint(map: Vec<PdfGidMap>, key: u64) -> u64 {
+    let cp = pdf_glyph_code(key)
+    let i: u64 = 0
+    while i < map.len() {
+        if map[i].codepoint == cp {
+            return map[i].gid
+        }
+        i += 1
+    }
+    0
+}
+
+// Test shaped glyphs, since the subset cmap contains the actual glyph
+// forms that will be written to the CID stream.
+pub fn pdf_covers_run(font: PdfUnicodeFont, text: str) -> bool {
+    let codes: Vec<u64> = []
+    pdf_add_text_codes(mut codes, text)
+    pdf_covers_codes(font, codes)
+}
+
+pub fn pdf_covers_codes(font: PdfUnicodeFont, codes: Vec<u64>) -> bool {
+    for cp in codes {
+        if pdf_gid_for_codepoint(font.map, cp) == 0 { return false }
+    }
+    true
+}
+
+priv fn pdf_unicode_font_usable(font: PdfUnicodeFont, codes: Vec<u64>) -> bool {
+    if font.data.len() == 0 || font.map.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < codes.len() {
+        if pdf_gid_for_codepoint(font.map, codes[i]) > 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn pdf_read_u16_be(data: [u8], off: u64) -> u64 {
+    if off + 2 > data.len() {
+        return 0
+    }
+    data[off].to_u64() * 256 + data[off + 1].to_u64()
+}
+
+pub fn pdf_read_u32_be(data: [u8], off: u64) -> u64 {
+    if off + 4 > data.len() {
+        return 0
+    }
+    data[off].to_u64() * 16777216
+        + data[off + 1].to_u64() * 65536
+        + data[off + 2].to_u64() * 256
+        + data[off + 3].to_u64()
+}
+
+pub fn pdf_ttf_find_table(data: [u8], t0: u8, t1: u8, t2: u8, t3: u8) -> (u64, u64) {
+    if data.len() < 12 {
+        return (0, 0)
+    }
+    // Table offsets inside the first face of a TrueType Collection are
+    // absolute from the start of the collection, not from the face directory.
+    let face = if pdf_read_u32_be(data, 0) == 0x74746366 {
+        if data.len() < 16 || pdf_read_u32_be(data, 8) == 0 { return (0, 0) }
+        pdf_read_u32_be(data, 12)
+    } else { 0 }
+    if face + 12 > data.len() { return (0, 0) }
+    let num_tables = pdf_read_u16_be(data, face + 4)
+    if num_tables == 0 || num_tables > 256 || face + 12 + num_tables * 16 > data.len() {
+        return (0, 0)
+    }
+    let i: u64 = 0
+    while i < num_tables {
+        let off = face + 12 + i * 16
+        if data[off] == t0 && data[off + 1] == t1 && data[off + 2] == t2 && data[off + 3] == t3 {
+            let tbl_off = pdf_read_u32_be(data, off + 8)
+            let tbl_len = pdf_read_u32_be(data, off + 12)
+            if tbl_off <= data.len() && tbl_len <= data.len() - tbl_off {
+                return (tbl_off, tbl_len)
+            }
+            return (0, 0)
+        }
+        i += 1
+    }
+    (0, 0)
+}
+
+pub fn pdf_ttf_metrics(data: [u8]) -> (u64, u64, u64, u64, u64) {
+    let (head_off, head_len) = pdf_ttf_find_table(data, 'h', 'e', 'a', 'd')
+    let (hhea_off, hhea_len) = pdf_ttf_find_table(data, 'h', 'h', 'e', 'a')
+    let (maxp_off, maxp_len) = pdf_ttf_find_table(data, 'm', 'a', 'x', 'p')
+    let (hmtx_off, hmtx_len) = pdf_ttf_find_table(data, 'h', 'm', 't', 'x')
+    if head_len < 20 || hhea_len < 36 || maxp_len < 6 || hmtx_len < 4 {
+        return (0, 0, 0, 0, 0)
+    }
+    let upem = pdf_read_u16_be(data, head_off + 18)
+    let num_hmetrics = pdf_read_u16_be(data, hhea_off + 34)
+    let num_glyphs = pdf_read_u16_be(data, maxp_off + 4)
+    if upem == 0 || num_hmetrics == 0 || num_hmetrics * 4 > hmtx_len {
+        return (0, 0, 0, 0, 0)
+    }
+    (upem, num_hmetrics, num_glyphs, hmtx_off, hmtx_len)
+}
+
+priv fn pdf_ttf_advance(data: [u8], upem: u64, num_hmetrics: u64, num_glyphs: u64, hmtx_off: u64, hmtx_len: u64, gid: u64, fallback_cp: u64) -> u64 {
+    if upem == 0 || num_hmetrics == 0 {
+        return pdf_cid_width(fallback_cp) * 1000
+    }
+    let metric_idx = if gid < num_hmetrics {
+        gid
+    } else if gid < num_glyphs {
+        num_hmetrics - 1
+    } else {
+        return pdf_cid_width(fallback_cp) * 1000
+    }
+    if metric_idx * 4 + 2 > hmtx_len {
+        return pdf_cid_width(fallback_cp) * 1000
+    }
+    let aw = pdf_read_u16_be(data, hmtx_off + metric_idx * 4)
+    (aw * FONT_SCALE_ONE + upem / 2) / upem
+}
+
+priv fn pdf_push_u16_be(mut out: std.bytes.Bytes, value: u64) {
+    out.push_byte(pdf_u64_to_u8((value / 256) & 0xFF))
+    out.push_byte(pdf_u64_to_u8(value & 0xFF))
+}
+
+priv fn pdf_build_cid_map(font: PdfUnicodeFont, codes: Vec<u64>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    pdf_push_u16_be(mut out, 0)
+    for cp in codes {
+        pdf_push_u16_be(mut out, pdf_gid_for_codepoint(font.map, cp))
+    }
+    out
+}
+
+priv fn push_pdf_fixed2(mut out: std.bytes.Bytes, value_x100: u64) {
+    out.push_u64(value_x100 / 100)
+    out.push_byte('.')
+    let frac = value_x100 % 100
+    if frac < 10 {
+        out.push_byte('0')
+    }
+    out.push_u64(frac)
+}
+
+priv fn push_pdf_fixed3_signed(mut out: std.bytes.Bytes, value_x1000: i64) {
+    let neg = value_x1000 < 0
+    let mag: u64 = if neg { (-value_x1000).to_u64() } else { value_x1000.to_u64() }
+    if neg {
+        out.push_byte('-')
+    }
+    out.push_u64(mag / 1000)
+    out.push_byte('.')
+    let frac = mag % 1000
+    if frac < 100 { out.push_byte('0') }
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn pdf_begin_actual_text(mut stream: std.bytes.Bytes, text: str) {
+    stream.push_str("/Span << /ActualText <FEFF")
+    let i: u64 = 0
+    while i < text.len() {
+        let d = uni_decode_at(text, i)
+        if d.byte_len == 0 { break }
+        push_pdf_unicode_utf16(mut stream, d.codepoint)
+        i += d.byte_len
+    }
+    stream.push_str("> >> BDC\n")
+}
+
+priv fn push_pdf_scaled(mut out: std.bytes.Bytes, sp: i64) {
+    let neg = sp < 0
+    let magnitude = if neg { -sp } else { sp }
+    if neg {
+        out.push_byte('-')
+    }
+    out.push_u64((magnitude / 65536).to_u64())
+    out.push_byte('.')
+    let f = (magnitude % 65536) * 10 + 5
+    let delta: i64 = 10
+    let active = true
+    while active {
+        if delta > 65536 {
+            f += 32768 - 50000
+        }
+        out.push_u64((f / 65536).to_u64())
+        f = 10 * (f % 65536)
+        delta *= 10
+        if f <= delta {
+            active = false
+        }
+    }
+}
+
+priv fn push_pdf_line_width(mut out: std.bytes.Bytes, width_x100: u64) {
+    let width = if width_x100 == 0 { 40 } else { width_x100 }
+    if width == 10 {
+        out.push_str("0.09962 w\n")
+    } else if width == 20 {
+        out.push_str("0.19925 w\n")
+    } else if width == 40 {
+        out.push_str("0.3985 w\n")
+    } else if width == 50 {
+        out.push_str("0.49814 w\n")
+    } else if width == 100 {
+        out.push_str("0.99628 w\n")
+    } else if width == 200 {
+        out.push_str("1.99255 w\n")
+    } else if width == 60 {
+        out.push_str("0.59776 w\n")
+    } else if width == 80 {
+        out.push_str("0.79701 w\n")
+    } else if width == 120 {
+        out.push_str("1.19553 w\n")
+    } else if width == 160 {
+        out.push_str("1.59404 w\n")
+    } else {
+        push_pdf_fixed2(mut out, width)
+        out.push_str(" w\n")
+    }
+}
+
+priv fn push_pdf_color_component(mut out: std.bytes.Bytes, c: u64) {
+    let clamped = if c > 255 { 255 } else { c }
+    if clamped == 0 || clamped == 255 || clamped == 128 || clamped == 127 {
+        push_pdf_fixed2(mut out, (clamped * 100 + 127) / 255)
+    } else {
+        push_pdf_fixed3_signed(mut out, ((clamped * 1000 + 127) / 255).to_i64())
+    }
+}
+
+priv fn pdf_parse_u64_prefix(s: str) -> u64 {
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            val = val * 10 + (b - '0').to_u64()
+            i += 1
+        } else {
+            break
+        }
+    }
+    val
+}
+
+priv fn pdf_cid_width(cp: u64) -> u64 {
+    let dw = uni_display_width_cp(cp)
+    if dw == 2 {
+        return 1000
+    }
+    if dw == 0 {
+        return 0
+    }
+    if cp < 0x80 {
+        return 500
+    }
+    550
+}
+
+priv fn pdf_base_font_name(face: u64) -> str {
+    let font_id = if face >= FONT_TIMES && face < FONT_TIMES + 4 { face - FONT_TIMES } else { cm_style(face) }
+    if font_id == FONT_MATH_ITALIC { "/Times-Italic" }
+    else if font_id == FONT_MATH_BOLD { "/Times-BoldItalic" }
+    else if font_id == FONT_BOLD { "/Times-Bold" }
+    else if font_id == FONT_ITALIC { "/Times-Italic" }
+    else if font_id == FONT_BOLD_ITALIC { "/Times-BoldItalic" }
+    else if font_id == FONT_MONO { "/Courier" }
+    else if font_id == FONT_MONO_BOLD { "/Courier-Bold" }
+    else if font_id == FONT_SANS { "/Helvetica" }
+    else if font_id == FONT_SANS_BOLD { "/Helvetica-Bold" }
+    else if font_id == FONT_SANS_ITALIC { "/Helvetica-Oblique" }
+    else if font_id == FONT_SANS_BOLD_ITALIC { "/Helvetica-BoldOblique" }
+    else if font_id == FONT_SMALLCAPS { "/Times-Roman" }
+    else if font_id == FONT_SLANTED { "/Times-Italic" }
+    else if font_id == FONT_SCRIPT { "/Times-Roman" }
+    else { "/Times-Roman" }
+}
+
+priv fn pdf_type1_flags(name: str) -> u64 {
+    if name.starts_with("/CMMI") { 68 }
+    else if name.starts_with("/CMSY") || name.starts_with("/CMEX") || name.starts_with("/CMBSY")
+            || name.starts_with("/MSAM") || name.starts_with("/MSBM") || name.starts_with("/EUFM") { 4 }
+    else if name.starts_with("/CMTT") { 33 }
+    else if name.starts_with("/CMSS") { if name.starts_with("/CMSSI") { 96 } else { 32 } }
+    else if name.starts_with("/CMTI") || name.starts_with("/CMSL") || name == "/CMBXTI10" { 98 }
+    else if name.starts_with("/CMR") || name.starts_with("/CMBX") || name == "/CMCSC10" { 34 }
+    else { 32 }
+}
+
+priv fn push_pdf_type1_encoding_and_widths(mut out: std.bytes.Bytes, name: str, font_id: u64, greek: bool) {
+    let math = font_id >= CM_TEXT_FACE_COUNT
+    if math {
+        // Symbolic fonts carry their TeX-specific encoding in the PFB.
+        out.push_str(" /FirstChar 0 /LastChar 127 /Widths [")
+        for code in 0..128 {
+            if code > 0 { out.push_byte(' ') }
+            out.push_u64(cm_math_advance(font_id, code))
+        }
+        out.push_byte(']')
+        return
+    }
+    if greek {
+        out.push_str(" /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [0 /Gamma /Delta /Theta /Lambda /Xi /Pi /Sigma /Upsilon /Phi /Psi /Omega 32 /space 34 /quotedblright 39 /quoteright 96 /quoteleft] >>")
+    } else if name.starts_with("/CMTT") {
+        out.push_str(" /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [127 /visiblespace] >>")
+    } else if name == "/CMCSC10" {
+        out.push_str(" /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [32 /space 34 /quotedblright 96 /quoteleft] >>")
+    } else {
+        out.push_str(" /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [32 /space 34 /quotedblright 39 /quoteright 96 /quoteleft] >>")
+    }
+    let first: u64 = if greek { 0 } else { 32 }
+    out.push_str(" /FirstChar ")
+    out.push_u64(first)
+    let upper: u64 = if name.starts_with("/CMTT") { 128 } else { 127 }
+    out.push_str(" /LastChar ")
+    out.push_u64(upper - 1)
+    out.push_str(" /Widths [")
+    for cp in first..upper {
+        if cp != first { out.push_byte(' ') }
+        out.push_u64(if cp < 32 { cm_math_advance(font_id, cp) } else { cm_advance(font_id, if cp == 127 { 32 } else { cp }) })
+    }
+    out.push_byte(']')
+}
+
+priv fn pdf_is_ot1_missing_byte(name: str, b: u8) -> bool {
+    if name.starts_with("/CMTT") {
+        return false
+    }
+    if b == '\\' || b == '^' || b == '_' || b == '{' || b == '|' || b == '}' || b == '~' {
+        return true
+    }
+    if name == "/CMCSC10" {
+        return false
+    }
+    if b == '<' || b == '>' {
+        return true
+    }
+    if name.starts_with("/CMTI") && b == '$' {
+        return true
+    }
+    false
+}
+
+priv fn pdf_line_needs_ascii_fallback(type1_fonts: Vec<PdfType1Font>, font_id: u64, text: str) -> bool {
+    if font_id >= CM_TEXT_FACE_COUNT { return false }
+    let slot = pdf_type1_font_slot(type1_fonts, font_id)
+    if slot >= type1_fonts.len() {
+        return false
+    }
+    let name = type1_fonts[slot].name
+    let i: u64 = 0
+    while i < text.len() {
+        if pdf_is_ot1_missing_byte(name, text.byte(i)) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn pdf_collect_ascii_fallback_fonts(doc: DocumentLayout, type1_fonts: Vec<PdfType1Font>) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for line in doc.lines {
+        if !pdf_line_has_non_ascii(line.text) && pdf_line_needs_ascii_fallback(type1_fonts, line.font_id, line.text) {
+            let found = for e in out {
+                if e == line.font_id {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                out.push(line.font_id)
+            }
+        }
+    }
+    out
+}
+
+priv fn pdf_ascii_fallback_slot(fallbacks: Vec<u64>, font_id: u64) -> u64 {
+    let i: u64 = 0
+    while i < fallbacks.len() {
+        if fallbacks[i] == font_id {
+            return i
+        }
+        i += 1
+    }
+    fallbacks.len()
+}
+
+/// Build a ToUnicode CMap with a spec-compliant Adobe CMap header and bounded bfchar groups.
+priv fn pdf_build_to_unicode(codes: Vec<u64>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/CIDInit /ProcSet findresource begin\n")
+    out.push_str("12 dict begin\n")
+    out.push_str("begincmap\n")
+    out.push_str("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n")
+    out.push_str("/CMapName /Adobe-Identity-UCS def\n")
+    out.push_str("/CMapType 2 def\n")
+    out.push_str("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+    let start: u64 = 0
+    while start < codes.len() {
+        let remaining = codes.len() - start
+        let count: u64 = if remaining >= 100 { 100 } else { remaining }
+        out.push_u64(count)
+        out.push_str(" beginbfchar\n")
+        let j: u64 = 0
+        while j < count {
+            out.push_byte('<')
+            push_pdf_hex16(mut out, start + j + 1)
+            out.push_str("> <")
+            let (u1, u2) = uni_arabic_unshape(pdf_logical_code(codes[start + j]))
+            push_pdf_unicode_utf16(mut out, u1)
+            if u2 != 0 {
+                push_pdf_unicode_utf16(mut out, u2)
+            }
+            out.push_str(">\n")
+            j += 1
+        }
+        out.push_str("endbfchar\n")
+        start += count
+    }
+    out.push_str("endcmap\n")
+    out.push_str("CMapName currentdict /CMap defineresource pop\n")
+    out.push_str("end\n")
+    out.push_str("end\n")
+    out
+}
+
+priv fn push_pdf_cid_widths(mut out: std.bytes.Bytes, codes: Vec<u64>, font: PdfUnicodeFont, embed_unicode_font: bool) {
+    out.push_str("/W [")
+    if codes.len() > 0 {
+        out.push_str("1 [")
+        let data = font.data.view_of()
+        let (upem, num_hmetrics, num_glyphs, hmtx_off, hmtx_len): (u64, u64, u64, u64, u64) = if embed_unicode_font {
+            pdf_ttf_metrics(data)
+        } else {
+            (0, 0, 0, 0, 0)
+        }
+        let i: u64 = 0
+        while i < codes.len() {
+            if i > 0 {
+                out.push_byte(' ')
+            }
+            let cp = pdf_glyph_code(codes[i])
+            let w = if upem > 0 {
+                let gid = pdf_gid_for_codepoint(font.map, cp)
+                pdf_ttf_advance(data, upem, num_hmetrics, num_glyphs, hmtx_off, hmtx_len, gid, cp)
+            } else {
+                pdf_cid_width(cp) * 1000
+            }
+            if w % 1000 == 0 { out.push_u64(w / 1000) }
+            else { push_pdf_fixed3_signed(mut out, w.to_i64()) }
+            i += 1
+        }
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+priv fn pdf_is_bidi_digit(cp: u64) -> bool {
+    (cp >= 0x0030 && cp <= 0x0039)
+        || (cp >= 0x0660 && cp <= 0x0669)
+        || (cp >= 0x06F0 && cp <= 0x06F9)
+}
+
+priv fn pdf_is_bidi_control(cp: u64) -> bool {
+    cp == 0x200E || cp == 0x200F
+        || (cp >= 0x202A && cp <= 0x202E)
+        || (cp >= 0x2066 && cp <= 0x2069)
+}
+
+priv fn pdf_is_num_sep(cp: u64) -> bool {
+    cp == 0x002E || cp == 0x002C || cp == 0x003A || cp == 0x002F || cp == 0x002D
+}
+
+/// Emit an RTL slice `[run_start, run_end)` in visual order with bracket mirroring
+/// and preserved LTR digit sub-runs.
+priv fn pdf_push_rtl_reversed(mut ordered: Vec<u64>, cps: Vec<u64>, run_start: u64, run_end: u64) {
+    let j = run_end
+    while j > run_start {
+        j -= 1
+        let cp = cps[j]
+        if pdf_is_bidi_digit(cp) {
+            let num_start = j
+            while num_start > run_start {
+                let prev = cps[num_start - 1]
+                if pdf_is_bidi_digit(prev) {
+                    num_start -= 1
+                } else if pdf_is_num_sep(prev) && num_start - 1 > run_start && pdf_is_bidi_digit(cps[num_start - 2]) {
+                    num_start -= 2
+                } else {
+                    break
+                }
+            }
+            let k = num_start
+            while k <= j {
+                ordered.push(cps[k])
+                k += 1
+            }
+            j = num_start
+        } else {
+            ordered.push(uni_bidi_mirror(cp))
+        }
+    }
+}
+
+/// Put strong RTL runs in visual order for PDF glyph rendering (UBA-lite):
+/// preserves inter-script boundary spaces, mirrors paired brackets in RTL runs,
+/// keeps digit sub-runs LTR, and handles nested LTR inside explicit RLE..PDF embeddings.
+priv fn pdf_visual_order(cps: Vec<u64>) -> Vec<u64> {
+    let ordered = Vec.new<u64>()
+    let i: u64 = 0
+    while i < cps.len() {
+        if cps[i] == 0x202B {
+            let pdf_pos = i + 1
+            let depth: u64 = 1
+            while pdf_pos < cps.len() && depth > 0 {
+                if cps[pdf_pos] == 0x202A || cps[pdf_pos] == 0x202B {
+                    depth += 1
+                } else if cps[pdf_pos] == 0x202C {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+                pdf_pos += 1
+            }
+            if pdf_pos < cps.len() && depth == 0 {
+                ordered.push(cps[i])
+                let inner_start = i + 1
+                let inner_end = pdf_pos
+                // Walk explicit RLE..PDF span from right to left; keep LTR sub-runs forward.
+                let k = inner_end
+                while k > inner_start {
+                    let prev_cp = cps[k - 1]
+                    if uni_bidi_dir(prev_cp) == UNI_DIR_LTR {
+                        let ltr_start = k - 1
+                        while ltr_start > inner_start && uni_bidi_dir(cps[ltr_start - 1]) == UNI_DIR_LTR {
+                            ltr_start -= 1
+                        }
+                        let m = ltr_start
+                        while m < k {
+                            ordered.push(cps[m])
+                            m += 1
+                        }
+                        k = ltr_start
+                    } else if pdf_is_bidi_digit(prev_cp) {
+                        let num_start = k - 1
+                        while num_start > inner_start {
+                            let p = cps[num_start - 1]
+                            if pdf_is_bidi_digit(p) {
+                                num_start -= 1
+                            } else if pdf_is_num_sep(p) && num_start - 1 > inner_start && pdf_is_bidi_digit(cps[num_start - 2]) {
+                                num_start -= 2
+                            } else {
+                                break
+                            }
+                        }
+                        let m = num_start
+                        while m < k {
+                            ordered.push(cps[m])
+                            m += 1
+                        }
+                        k = num_start
+                    } else {
+                        ordered.push(uni_bidi_mirror(prev_cp))
+                        k -= 1
+                    }
+                }
+                ordered.push(cps[pdf_pos])
+                i = pdf_pos + 1
+                continue
+            }
+        }
+        if uni_bidi_dir(cps[i]) == UNI_DIR_RTL {
+            let run_start = i
+            i += 1
+            while i < cps.len() && !pdf_is_bidi_control(cps[i]) && uni_bidi_is_rtl_run_continue(cps, i) {
+                i += 1
+            }
+            // Include a trailing closing bracket if its matching opener lies inside this RTL run.
+            while i < cps.len() && !pdf_is_bidi_control(cps[i]) {
+                let tail = cps[i]
+                if tail == 0x0029 || tail == 0x005D || tail == 0x007D || tail == 0x003E {
+                    let open_cp: u64 = if tail == 0x0029 { 0x0028 }
+                        else if tail == 0x005D { 0x005B }
+                        else if tail == 0x007D { 0x007B }
+                        else { 0x003C }
+                    let has_open = false
+                    let scan = run_start
+                    while scan < i {
+                        if cps[scan] == open_cp {
+                            has_open = true
+                            break
+                        }
+                        scan += 1
+                    }
+                    if has_open {
+                        i += 1
+                        continue
+                    }
+                }
+                break
+            }
+            pdf_push_rtl_reversed(mut ordered, cps, run_start, i)
+        } else {
+            ordered.push(cps[i])
+            i += 1
+        }
+    }
+    ordered
+}
+
+priv fn pdf_push_unicode_cids(mut out: std.bytes.Bytes, cps: Vec<u64>, codes: Vec<u64>) {
+    out.push_byte('<')
+    for cp in cps {
+        let code = pdf_unicode_code(codes, cp)
+        if code > 0 {
+            push_pdf_hex16(mut out, code)
+        }
+    }
+    out.push_byte('>')
+}
+
+// A CID may refer to a visual glyph from a different position in its
+// syllable. Store both values in the internal key so /ToUnicode remains
+// in logical order even for viewers that ignore marked content. Only the
+// sequential 16-bit CID, not this key, goes into the PDF content stream.
+pub fn pdf_glyph_code(key: u64) -> u64 { key % 0x200000 }
+
+priv fn pdf_logical_code(key: u64) -> u64 {
+    if key < 0x200000 { key } else { key / 0x200000 }
+}
+
+priv fn pdf_deva_cids(cps: Vec<u64>) -> Vec<u64> {
+    let glyphs = uni_shape_devanagari(cps)
+    if glyphs.len() != cps.len() { return glyphs }
+    for i in 0..glyphs.len() {
+        if glyphs[i] != cps[i] { glyphs[i] += cps[i] * 0x200000 }
+    }
+    glyphs
+}
+
+priv fn pdf_is_devanagari_cp(cp: u64) -> bool {
+    cp >= 0x0900 && cp <= 0x097F
+}
+
+priv fn pdf_has_deva_short_i(cps: Vec<u64>) -> bool {
+    for cp in cps {
+        if cp == 0x093F {
+            return true
+        }
+    }
+    false
+}
+
+/// Emit one laid-out Unicode text string as 16-bit character codes.
+/// Mark only the reordered cluster. Marking its entire word duplicates
+/// unaffected characters in some readers' text selection.
+priv fn push_pdf_unicode_text_stream(mut out: std.bytes.Bytes, text: str, codes: Vec<u64>) {
+    let cps = Vec.new<u64>()
+    let i: u64 = 0
+    while i < text.len() {
+        let d = uni_decode_at(text, i)
+        if d.byte_len == 0 {
+            break
+        }
+        cps.push(d.codepoint)
+        i += d.byte_len
+    }
+    if !pdf_has_deva_short_i(cps) {
+        let shaped = uni_shape_text(cps)
+        let ordered = pdf_visual_order(shaped)
+        pdf_push_unicode_cids(mut out, ordered, codes)
+        out.push_str(" Tj\n")
+        return
+    }
+    let n = cps.len()
+    let pos: u64 = 0
+    while pos < n {
+        if pdf_is_devanagari_cp(cps[pos]) {
+            let word = Vec.new<u64>()
+            while pos < n && pdf_is_devanagari_cp(cps[pos]) {
+                word.push(cps[pos])
+                pos += 1
+            }
+            let keys = pdf_deva_cids(word)
+            let i: u64 = 0
+            while i < keys.len() {
+                let changed = keys[i] >= 0x200000
+                let start = i
+                let run: Vec<u64> = []
+                while i < keys.len() && (keys[i] >= 0x200000) == changed {
+                    run.push(keys[i])
+                    i += 1
+                    // End at the original vowel sign. Consecutive changed
+                    // syllables need independent replacement spans.
+                    if changed && word[i - 1] == 0x093f { break }
+                }
+                if changed {
+                    out.push_str("/Span << /ActualText <FEFF")
+                    for k in start..i { push_pdf_unicode_utf16(mut out, word[k]) }
+                    out.push_str("> >> BDC\n")
+                }
+                pdf_push_unicode_cids(mut out, run, codes)
+                out.push_str(" Tj\n")
+                if changed { out.push_str("EMC\n") }
+            }
+        } else {
+            let chunk = Vec.new<u64>()
+            while pos < n && !pdf_is_devanagari_cp(cps[pos]) {
+                chunk.push(cps[pos])
+                pos += 1
+            }
+            let shaped_chunk = uni_shape_arabic(chunk)
+            let ordered_chunk = pdf_visual_order(shaped_chunk)
+            pdf_push_unicode_cids(mut out, ordered_chunk, codes)
+            out.push_str(" Tj\n")
+        }
+    }
+}
+
+priv fn pdf_ascii_line_true_width_x100(text: str, font_size: u64, word_space_x100: i64, font_id: u64) -> u64 {
+    let em: u64 = 0
+    let spaces: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == ' ' {
+            spaces += 1
+        }
+        em += cm_advance(font_id, b.to_u64())
+        i += 1
+    }
+    let width = ((em * font_size + 5) / 10).to_i64() + spaces.to_i64() * word_space_x100
+    if width > 0 { width.to_u64() } else { 0 }
+}
+
+priv fn pdf_layout_guess_cid_width(cp: u64) -> u64 {
+    let dw = uni_display_width_cp(cp)
+    if dw == 2 { 1000 }
+    else if dw == 0 { 0 }
+    else if cp == 0x0020 { 278 }
+    else if cp < 0x80 { 500 }
+    else if (cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0xFE70 && cp <= 0xFEFC) { 360 }
+    else if cp >= 0x0900 && cp <= 0x097F { 450 }
+    else { 550 }
+}
+
+/// Return `(true_width_x100, layout_guess_width_x100)` for a Unicode run using real TTF `hmtx` metrics.
+priv fn pdf_unicode_line_widths_x100(
+    text: str,
+    font_size: u64,
+    font: PdfUnicodeFont,
+    embed_unicode_font: bool,
+) -> (u64, u64) {
+    let cps = Vec.new<u64>()
+    let i: u64 = 0
+    while i < text.len() {
+        let d = uni_decode_at(text, i)
+        if d.byte_len == 0 {
+            break
+        }
+        cps.push(d.codepoint)
+        i += d.byte_len
+    }
+    let shaped = uni_shape_text(cps)
+    let ordered = pdf_visual_order(shaped)
+    let data = font.data.view_of()
+    let (upem, num_hmetrics, num_glyphs, hmtx_off, hmtx_len): (u64, u64, u64, u64, u64) = if embed_unicode_font {
+        pdf_ttf_metrics(data)
+    } else {
+        (0, 0, 0, 0, 0)
+    }
+    let true_em: u64 = 0
+    let guess_em: u64 = 0
+    for cp in ordered {
+        guess_em += pdf_layout_guess_cid_width(cp)
+        if upem > 0 {
+            let gid = pdf_gid_for_codepoint(font.map, cp)
+            true_em += pdf_ttf_advance(data, upem, num_hmetrics, num_glyphs, hmtx_off, hmtx_len, gid, cp)
+        } else {
+            true_em += pdf_cid_width(cp) * 1000
+        }
+    }
+    ((true_em * font_size + 5000) / 10000, (guess_em * font_size + 5) / 10)
+}
+
+priv fn pdf_collect_extra_fonts(doc: DocumentLayout) -> Vec<u64> {
+    let extras = Vec.new<u64>()
+    for line in doc.lines {
+        if line.font_id > FONT_BOLD && pdf_text_slot(doc.text_faces, line.font_id) == doc.text_faces.len() {
+            let found = for e in extras {
+                if e == line.font_id {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                extras.push(line.font_id)
+            }
+        }
+    }
+    extras
+}
+
+priv fn pdf_extra_font_slot(extras: Vec<u64>, font_id: u64) -> u64 {
+    let i: u64 = 0
+    while i < extras.len() {
+        if extras[i] == font_id {
+            return i
+        }
+        i += 1
+    }
+    extras.len()
+}
+
+priv fn pdf_type1_font_slot(fonts: Vec<PdfType1Font>, font_id: u64) -> u64 {
+    let i: u64 = 0
+    while i < fonts.len() {
+        if fonts[i].font_id == font_id {
+            return i
+        }
+        i += 1
+    }
+    fonts.len()
+}
+
+priv fn pdf_count_embedded_extra_fonts(extras: Vec<u64>, fonts: Vec<PdfType1Font>) -> u64 {
+    let count: u64 = 0
+    for font_id in extras {
+        if pdf_type1_font_slot(fonts, font_id) < fonts.len() {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn pdf_count_embedded_fixed_fonts(fonts: Vec<PdfType1Font>) -> u64 {
+    let count: u64 = 0
+    if pdf_type1_font_slot(fonts, FONT_BODY) < fonts.len() { count += 1 }
+    if pdf_type1_font_slot(fonts, FONT_BOLD) < fonts.len() { count += 1 }
+    count
+}
+
+priv fn pdf_fixed_type1_pair_index(fonts: Vec<PdfType1Font>, font_id: u64) -> u64 {
+    if font_id == FONT_BODY { return 0 }
     if font_id == FONT_BOLD {
-        stream.push_str("/F2 ")
-    } else {
-        stream.push_str("/F1 ")
+        return if pdf_type1_font_slot(fonts, FONT_BODY) < fonts.len() { 1 } else { 0 }
     }
-    stream.push_u64(font_size)
-    stream.push_str(" Tf\n1 0 0 1 ")
-    stream.push_u64(x)
+    fonts.len()
+}
+
+priv fn push_pdf_rule_stream(mut stream: std.bytes.Bytes, rule: PageRule) {
+    stream.push_str("q\n")
+    if rule.is_stroke {
+        push_pdf_color_component(mut stream, rule.r)
+        stream.push_byte(' ')
+        push_pdf_color_component(mut stream, rule.g)
+        stream.push_byte(' ')
+        push_pdf_color_component(mut stream, rule.b)
+        stream.push_str(" RG\n")
+        if rule.line_width_sp != 0 {
+            push_pdf_scaled(mut stream, rule.line_width_sp)
+        } else {
+            push_pdf_fixed2(mut stream, if rule.line_width_x100 == 0 { 50 } else { rule.line_width_x100 })
+        }
+        stream.push_str(" w\n")
+    } else {
+        push_pdf_color_component(mut stream, rule.r)
+        stream.push_byte(' ')
+        push_pdf_color_component(mut stream, rule.g)
+        stream.push_byte(' ')
+        push_pdf_color_component(mut stream, rule.b)
+        stream.push_str(" rg\n")
+    }
+    push_pdf_fixed2(mut stream, rule.x_x100)
     stream.push_byte(' ')
-    push_pdf_y_small(mut stream, y)
-    stream.push_str(" Tm\n(")
+    push_pdf_fixed2(mut stream, rule.y_x100)
+    stream.push_byte(' ')
+    push_pdf_fixed2(mut stream, rule.w_x100)
+    stream.push_byte(' ')
+    push_pdf_fixed2(mut stream, rule.h_x100)
+    if rule.is_stroke {
+        stream.push_str(" re S\nQ\n")
+    } else {
+        stream.push_str(" re f\nQ\n")
+    }
 }
 
-/// Start positions returned when opening a direct-to-output PDF content stream object.
-@derive(Copy, Eq)
-pub struct PdfStreamStart {
-    pub len_pos: u64,
-    pub stream_start: u64,
+priv fn push_pdf_vector_color(mut stream: std.bytes.Bytes, v: PageVector) {
+    if v.color_model == 1 {
+        push_pdf_color_component(mut stream, v.r)
+        stream.push_byte(' ')
+        push_pdf_color_component(mut stream, v.g)
+        stream.push_byte(' ')
+        push_pdf_color_component(mut stream, v.b)
+        stream.push_byte(' ')
+        push_pdf_color_component(mut stream, v.k)
+        if v.is_stroke { stream.push_str(" K\n") } else { stream.push_str(" k\n") }
+    } else if v.color_model == 2 {
+        push_pdf_color_component(mut stream, v.r)
+        if v.is_stroke { stream.push_str(" G\n") } else { stream.push_str(" g\n") }
+    } else {
+        push_pdf_color_component(mut stream, v.r)
+        stream.push_byte(' ')
+        push_pdf_color_component(mut stream, v.g)
+        stream.push_byte(' ')
+        push_pdf_color_component(mut stream, v.b)
+        if v.is_stroke { stream.push_str(" RG\n") } else { stream.push_str(" rg\n") }
+    }
 }
 
-/// Begin a page content stream object directly in `out` with a 10-byte patchable `/Length` slot.
-pub fn push_pdf_content_start(
-    mut out: std.bytes.Bytes,
-    mut offsets: Vec<u64>,
-    content_id: u64,
-) -> PdfStreamStart {
-    push_obj_header(mut out, mut offsets, content_id)
+priv fn push_pdf_vector_stream(mut stream: std.bytes.Bytes, v: PageVector) {
+    stream.push_str("q\n")
+    push_pdf_vector_color(mut stream, v)
+    if v.is_stroke {
+        if v.line_width_sp != 0 {
+            push_pdf_scaled(mut stream, v.line_width_sp)
+            stream.push_str(" w\n")
+        } else {
+            push_pdf_line_width(mut stream, v.line_width_x100)
+        }
+    }
+    if v.stroke_style.cap == 1 { stream.push_str("1 J\n") }
+    if v.stroke_style.cap == 2 { stream.push_str("2 J\n") }
+    if v.stroke_style.join == 1 { stream.push_str("1 j\n") }
+    if v.stroke_style.join == 2 { stream.push_str("2 j\n") }
+    if !v.stroke_style.pattern.is_empty() {
+        stream.push_str("[ ")
+        for length in v.stroke_style.pattern {
+            push_pdf_scaled(mut stream, length)
+            stream.push_byte(' ')
+        }
+        stream.push_str("] ")
+        push_pdf_scaled(mut stream, v.stroke_style.phase)
+        stream.push_str(" d\n")
+    } else if v.kind == 2 { stream.push_str("[ 2.98883 2.98883 ] 0.0 d\n") }
+    if v.corners_sp.len() == 4 {
+        let x1 = v.corners_sp[0]
+        let y1 = v.corners_sp[1]
+        let x2 = v.corners_sp[2]
+        let y2 = v.corners_sp[3]
+        push_pdf_scaled(mut stream, x1)
+        stream.push_byte(' ')
+        push_pdf_scaled(mut stream, y1)
+        stream.push_str(" m \n")
+        push_pdf_scaled(mut stream, x1)
+        stream.push_byte(' ')
+        push_pdf_scaled(mut stream, y1)
+        stream.push_str(" m \n")
+        push_pdf_scaled(mut stream, x1)
+        stream.push_byte(' ')
+        push_pdf_scaled(mut stream, y2)
+        stream.push_str(" l \n")
+        push_pdf_scaled(mut stream, x2)
+        stream.push_byte(' ')
+        push_pdf_scaled(mut stream, y2)
+        stream.push_str(" l \n")
+        push_pdf_scaled(mut stream, x2)
+        stream.push_byte(' ')
+        push_pdf_scaled(mut stream, y1)
+        stream.push_str(" l \n")
+        stream.push_str("h \n")
+        push_pdf_scaled(mut stream, x2)
+        stream.push_byte(' ')
+        push_pdf_scaled(mut stream, y2)
+        stream.push_str(" m \n")
+        if v.is_stroke {
+            stream.push_str("S \nQ\n")
+        } else {
+            stream.push_str("f \nQ\n")
+        }
+    } else if v.kind == 3 {
+        push_pdf_fixed2(mut stream, v.x1_x100)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, v.y1_x100)
+        stream.push_str(" m\n")
+        for part in v.path {
+            if part.curve {
+                push_pdf_fixed3_signed(mut stream, part.first.x * 10)
+                stream.push_byte(' ')
+                push_pdf_fixed3_signed(mut stream, part.first.y * 10)
+                stream.push_byte(' ')
+                push_pdf_fixed3_signed(mut stream, part.second.x * 10)
+                stream.push_byte(' ')
+                push_pdf_fixed3_signed(mut stream, part.second.y * 10)
+                stream.push_byte(' ')
+            }
+            push_pdf_fixed3_signed(mut stream, part.end.x * 10)
+            stream.push_byte(' ')
+            push_pdf_fixed3_signed(mut stream, part.end.y * 10)
+            stream.push_str(if part.move_to { " m\n" } else if part.curve { " c\n" } else { " l\n" })
+        }
+        if v.closed { stream.push_str("h\n") }
+        stream.push_str(if v.is_stroke { "S\nQ\n" } else { "f\nQ\n" })
+    } else if v.kind == 0 || v.kind == 2 {
+        push_pdf_fixed2(mut stream, v.x1_x100)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, v.y1_x100)
+        stream.push_str(" m ")
+        push_pdf_fixed2(mut stream, v.x2_x100)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, v.y2_x100)
+        stream.push_str(" l S\nQ\n")
+    } else {
+        let cx = v.x1_x100
+        let cy = v.y1_x100
+        let rx = v.x2_x100
+        let ry = v.y2_x100
+        let kx = (rx * 5523) / 10000
+        let ky = (ry * 5523) / 10000
+        let left = if cx >= rx { cx - rx } else { 0 }
+        let bot = if cy >= ry { cy - ry } else { 0 }
+        let cxl = if cx >= kx { cx - kx } else { 0 }
+        let cyb = if cy >= ky { cy - ky } else { 0 }
+        // 4 cubic Bézier segments approximating an ellipse/circle.
+        push_pdf_fixed2(mut stream, cx + rx)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cy)
+        stream.push_str(" m\n")
+        push_pdf_fixed2(mut stream, cx + rx)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cy + ky)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cx + kx)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cy + ry)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cx)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cy + ry)
+        stream.push_str(" c\n")
+        push_pdf_fixed2(mut stream, cxl)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cy + ry)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, left)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cy + ky)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, left)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cy)
+        stream.push_str(" c\n")
+        push_pdf_fixed2(mut stream, left)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cyb)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cxl)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, bot)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cx)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, bot)
+        stream.push_str(" c\n")
+        push_pdf_fixed2(mut stream, cx + kx)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, bot)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cx + rx)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cyb)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cx + rx)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, cy)
+        stream.push_str(" c ")
+        stream.push_str(if v.is_stroke { "S\nQ\n" } else { "f\nQ\n" })
+    }
+}
+
+// Layout can append headers, references and late float placements after
+// the body. Keep stable per-page lists so these layers retain their order
+// without walking every line of the document once per page.
+priv struct PdfPageItems {
+    lines: Vec<u64> = [],
+    rules: Vec<u64> = [],
+    vectors: Vec<u64> = [],
+    images: Vec<u64> = [],
+    links: Vec<u64> = [],
+}
+
+priv fn pdf_page_items(doc: DocumentLayout, count: u64) -> Vec<PdfPageItems> {
+    let pages = Vec.with_capacity<PdfPageItems>(count)
+    for _ in 0..count { pages.push(PdfPageItems {}) }
+    for i in 0..doc.lines.len() { pages[doc.lines[i].page].lines.push(i) }
+    for i in 0..doc.rules.len() { pages[doc.rules[i].page].rules.push(i) }
+    for i in 0..doc.vectors.len() { pages[doc.vectors[i].page].vectors.push(i) }
+    for i in 0..doc.images.len() { pages[doc.images[i].page].images.push(i) }
+    for i in 0..doc.links.len() {
+        let p = doc.links[i].page
+        if p < count { pages[p].links.push(i) }
+    }
+    pages
+}
+
+// Layout stores lightweight placements. Several placements may reference
+// a single source image, including on different pages. A caller can also
+// pass a standalone image with its pixels attached directly to the placement.
+priv struct PdfImageObjects {
+    masks: u64 = 0,
+    dependencies: u64 = 0,
+    forms: bool = false,
+    deep: bool = false,
+    placements: Vec<u64> = [],
+    ids: Vec<u64> = [],
+    bytes: u64 = 0,
+}
+
+priv fn pdf_image_objects(doc: DocumentLayout) -> PdfImageObjects {
+    let table = PdfImageObjects {}
+    let slots = Vec.filled<u64>(doc.image_assets.len(), 0)
+    for i in 0..doc.images.len() {
+        let slot = doc.images[i].slot
+        if slot > 0 && slot <= slots.len() {
+            if slots[slot - 1] > 0 {
+                table.ids.push(slots[slot - 1] - 1)
+                continue
+            }
+            slots[slot - 1] = table.placements.len() + 1
+            if !doc.image_assets[slot - 1].form.parts.is_empty() {
+                table.bytes += doc.image_assets[slot - 1].form.size
+                table.dependencies += doc.image_assets[slot - 1].form.parts.len() - 1
+                table.forms = true
+            }
+            table.bytes += doc.image_assets[slot - 1].data.len()
+            if doc.image_assets[slot - 1].bits_per_comp == 16 { table.deep = true }
+            if !doc.image_assets[slot - 1].alpha.is_empty() {
+                table.bytes += doc.image_assets[slot - 1].alpha.len()
+                table.masks += 1
+            }
+        } else {
+            table.bytes += doc.images[i].data.len()
+            if doc.images[i].bits_per_comp == 16 { table.deep = true }
+            if !doc.images[i].alpha.is_empty() {
+                table.bytes += doc.images[i].alpha.len()
+                table.masks += 1
+            }
+        }
+        table.ids.push(table.placements.len())
+        table.placements.push(i)
+    }
+    table
+}
+
+
+pub fn pdf_ratio(mut out: std.bytes.Bytes, n: i64, d: i64) {
+    let abs: u64 = if n < 0 { (-n).to_u64() } else { n.to_u64() }
+    let den = d.to_u64()
+    if n < 0 { out.push_byte('-') }
+    out.push_u64(abs / den)
+    let remainder = abs % den
+    if remainder > 0 {
+        out.push_byte('.')
+        for _ in 0..10 {
+            remainder *= 10
+            out.push_byte('0' + (remainder / den).to_u8())
+            remainder %= den
+            if remainder == 0 { break }
+        }
+    }
+    out.push_byte(' ')
+}
+
+priv fn push_image_matrix(mut stream: std.bytes.Bytes, im: PdfImage) {
+    let t = im.transform
+    if t.a == 0 && t.b == 0 && t.c == 0 && t.d == 0 {
+        push_pdf_fixed2(mut stream, im.w_x100)
+        stream.push_str(" 0 0 ")
+        push_pdf_fixed2(mut stream, im.h_x100)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, im.x_x100)
+        stream.push_byte(' ')
+        push_pdf_fixed2(mut stream, im.y_x100)
+        stream.push_str(" cm\n")
+        return
+    }
+    pdf_ratio(mut stream, t.a, 100)
+    pdf_ratio(mut stream, t.b, 100)
+    pdf_ratio(mut stream, t.c, 100)
+    pdf_ratio(mut stream, t.d, 100)
+    pdf_ratio(mut stream, im.x_x100.to_i64() + t.x, 100)
+    pdf_ratio(mut stream, im.y_x100.to_i64() + t.y, 100)
+    stream.push_str("cm\n")
+    if t.view_w <= 0 || t.view_h <= 0 { return }
+    if t.clip { stream.push_str("0 0 1 1 re W n\n") }
+    pdf_ratio(mut stream, t.source_w, t.view_w)
+    stream.push_str("0 0 ")
+    pdf_ratio(mut stream, t.source_h, t.view_h)
+    pdf_ratio(mut stream, -t.left, t.view_w)
+    pdf_ratio(mut stream, -t.bottom, t.view_h)
+    stream.push_str("cm\n")
+}
+
+priv fn push_page_stream(
+    mut stream: std.bytes.Bytes,
+    doc: DocumentLayout,
+    page: PdfPageItems,
+    unicode_codes: Vec<u64>,
+    extra_fonts: Vec<u64>,
+    ascii_fallback_fonts: Vec<u64>,
+    type1_fonts: Vec<PdfType1Font>,
+    font: PdfUnicodeFont,
+    embed_unicode_font: bool,
+) {
+    for im_i in page.images {
+        let im = doc.images[im_i]
+        stream.push_str("q\n")
+        push_image_matrix(mut stream, im)
+        stream.push_str("/Im")
+        stream.push_u64(im_i + 1)
+        stream.push_str(" Do\nQ\n")
+    }
+    for index in page.rules { push_pdf_rule_stream(mut stream, doc.rules[index]) }
+    for index in page.vectors { push_pdf_vector_stream(mut stream, doc.vectors[index]) }
+    let started = false
+    let cur_r: u64 = 0
+    let cur_g: u64 = 0
+    let cur_b: u64 = 0
+    let fallback_slot_base = 3 + extra_fonts.len()
+    let uni_slot = 3 + extra_fonts.len() + ascii_fallback_fonts.len()
+    let prev_valid = false
+    let prev_y: u64 = 0
+    let prev_orig_x_x100: u64 = 0
+    let prev_orig_guess_end_x100: u64 = 0
+    let prev_actual_end_x100: u64 = 0
+    let prev_is_unicode = false
+    let prev_shift_active = false
+    let actual_remaining: u64 = 0
+    let active_slot: u64 = 0
+    let active_size: u64 = 0
+    let active_face = false
+    let positioned = false
+    let x_pos: u64 = 0
+    let y_pos: u64 = 0
+    let leading: u64 = 0
+    for line_idx in page.lines {
+        let line = doc.lines[line_idx]
+        let has_tf = false
+        // q inherits the current color. Q restores it even when the
+        // transformed text used a different color in its own BT/ET.
+        let saved_r = cur_r
+        let saved_g = cur_g
+        let saved_b = cur_b
+        if line.transform is .Some(tr) {
+            has_tf = true
+            if started {
+                stream.push_str("ET\n")
+                started = false
+            }
+            pdf_begin_actual_text(mut stream, line.text)
+            stream.push_str("q\n")
+            push_pdf_fixed3_signed(mut stream, tr.a_x1000)
+            stream.push_byte(' ')
+            push_pdf_fixed3_signed(mut stream, tr.b_x1000)
+            stream.push_byte(' ')
+            push_pdf_fixed3_signed(mut stream, tr.c_x1000)
+            stream.push_byte(' ')
+            push_pdf_fixed3_signed(mut stream, tr.d_x1000)
+            stream.push_byte(' ')
+            stream.push_u64(line.x)
+            stream.push_byte(' ')
+            stream.push_u64(line.y)
+            stream.push_str(" cm\nBT\n")
+            prev_valid = false
+            prev_shift_active = false
+        } else if !started {
+            stream.push_str("BT\n")
+            started = true
+        }
+        if line.color_r != cur_r || line.color_g != cur_g || line.color_b != cur_b {
+            push_pdf_color_component(mut stream, line.color_r)
+            stream.push_byte(' ')
+            push_pdf_color_component(mut stream, line.color_g)
+            stream.push_byte(' ')
+            push_pdf_color_component(mut stream, line.color_b)
+            stream.push_str(" rg\n")
+            cur_r = line.color_r
+            cur_g = line.color_g
+            cur_b = line.color_b
+        }
+        let use_math = pdf_uses_math_font(line, type1_fonts)
+        let face_idx = pdf_text_slot(doc.text_faces, line.font_id)
+        let main_face = face_idx < doc.text_faces.len()
+        let use_unicode = main_face || (!use_math && unicode_codes.len() > 0 && pdf_line_has_non_ascii(line.text))
+        let fb_slot = if !use_unicode && pdf_line_needs_ascii_fallback(type1_fonts, line.font_id, line.text) {
+            pdf_ascii_fallback_slot(ascii_fallback_fonts, line.font_id)
+        } else {
+            ascii_fallback_fonts.len()
+        }
+        let fb_active = fb_slot < ascii_fallback_fonts.len()
+        let orig_x_x100 = line.x * 100 + line.x_fraction
+        let contiguous = !has_tf && !line.math_atom
+            && prev_valid
+            && line.y == prev_y
+            && orig_x_x100 >= prev_orig_x_x100
+            && orig_x_x100 + 250 >= prev_orig_guess_end_x100
+            && orig_x_x100 <= prev_orig_guess_end_x100 + 350
+        let shift_now = contiguous && (prev_is_unicode || prev_shift_active)
+        let actual_x_x100 = if shift_now {
+            prev_actual_end_x100
+        } else {
+            orig_x_x100
+        }
+        let slot = if main_face { face_idx + 1 }
+            else if use_unicode { uni_slot }
+            else if fb_active { fallback_slot_base + fb_slot }
+            else if line.font_id <= FONT_BOLD { line.font_id + 1 }
+            else { 3 + pdf_extra_font_slot(extra_fonts, line.font_id) }
+        let size = if line.effective_x10000 > 0 { line.effective_x10000 }
+            else if main_face { text_scaled_size_x100(line.font_size, doc.text_faces[face_idx].scale) * 100 }
+            else if line.font_id >= FONT_TIMES { text_size_x100(line.font_size) * 100 }
+            else { line.font_size * 10000 }
+        if has_tf || slot != active_slot || main_face != active_face || size != active_size {
+            stream.push_str(if main_face { "/T" } else { "/F" })
+            stream.push_u64(slot)
+            stream.push_byte(' ')
+            if size % 10000 == 0 { stream.push_u64(size / 10000) }
+            else if size % 100 == 0 { push_pdf_fixed2(mut stream, size / 100) }
+            else {
+                push_pdf_fixed2(mut stream, size / 100)
+                if size % 100 < 10 { stream.push_byte('0') }
+                stream.push_u64(size % 100)
+            }
+            stream.push_str(" Tf\n")
+            active_slot = slot
+            active_size = size
+            active_face = main_face
+        }
+        if has_tf {
+            stream.push_str("1 0 0 1 0 0 Tm\n")
+            active_slot = 0
+            positioned = false
+            leading = 0
+        } else {
+            let rise = if use_math { line.native_raise } else { 0 }
+            let y100 = line.y * 100 + line.y_fraction + rise
+            // TD sets the text leading. T* repeats that exact step from
+            // the previous line matrix, independent of glyph advances.
+            // Use absolute positioning for fractional baselines so long
+            // runs cannot accumulate floating point rounding errors.
+            if positioned && x_pos == actual_x_x100 && y_pos > y100
+                    && y_pos % 100 == 0 && y100 % 100 == 0 {
+                let delta = (y_pos - y100) / 100
+                if leading == delta {
+                    stream.push_str("T*\n")
+                } else {
+                    stream.push_str("0 -")
+                    stream.push_u64(delta)
+                    stream.push_str(" TD\n")
+                    leading = delta
+                }
+            } else {
+                stream.push_str("1 0 0 1 ")
+                if actual_x_x100 % 100 == 0 { stream.push_u64(actual_x_x100 / 100) }
+                else { push_pdf_fixed2(mut stream, actual_x_x100) }
+                stream.push_byte(' ')
+                if y100 % 100 == 0 { stream.push_u64(y100 / 100) }
+                else { push_pdf_fixed2(mut stream, y100) }
+                stream.push_str(" Tm\n")
+            }
+            positioned = true
+            x_pos = actual_x_x100
+            y_pos = y100
+        }
+
+        if line.tracking_x1000 != 0 {
+            push_pdf_fixed3_signed(mut stream, line.tracking_x1000)
+            stream.push_str(" Tc\n")
+        }
+        if line.word_space_x100 != 0 && !use_unicode {
+            if line.word_space_x100 < 0 {
+                stream.push_byte('-')
+                push_pdf_fixed2(mut stream, (-line.word_space_x100).to_u64())
+            } else {
+                push_pdf_fixed2(mut stream, line.word_space_x100.to_u64())
+            }
+            stream.push_str(" Tw\n")
+        }
+        if actual_remaining == 0 && line.actual_lines > 0 && !line.actual_text.is_empty() {
+            pdf_begin_actual_text(mut stream, line.actual_text)
+            actual_remaining = line.actual_lines
+        }
+        if use_math {
+            stream.push_byte('<')
+            push_pdf_hex8(mut stream, line.native_code - 1)
+            stream.push_str("> Tj\n")
+        } else if main_face {
+            pdf_push_text_face(mut stream, line, doc.text_faces[face_idx].codes, doc.text_faces[face_idx].scale)
+        } else if use_unicode {
+            push_pdf_unicode_text_stream(mut stream, line.text, unicode_codes)
+        } else {
+            stream.push_byte('(')
+            push_pdf_escaped_str(mut stream, line.text)
+            stream.push_str(") Tj\n")
+        }
+        if line.word_space_x100 != 0 && !use_unicode {
+            stream.push_str("0 Tw\n")
+        }
+        if line.tracking_x1000 != 0 { stream.push_str("0 Tc\n") }
+        if actual_remaining > 0 {
+            actual_remaining -= 1
+            if actual_remaining == 0 { stream.push_str("EMC\n") }
+        }
+        if has_tf {
+            stream.push_str("ET\nQ\nEMC\n")
+            cur_r = saved_r
+            cur_g = saved_g
+            cur_b = saved_b
+            prev_valid = false
+            prev_shift_active = false
+        } else if !line.math_atom && ((use_unicode && !main_face) || shift_now) {
+            let (true_w_x100, guess_w_x100): (u64, u64) = if main_face {
+                let w = layout_text_width_x100(line.text, line.font_id, line.font_size)
+                (w, w)
+            } else if use_unicode {
+                pdf_unicode_line_widths_x100(line.text, line.font_size, font, embed_unicode_font)
+            } else {
+                let aw = pdf_ascii_line_true_width_x100(line.text, line.font_size, line.word_space_x100, line.font_id)
+                (aw, aw)
+            }
+            prev_valid = !line.math_atom
+            prev_y = line.y
+            prev_orig_x_x100 = orig_x_x100
+            prev_orig_guess_end_x100 = orig_x_x100 + guess_w_x100
+            prev_actual_end_x100 = actual_x_x100 + true_w_x100
+            prev_is_unicode = use_unicode && !main_face
+            prev_shift_active = shift_now
+        } else {
+            prev_valid = false
+            prev_shift_active = false
+        }
+    }
+    if started { stream.push_str("ET\n") }
+}
+
+// Tw only applies to single-byte space codes. Place word adjustments in
+// the TJ array for Identity-H text, in thousandths of the current em.
+priv fn pdf_push_text_face(mut out: std.bytes.Bytes, line: PositionedLine, codes: Vec<u64>, scale: u64) {
+    if (line.word_space_x100 == 0 && line.tracking_x1000 == 0 && line.adjustments.is_empty()) || line.font_size == 0
+        || (pdf_line_has_non_ascii(line.text) && (uni_line_has_rtl(line.text) || pdf_text_has_deva(line.text))) {
+        push_pdf_unicode_text_stream(mut out, line.text, codes)
+        return
+    }
+    let space = if line.effective_x10000 > 0 {
+        (line.word_space_x100 * 10 - line.tracking_x1000) * 10000000 / line.effective_x10000.to_i64()
+    } else {
+        // Preserve the spacing used by the built-in Times metrics.
+        (line.word_space_x100 * (10 * FONT_SCALE_ONE).to_i64() / (line.font_size * scale).to_i64()) * 1000
+    }
+    out.push_str("[<")
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < line.text.len() {
+        let cp = line.text.byte(i).to_u64()
+        if cp < 128 { i += 1 }
+        else {
+            let d = uni_decode_at(line.text, i)
+            if d.byte_len == 0 { break }
+            cp = d.codepoint
+            i += d.byte_len
+        }
+        let code = pdf_unicode_code(codes, cp)
+        if code > 0 { push_pdf_hex16(mut out, code) }
+        let delta = if cp == 32 { space } else { 0 }
+        if k < line.adjustments.len() && line.adjustments[k].offset == i {
+            delta += line.adjustments[k].advance
+            k += 1
+        }
+        if delta != 0 {
+            out.push_str("> ")
+            push_pdf_fixed3_signed(mut out, -delta)
+            out.push_str(" <")
+        }
+    }
+    out.push_str(">] TJ\n")
+}
+
+priv fn pdf_text_has_deva(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let d = uni_decode_at(text, i)
+        if d.byte_len == 0 { break }
+        if pdf_is_devanagari_cp(d.codepoint) { return true }
+        i += d.byte_len
+    }
+    false
+}
+
+priv fn pdf_write_cid_font(
+    mut out: std.bytes.Bytes, mut offsets: Vec<u64>, unicode_base: u64,
+    unicode_codes: Vec<u64>, font: PdfUnicodeFont, embed_unicode_font: bool,
+) {
+    push_obj_header(mut out, mut offsets, unicode_base)
+    out.push_str("<< /Type /Font /Subtype /Type0 /BaseFont /")
+    out.push_str(font.name)
+    out.push_str(" /Encoding /Identity-H /DescendantFonts [")
+    out.push_u64(unicode_base + 1)
+    out.push_str(" 0 R] /ToUnicode ")
+    out.push_u64(unicode_base + 2)
+    out.push_str(" 0 R >>\nendobj\n")
+
+    push_obj_header(mut out, mut offsets, unicode_base + 1)
+    out.push_str("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /")
+    out.push_str(font.name)
+    out.push_str(" /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ")
+    out.push_u64(unicode_base + 3)
+    out.push_str(" 0 R /DW 500 ")
+    push_pdf_cid_widths(mut out, unicode_codes, font, embed_unicode_font)
+    if embed_unicode_font {
+        out.push_str(" /CIDToGIDMap ")
+        out.push_u64(unicode_base + 4)
+        out.push_str(" 0 R >>\nendobj\n")
+    } else {
+        out.push_str(" /CIDToGIDMap /Identity >>\nendobj\n")
+    }
+
+    let cmap = pdf_build_to_unicode(unicode_codes)
+    push_obj_header(mut out, mut offsets, unicode_base + 2)
     out.push_str("<< /Length ")
-    let len_pos = out.len()
-    out.push_str("          >>\nstream\n")
-    let stream_start = out.len()
-    out.push_str("BT\n")
-    PdfStreamStart { len_pos, stream_start }
+    out.push_u64(cmap.len())
+    out.push_str(" >>\nstream\n")
+    out.push_bytes(cmap.view_of())
+    out.push_str("\nendstream\nendobj\n")
+
+    push_obj_header(mut out, mut offsets, unicode_base + 3)
+    out.push_str("<< /Type /FontDescriptor /FontName /")
+    out.push_str(font.name)
+    out.push_str(font.descriptor)
+    if embed_unicode_font {
+        out.push_str(" /FontFile2 ")
+        out.push_u64(unicode_base + 5)
+        out.push_str(" 0 R")
+    }
+    out.push_str(" >>\nendobj\n")
+    if embed_unicode_font {
+        let cid_map = pdf_build_cid_map(font, unicode_codes)
+        push_obj_header(mut out, mut offsets, unicode_base + 4)
+        out.push_str("<< /Length ")
+        out.push_u64(cid_map.len())
+        out.push_str(" >>\nstream\n")
+        out.push_bytes(cid_map.view_of())
+        out.push_str("\nendstream\nendobj\n")
+
+        push_obj_header(mut out, mut offsets, unicode_base + 5)
+        out.push_str("<< /Length ")
+        out.push_u64(font.data.len())
+        out.push_str(" /Length1 ")
+        out.push_u64(font.data.len())
+        out.push_str(" /Subtype /TrueType >>\nstream\n")
+        out.push_bytes(font.data.view_of())
+        out.push_str("\nendstream\nendobj\n")
+    }
 }
+
+priv fn pdf_push_type1_pair(mut out: std.bytes.Bytes, mut offsets: Vec<u64>, descriptor_id: u64, tf: PdfType1Font) {
+    push_obj_header(mut out, mut offsets, descriptor_id)
+    out.push_str("<< /Type /FontDescriptor /FontName ")
+    out.push_str(tf.name)
+    out.push_str(" /Flags ")
+    out.push_u64(pdf_type1_flags(tf.name))
+    out.push_str(tf.descriptor)
+    out.push_str(" /FontFile ")
+    out.push_u64(descriptor_id + 1)
+    out.push_str(" 0 R >>\nendobj\n")
+
+    push_obj_header(mut out, mut offsets, descriptor_id + 1)
+    out.push_str("<< /Length ")
+    out.push_u64(tf.data.len())
+    out.push_str(" /Length1 ")
+    out.push_u64(tf.length1)
+    out.push_str(" /Length2 ")
+    out.push_u64(tf.length2)
+    out.push_str(" /Length3 ")
+    out.push_u64(tf.length3)
+    out.push_str(" /Subtype /Type1 >>\nstream\n")
+    out.push_bytes(tf.data.view_of())
+    out.push_str("\nendstream\nendobj\n")
+
+    let cmap = pdf_build_type1_to_unicode(tf.font_id, tf.greek)
+    push_obj_header(mut out, mut offsets, descriptor_id + 2)
+    out.push_str("<< /Length ")
+    out.push_u64(cmap.len())
+    out.push_str(" >>\nstream\n")
+    out.push_bytes(cmap.view_of())
+    out.push_str("\nendstream\nendobj\n")
+}
+
+// PDF text strings can use literal ASCII or a BOM-prefixed UTF-16BE
+// string. These strings are independent of the page's selected font.
+priv fn push_pdf_string(mut out: std.bytes.Bytes, text: str) {
+    if !pdf_line_has_non_ascii(text) {
+        out.push_byte('(')
+        push_pdf_escaped_str(mut out, text)
+        out.push_byte(')')
+        return
+    }
+    out.push_str("<FEFF")
+    let i: u64 = 0
+    while i < text.len() {
+        let d = uni_decode_at(text, i)
+        if d.byte_len == 0 { break }
+        push_pdf_unicode_utf16(mut out, d.codepoint)
+        i += d.byte_len
+    }
+    out.push_byte('>')
+}
+
+priv fn pdf_label_ranges(mut out: std.bytes.Bytes, ranges: Vec<PdfPageRange>) {
+    if ranges.is_empty() { return }
+    if ranges.len() == 1 && ranges[0].style == 0 && ranges[0].value == 1 { return }
+    out.push_str(" /PageLabels << /Nums [")
+    for r in ranges {
+        out.push_u64(r.start)
+        out.push_str(" <<")
+        if !r.prefix.is_empty() {
+            out.push_str(" /P ")
+            push_pdf_string(mut out, r.prefix)
+        } else if r.style < 5 && r.value > 0 {
+            out.push_str(" /S /")
+            out.push_str(if r.style == 1 { "r" } else if r.style == 2 { "R" }
+                else if r.style == 3 { "a" } else if r.style == 4 { "A" } else { "D" })
+            if r.value > 1 {
+                out.push_str(" /St ")
+                out.push_u64(r.value)
+            }
+        }
+        out.push_str(" >> ")
+    }
+    out.push_str("] >>")
+}
+
+priv fn pdf_object_ref(mut out: std.bytes.Bytes, key: str, id: u64) {
+    out.push_str(" /")
+    out.push_str(key)
+    out.push_byte(' ')
+    out.push_u64(id)
+    out.push_str(" 0 R")
+}
+
+priv fn pdf_outline_objects(
+    mut out: std.bytes.Bytes, mut offsets: Vec<u64>, root: u64, headings: Vec<PdfOutline>,
+    page_count: u64, open: bool,
+) {
+    let tree = bookmark_tree(headings)
+    for i in 0..tree.len() {
+        let node = tree[i]
+        push_obj_header(mut out, mut offsets, root + i)
+        if i == 0 {
+            out.push_str("<< /Type /Outlines")
+        } else {
+            let item = headings[i - 1]
+            out.push_str("<< /Title ")
+            push_pdf_string(mut out, item.title)
+            pdf_object_ref(mut out, "Parent", root + node.parent)
+            if node.previous != 0 { pdf_object_ref(mut out, "Prev", root + node.previous) }
+            if node.next != 0 { pdf_object_ref(mut out, "Next", root + node.next) }
+            let dest_page = if item.page < page_count { item.page } else { 0 }
+            out.push_str(" /Dest [")
+            out.push_u64(6 + dest_page * 2)
+            out.push_str(" 0 R /XYZ null ")
+            out.push_u64(item.y)
+            out.push_str(" null]")
+        }
+        if node.first != 0 {
+            pdf_object_ref(mut out, "First", root + node.first)
+            pdf_object_ref(mut out, "Last", root + node.last)
+            out.push_str(" /Count ")
+            if !open && i != 0 { out.push_byte('-') }
+            out.push_u64(if open { node.descendants } else { node.children })
+        }
+        out.push_str(" >>\nendobj\n")
+    }
+}
+
+priv fn pdf_info_string(mut out: std.bytes.Bytes, key: str, text: str) {
+    if text.is_empty() { return }
+    out.push_str(" /")
+    out.push_str(key)
+    out.push_byte(' ')
+    push_pdf_string(mut out, text)
+}
+
 
 priv fn patch_pdf_length_10(mut out: std.bytes.Bytes, len_pos: u64, value: u64) {
     if value == 0 {
@@ -247,238 +2047,146 @@ priv fn patch_pdf_length_10(mut out: std.bytes.Bytes, len_pos: u64, value: u64) 
     }
 }
 
-/// Finish an open direct-to-output page content stream, patch `/Length`, and emit its `/Page` dict.
-pub fn finish_pdf_content_and_page(
-    mut out: std.bytes.Bytes,
-    mut offsets: Vec<u64>,
-    page_idx: u64,
-    page_width: u64,
-    page_height: u64,
-    len_pos: u64,
-    stream_start: u64,
-) {
-    out.push_str("ET\n")
-    let stream_len = out.len() - stream_start
-    patch_pdf_length_10(mut out, len_pos, stream_len)
+priv fn pdf_image_object(mut out: std.bytes.Bytes, im: PdfImage, mask: u64, alpha: bool) {
+    let colors: u64 = if alpha { 1 } else { im.colors }
+    out.push_str("<< /Type /XObject /Subtype /Image /Width ")
+    out.push_u64(im.pixel_w)
+    out.push_str(" /Height ")
+    out.push_u64(im.pixel_h)
+    out.push_str(" /BitsPerComponent ")
+    out.push_u64(im.bits_per_comp)
+    if mask > 0 { pdf_object_ref(mut out, "SMask", mask) }
+    out.push_str(if colors == 1 { " /ColorSpace /DeviceGray" } else if colors == 4 {
+        " /ColorSpace /DeviceCMYK"
+    } else { " /ColorSpace /DeviceRGB" })
+    if im.invert_cmyk { out.push_str(" /Decode [1 0 1 0 1 0 1 0]") }
+    if im.is_jpeg {
+        out.push_str(" /Filter /DCTDecode")
+    } else {
+        out.push_str(" /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors ")
+        out.push_u64(colors)
+        out.push_str(" /BitsPerComponent ")
+        out.push_u64(im.bits_per_comp)
+        out.push_str(" /Columns ")
+        out.push_u64(im.pixel_w)
+        out.push_str(" >>")
+    }
+    out.push_str(" /Length ")
+    out.push_u64(if alpha { im.alpha.len() } else { im.data.len() })
+    out.push_str(" >>\nstream\n")
+    if alpha { out.push_bytes(im.alpha.view_of()) } else { out.push_bytes(im.data.view_of()) }
     out.push_str("\nendstream\nendobj\n")
-
-    let content_id = 5 + page_idx * 2
-    let page_id = 6 + page_idx * 2
-    push_obj_header(mut out, mut offsets, page_id)
-    out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
-    out.push_u64(page_width)
-    out.push_byte(' ')
-    out.push_u64(page_height)
-    out.push_str("] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ")
-    out.push_u64(content_id)
-    out.push_str(" 0 R >>\nendobj\n")
 }
 
-/// Append a PDF font selection command (`Tf`) for `(font_id, font_size)`.
-pub fn push_pdf_font_cmd(mut stream: std.bytes.Bytes, font_id: u64, font_size: u64) {
-    if font_id == FONT_BODY && font_size == BODY_FONT_SIZE {
-        stream.push_str("/F1 11 Tf\n")
-        return
-    }
-    if font_id == FONT_BOLD && font_size == SECTION_FONT_SIZE {
-        stream.push_str("/F2 16 Tf\n")
-        return
-    }
-    if font_id == FONT_BOLD && font_size == SUBSECTION_FONT_SIZE {
-        stream.push_str("/F2 13 Tf\n")
-        return
-    }
-    if font_id == FONT_BOLD {
-        stream.push_str("/F2 ")
-    } else {
-        stream.push_str("/F1 ")
-    }
-    stream.push_u64(font_size)
-    stream.push_str(" Tf\n")
+priv fn pdf_link_page(link: PdfLink, count: u64) -> u64 {
+    let p = pdf_parse_u64_prefix(link.url[6..link.url.len()])
+    if p > 0 && p <= count { p - 1 } else { 0 }
 }
 
-/// Append `1 0 0 1 x y Tm\n` using the small 2-3 digit formatter for `y`.
-pub fn push_pdf_tm_cmd(mut stream: std.bytes.Bytes, x: u64, y: u64) {
-    if x == MARGIN_LEFT {
-        stream.push_str("1 0 0 1 72 ")
-    } else {
-        stream.push_str("1 0 0 1 ")
-        stream.push_u64(x)
-        stream.push_byte(' ')
-    }
-    push_pdf_y_small(mut stream, y)
-    stream.push_str(" Tm\n")
+priv fn pdf_link_target(mut out: std.bytes.Bytes, page: u64, y: u64) {
+    out.push_byte('[')
+    out.push_u64(6 + page * 2)
+    if y > 0 {
+        out.push_str(" 0 R /XYZ null ")
+        out.push_u64(y)
+        out.push_str(" null]")
+    } else { out.push_str(" 0 R /Fit]") }
 }
 
-/// Append `0 -dy Td\n` for a downward relative line step.
-pub fn push_pdf_td_down(mut stream: std.bytes.Bytes, dy: u64) {
-    if dy == 21 {
-        stream.push_str("0 -21 Td\n")
-        return
+// Resolving a direct /GoTo back to its own /Page creates an object cycle
+// for some readers. Use a named destination in the catalog for those links.
+// Keep the same physical page and vertical position, including /Fit.
+priv fn pdf_local_destinations(mut out: std.bytes.Bytes, links: Vec<PdfLink>, count: u64) {
+    let started = false
+    for i in 0..links.len() {
+        let link = links[i]
+        if !link.url.starts_with("#page:") || pdf_link_page(link, count) != link.page { continue }
+        if !started { out.push_str(" /Dests <<"); started = true }
+        out.push_str(" /BTL")
+        out.push_u64(i)
+        out.push_byte(' ')
+        pdf_link_target(mut out, link.page, link.destination_y)
     }
-    if dy == 15 {
-        stream.push_str("0 -15 Td\n")
-        return
-    }
-    stream.push_str("0 -")
-    push_pdf_y_small(mut stream, dy)
-    stream.push_str(" Td\n")
+    if started { out.push_str(" >>") }
 }
 
-/// Append `(<escaped text>) Tj\n` to a PDF content stream without repeating `Tf`/`Tm`.
-pub fn push_pdf_text_show_bytes(mut stream: std.bytes.Bytes, text: [u8]) {
-    let n = text.len()
-    let has_esc = false
-    let k: u64 = 0
-    if n >= 32 {
-        let v_bs = std.simd.u8x32.splat('\\')
-        let v_lp = std.simd.u8x32.splat('(')
-        let v_rp = std.simd.u8x32.splat(')')
-        while k + 32 <= n {
-            let v = std.simd.u8x32.load_slice(text, k)
-            let printable = std.simd.u8x32.in_range(v, 32, 126)
-            let bad = !printable | (v == v_bs) | (v == v_lp) | (v == v_rp)
-            if std.simd.boolx32.bitmask(bad) != 0 {
-                break
-            }
-            k += 32
+/// Serialize a laid-out document into a PDF 1.4 byte vector.
+priv fn write_pdf_impl(doc: DocumentLayout, font: PdfUnicodeFont, type1_fonts: Vec<PdfType1Font>) -> Vec<u8> {
+    let page_count = if doc.page_count == 0 { 1 } else { doc.page_count }
+    for line in doc.lines {
+        if line.page >= page_count {
+            page_count = line.page + 1
         }
     }
-    while k < n {
-        let b = text[k]
-        if b < 32 || b > 126 || b == '\\' || b == '(' || b == ')' {
-            has_esc = true
-            break
-        }
-        k += 1
-    }
-    stream.push_byte('(')
-    if !has_esc {
-        stream.push_bytes(text)
-    } else {
-        if k > 0 {
-            stream.push_bytes(text[0..k])
-        }
-        push_pdf_escaped_bytes_from(mut stream, text, k)
-    }
-    stream.push_str(") Tj\n")
-}
-
-/// Append `(<text>) Tj\n` when `text` is already proven free of PDF-escaped bytes.
-pub fn push_pdf_text_show_clean(mut stream: std.bytes.Bytes, text: [u8]) {
-    stream.push_byte('(')
-    stream.push_bytes(text)
-    stream.push_str(") Tj\n")
-}
-
-/// Append `T*\n(<text>) Tj\n` when `text` is already proven free of PDF-escaped bytes.
-pub fn push_pdf_tstar_show_clean(mut stream: std.bytes.Bytes, text: [u8]) {
-    stream.push_str("T*\n(")
-    stream.push_bytes(text)
-    stream.push_str(") Tj\n")
-}
-
-/// Append `(<escaped>) Tj\n` when the first byte needing escaping is already known.
-pub fn push_pdf_text_show_from(mut stream: std.bytes.Bytes, text: [u8], first_esc: u64) {
-    stream.push_byte('(')
-    if first_esc > 0 {
-        stream.push_bytes(text[0..first_esc])
-    }
-    push_pdf_escaped_bytes_from(mut stream, text, first_esc)
-    stream.push_str(") Tj\n")
-}
-
-/// Append `T*\n(<escaped>) Tj\n` when the first byte needing escaping is already known.
-pub fn push_pdf_tstar_show_from(mut stream: std.bytes.Bytes, text: [u8], first_esc: u64) {
-    stream.push_str("T*\n(")
-    if first_esc > 0 {
-        stream.push_bytes(text[0..first_esc])
-    }
-    push_pdf_escaped_bytes_from(mut stream, text, first_esc)
-    stream.push_str(") Tj\n")
-}
-
-/// Append one PDF text drawing command using raw UTF-8 line bytes without allocating a `str`.
-pub fn push_pdf_line_bytes(
-    mut stream: std.bytes.Bytes,
-    font_id: u64,
-    font_size: u64,
-    x: u64,
-    y: u64,
-    text: [u8],
-) {
-    let n = text.len()
-    let has_esc = false
-    let k: u64 = 0
-    if n >= 32 {
-        let v_bs = std.simd.u8x32.splat('\\')
-        let v_lp = std.simd.u8x32.splat('(')
-        let v_rp = std.simd.u8x32.splat(')')
-        while k + 32 <= n {
-            let v = std.simd.u8x32.load_slice(text, k)
-            let printable = std.simd.u8x32.in_range(v, 32, 126)
-            let bad = !printable | (v == v_bs) | (v == v_lp) | (v == v_rp)
-            if std.simd.boolx32.bitmask(bad) != 0 {
-                break
-            }
-            k += 32
+    for rule in doc.rules {
+        if rule.page >= page_count {
+            page_count = rule.page + 1
         }
     }
-    while k < n {
-        let b = text[k]
-        if b < 32 || b > 126 || b == '\\' || b == '(' || b == ')' {
-            has_esc = true
-            break
+    for vec_item in doc.vectors {
+        if vec_item.page >= page_count {
+            page_count = vec_item.page + 1
         }
-        k += 1
     }
-    push_pdf_line_header(mut stream, font_id, font_size, x, y)
-    if !has_esc {
-        stream.push_bytes(text)
-    } else {
-        if k > 0 {
-            stream.push_bytes(text[0..k])
+    for im in doc.images {
+        if im.page >= page_count {
+            page_count = im.page + 1
         }
-        push_pdf_escaped_bytes_from(mut stream, text, k)
     }
-    stream.push_str(") Tj\n")
-}
+    let unicode_codes = pdf_collect_font_codes(doc, type1_fonts)
+    let has_unicode = unicode_codes.len() > 0
+    let embed_unicode_font = has_unicode && pdf_unicode_font_usable(font, unicode_codes)
+    let extra_fonts = pdf_collect_extra_fonts(doc)
+    let ascii_fallback_fonts = pdf_collect_ascii_fallback_fonts(doc, type1_fonts)
+    let extra_base: u64 = 5 + page_count * 2
+    let fallback_base = extra_base + extra_fonts.len()
+    let embedded_extra_count = pdf_count_embedded_extra_fonts(extra_fonts, type1_fonts)
+    let fixed_embedded_count = pdf_count_embedded_fixed_fonts(type1_fonts)
+    let type1_base = fallback_base + ascii_fallback_fonts.len()
+    let unicode_base = type1_base + (fixed_embedded_count + embedded_extra_count) * 3
+    let unicode_object_count = if has_unicode { if embed_unicode_font { 6 } else { 4 } } else { 0 }
+    let face_base = unicode_base + unicode_object_count
+    let annot_base = face_base + doc.text_faces.len() * 6
+    let link_count = doc.links.len()
+    let has_outlines = doc.outlines.len() > 0
+    let outline_root_id = annot_base + link_count
+    let outline_total = if has_outlines { 1 + doc.outlines.len() } else { 0 }
+    let image_base = outline_root_id + outline_total
+    let pages = pdf_page_items(doc, page_count)
+    let images = pdf_image_objects(doc)
+    let image_count = images.placements.len()
+    let has_info = !doc.doc_title.is_empty() || !doc.doc_author.is_empty()
+        || !doc.pdf_options.subject.is_empty() || !doc.pdf_options.keywords.is_empty() || !doc.pdf_options.creator.is_empty()
+    let form_base = image_base + image_count + images.masks
+    let info_id = form_base + images.dependencies
+    let capacity = images.bytes + doc.lines.len() * 72 + page_count * 320 + 1024
+    for face in doc.text_faces { capacity += face.font.data.len() }
+    for type1 in type1_fonts { capacity += type1.data.len() }
+    if embed_unicode_font { capacity += font.data.len() }
+    let out = std.bytes.Bytes.with_capacity(capacity)
+    let offsets = Vec.with_capacity<u64>(info_id + 1)
+    // Reserve slot 0 for the free head entry in xref.
+    offsets.push(0)
 
-priv fn push_pdf_line(mut stream: std.bytes.Bytes, line: PositionedLine) {
-    let text: [u8] = line.text
-    push_pdf_line_bytes(mut stream, line.font_id, line.font_size, line.x, line.y, text)
-}
-
-priv fn push_pdf_header(mut out: std.bytes.Bytes) {
-    out.push_str("%PDF-1.4\n%")
+    // 16-bit image components require PDF 1.5.
+    out.push_str(if images.forms { "%PDF-1.7\n%" } else if images.deep { "%PDF-1.5\n%" } else { "%PDF-1.4\n%" })
     out.push_byte(226)
     out.push_byte(227)
     out.push_byte(207)
     out.push_byte(211)
     out.push_byte('\n')
-}
 
-priv fn push_pdf_root_objs(
-    mut out: std.bytes.Bytes,
-    mut offsets: Vec<u64>,
-    page_count: u64,
-    write_at_ids: bool,
-) {
-    if write_at_ids {
-        offsets.push(0)
-        push_obj_header(mut out, mut offsets, 1)
-    } else {
-        offsets[1] = out.len()
-        out.push_str("1 0 obj\n")
-    }
-    out.push_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    // Object 1: Catalog.
+    push_obj_header(mut out, mut offsets, 1)
+    out.push_str("<< /Type /Catalog /Pages 2 0 R")
+    if has_outlines { pdf_object_ref(mut out, "Outlines", outline_root_id) }
+    if doc.pdf_options.display_title { out.push_str(" /ViewerPreferences << /DisplayDocTitle true >>") }
+    pdf_label_ranges(mut out, doc.page_ranges)
+    pdf_local_destinations(mut out, doc.links, page_count)
+    out.push_str(" >>\nendobj\n")
 
-    if write_at_ids {
-        push_obj_header(mut out, mut offsets, 2)
-    } else {
-        offsets[2] = out.len()
-        out.push_str("2 0 obj\n")
-    }
+    // Object 2: Pages tree.
+    push_obj_header(mut out, mut offsets, 2)
     out.push_str("<< /Type /Pages /Kids [")
     let p: u64 = 0
     while p < page_count {
@@ -493,57 +2201,298 @@ priv fn push_pdf_root_objs(
     out.push_u64(page_count)
     out.push_str(" >>\nendobj\n")
 
-    if write_at_ids {
-        push_obj_header(mut out, mut offsets, 3)
+    // Objects 3 and 4: regular and bold fonts, with optional embedded CM Type1 data.
+    let body_type1_slot = pdf_type1_font_slot(type1_fonts, FONT_BODY)
+    push_obj_header(mut out, mut offsets, 3)
+    out.push_str("<< /Type /Font /Subtype /Type1 /BaseFont ")
+    if body_type1_slot < type1_fonts.len() {
+        let body_name = type1_fonts[body_type1_slot].name
+        out.push_str(body_name)
+        push_pdf_type1_encoding_and_widths(mut out, body_name, FONT_BODY, type1_fonts[body_type1_slot].greek)
+        let body_descriptor_id = type1_base + pdf_fixed_type1_pair_index(type1_fonts, FONT_BODY) * 3
+        out.push_str(" /FontDescriptor ")
+        out.push_u64(body_descriptor_id)
+        out.push_str(" 0 R /ToUnicode ")
+        out.push_u64(body_descriptor_id + 2)
+        out.push_str(" 0 R >>\nendobj\n")
     } else {
-        offsets[3] = out.len()
-        out.push_str("3 0 obj\n")
+        out.push_str("/Times-Roman /Encoding /WinAnsiEncoding >>\nendobj\n")
     }
-    out.push_str("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n")
 
-    if write_at_ids {
-        push_obj_header(mut out, mut offsets, 4)
+    let bold_type1_slot = pdf_type1_font_slot(type1_fonts, FONT_BOLD)
+    push_obj_header(mut out, mut offsets, 4)
+    out.push_str("<< /Type /Font /Subtype /Type1 /BaseFont ")
+    if bold_type1_slot < type1_fonts.len() {
+        let bold_name = type1_fonts[bold_type1_slot].name
+        out.push_str(bold_name)
+        push_pdf_type1_encoding_and_widths(mut out, bold_name, FONT_BOLD, type1_fonts[bold_type1_slot].greek)
+        let bold_descriptor_id = type1_base + pdf_fixed_type1_pair_index(type1_fonts, FONT_BOLD) * 3
+        out.push_str(" /FontDescriptor ")
+        out.push_u64(bold_descriptor_id)
+        out.push_str(" 0 R /ToUnicode ")
+        out.push_u64(bold_descriptor_id + 2)
+        out.push_str(" 0 R >>\nendobj\n")
     } else {
-        offsets[4] = out.len()
-        out.push_str("4 0 obj\n")
+        out.push_str("/Times-Bold /Encoding /WinAnsiEncoding >>\nendobj\n")
     }
-    out.push_str("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n")
-}
 
-priv fn push_pdf_preamble(mut out: std.bytes.Bytes, mut offsets: Vec<u64>, page_count: u64) {
-    push_pdf_header(mut out)
-    push_pdf_root_objs(mut out, mut offsets, page_count, true)
-}
+    // Per-page content stream (5 + 2*p) and page dictionary (6 + 2*p).
+    let page_idx: u64 = 0
+    while page_idx < page_count {
+        let content_id = 5 + page_idx * 2
+        let page_id = 6 + page_idx * 2
+        push_obj_header(mut out, mut offsets, content_id)
+        out.push_str("<< /Length ")
+        let length_at = out.len()
+        out.push_str("           >>\nstream\n")
+        let content_at = out.len()
+        push_page_stream(mut out, doc, pages[page_idx], unicode_codes, extra_fonts,
+            ascii_fallback_fonts, type1_fonts, font, embed_unicode_font)
+        let size = out.len() - content_at
+        patch_pdf_length_10(mut out, length_at, size)
+        out.push_str("\nendstream\nendobj\n")
 
-/// Write a completed page's content stream and page dictionary directly into `out`.
-pub fn push_pdf_page_objs(
-    mut out: std.bytes.Bytes,
-    mut offsets: Vec<u64>,
-    page_idx: u64,
-    page_width: u64,
-    page_height: u64,
-    stream_bytes: [u8],
-) {
-    let content_id = 5 + page_idx * 2
-    let page_id = 6 + page_idx * 2
-    push_obj_header(mut out, mut offsets, content_id)
-    out.push_str("<< /Length ")
-    out.push_u64(stream_bytes.len())
-    out.push_str(" >>\nstream\n")
-    out.push_bytes(stream_bytes)
-    out.push_str("\nendstream\nendobj\n")
+        push_obj_header(mut out, mut offsets, page_id)
+        out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
+        if doc.frame.width_x100 > 0 && doc.frame.width_x100 % 100 != 0 {
+            push_pdf_fixed2(mut out, doc.frame.width_x100)
+        } else { out.push_u64(doc.page_width) }
+        out.push_byte(' ')
+        if doc.frame.height_x100 > 0 && doc.frame.height_x100 % 100 != 0 {
+            push_pdf_fixed2(mut out, doc.frame.height_x100)
+        } else { out.push_u64(doc.page_height) }
+        out.push_str("] /Resources << /Font << /F1 3 0 R /F2 4 0 R")
+        let efi: u64 = 0
+        while efi < extra_fonts.len() {
+            out.push_str(" /F")
+            out.push_u64(3 + efi)
+            out.push_byte(' ')
+            out.push_u64(extra_base + efi)
+            out.push_str(" 0 R")
+            efi += 1
+        }
+        let ffi: u64 = 0
+        while ffi < ascii_fallback_fonts.len() {
+            out.push_str(" /F")
+            out.push_u64(3 + extra_fonts.len() + ffi)
+            out.push_byte(' ')
+            out.push_u64(fallback_base + ffi)
+            out.push_str(" 0 R")
+            ffi += 1
+        }
+        if has_unicode {
+            out.push_str(" /F")
+            out.push_u64(3 + extra_fonts.len() + ascii_fallback_fonts.len())
+            out.push_byte(' ')
+            out.push_u64(unicode_base)
+            out.push_str(" 0 R")
+        }
+        for face in 0..doc.text_faces.len() {
+            out.push_str(" /T")
+            out.push_u64(face + 1)
+            out.push_byte(' ')
+            out.push_u64(face_base + face * 6)
+            out.push_str(" 0 R")
+        }
+        out.push_str(" >>")
+        if !pages[page_idx].images.is_empty() {
+            out.push_str(" /XObject <<")
+            for imr in pages[page_idx].images {
+                out.push_str(" /Im")
+                out.push_u64(imr + 1)
+                out.push_byte(' ')
+                out.push_u64(image_base + images.ids[imr])
+                out.push_str(" 0 R")
+            }
+            out.push_str(" >>")
+        }
+        out.push_str(" >> /Contents ")
+        out.push_u64(content_id)
+        out.push_str(" 0 R")
+        if !pages[page_idx].links.is_empty() {
+            out.push_str(" /Annots [")
+            let first = true
+            for li in pages[page_idx].links {
+                if !first { out.push_byte(' ') }
+                first = false
+                out.push_u64(annot_base + li)
+                out.push_str(" 0 R")
+            }
+            out.push_byte(']')
+        }
+        out.push_str(" >>\nendobj\n")
 
-    push_obj_header(mut out, mut offsets, page_id)
-    out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
-    out.push_u64(page_width)
-    out.push_byte(' ')
-    out.push_u64(page_height)
-    out.push_str("] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ")
-    out.push_u64(content_id)
-    out.push_str(" 0 R >>\nendobj\n")
-}
+        page_idx += 1
+    }
 
-priv fn push_pdf_trailer(mut out: std.bytes.Bytes, offsets: Vec<u64>) {
+    // Extra font objects, with optional embedded Type1 descriptors and font streams.
+    let efj: u64 = 0
+    let embedded_index: u64 = 0
+    while efj < extra_fonts.len() {
+        let font_id = extra_fonts[efj]
+        let type1_slot = pdf_type1_font_slot(type1_fonts, font_id)
+        push_obj_header(mut out, mut offsets, extra_base + efj)
+        out.push_str("<< /Type /Font /Subtype /Type1 /BaseFont ")
+        if type1_slot < type1_fonts.len() {
+            let extra_name = type1_fonts[type1_slot].name
+            out.push_str(extra_name)
+            push_pdf_type1_encoding_and_widths(mut out, extra_name, font_id, type1_fonts[type1_slot].greek)
+            let extra_descriptor_id = type1_base + fixed_embedded_count * 3 + embedded_index * 3
+            out.push_str(" /FontDescriptor ")
+            out.push_u64(extra_descriptor_id)
+            out.push_str(" 0 R /ToUnicode ")
+            out.push_u64(extra_descriptor_id + 2)
+            out.push_str(" 0 R >>\nendobj\n")
+            embedded_index += 1
+        } else {
+            out.push_str(pdf_base_font_name(font_id))
+            out.push_str(" /Encoding /WinAnsiEncoding >>\nendobj\n")
+        }
+        efj += 1
+    }
+
+    // Base-14 WinAnsi fallback font objects for OT1-missing ASCII glyphs (< > | \ ^ _ { } ~).
+    let ffj: u64 = 0
+    while ffj < ascii_fallback_fonts.len() {
+        push_obj_header(mut out, mut offsets, fallback_base + ffj)
+        out.push_str("<< /Type /Font /Subtype /Type1 /BaseFont ")
+        out.push_str(pdf_base_font_name(ascii_fallback_fonts[ffj]))
+        out.push_str(" /Encoding /WinAnsiEncoding >>\nendobj\n")
+        ffj += 1
+    }
+
+    if body_type1_slot < type1_fonts.len() {
+        pdf_push_type1_pair(mut out, mut offsets, type1_base + pdf_fixed_type1_pair_index(type1_fonts, FONT_BODY) * 3, type1_fonts[body_type1_slot])
+    }
+    if bold_type1_slot < type1_fonts.len() {
+        pdf_push_type1_pair(mut out, mut offsets, type1_base + pdf_fixed_type1_pair_index(type1_fonts, FONT_BOLD) * 3, type1_fonts[bold_type1_slot])
+    }
+
+    let pair_index = fixed_embedded_count
+    for font_id in extra_fonts {
+        let type1_slot = pdf_type1_font_slot(type1_fonts, font_id)
+        if type1_slot < type1_fonts.len() {
+            let tf = type1_fonts[type1_slot]
+            pdf_push_type1_pair(mut out, mut offsets, type1_base + pair_index * 3, tf)
+            pair_index += 1
+        }
+    }
+
+    if has_unicode {
+        pdf_write_cid_font(mut out, mut offsets, unicode_base, unicode_codes, font, embed_unicode_font)
+    }
+    for face in 0..doc.text_faces.len() {
+        let item = doc.text_faces[face]
+        pdf_write_cid_font(mut out, mut offsets, face_base + face * 6, item.codes, item.font, true)
+    }
+
+    // Link annotation objects (/Subtype /Link with URI action).
+    let lk_i: u64 = 0
+    while lk_i < link_count {
+        let lk = doc.links[lk_i]
+        push_obj_header(mut out, mut offsets, annot_base + lk_i)
+        out.push_str("<< /Type /Annot /Subtype /Link /Rect [")
+        push_pdf_fixed2(mut out, lk.x_x100)
+        out.push_byte(' ')
+        push_pdf_fixed2(mut out, lk.y_x100)
+        out.push_byte(' ')
+        push_pdf_fixed2(mut out, lk.x_x100 + lk.w_x100)
+        out.push_byte(' ')
+        push_pdf_fixed2(mut out, lk.y_x100 + lk.h_x100)
+        out.push_str("] /Border [0 0 0] /A << /Type /Action ")
+        if lk.url.starts_with("#page:") {
+            let dest_idx = pdf_link_page(lk, page_count)
+            out.push_str("/S /GoTo /D ")
+            if dest_idx == lk.page {
+                out.push_str("/BTL")
+                out.push_u64(lk_i)
+            } else {
+                pdf_link_target(mut out, dest_idx, lk.destination_y)
+            }
+            out.push_str(" >> >>\nendobj\n")
+        } else {
+            out.push_str("/S /URI /URI (")
+            out.push_str(escape_pdf_text(lk.url))
+            out.push_str(") >> >>\nendobj\n")
+        }
+        lk_i += 1
+    }
+
+    // Document outline tree (/Type /Outlines) for PDF bookmarks.
+    if has_outlines {
+        pdf_outline_objects(mut out, mut offsets, outline_root_id, doc.outlines, page_count, doc.pdf_options.open)
+    }
+
+    // Embedded Image XObjects (/Filter /DCTDecode for JPEG, /FlateDecode + Predictor 15 for PNG).
+    let next_mask = image_base + image_count
+    let resource = form_base
+    for k in 0..image_count {
+        let placement = images.placements[k]
+        let slot = doc.images[placement].slot
+        push_obj_header(mut out, mut offsets, image_base + k)
+        if slot > 0 && slot <= doc.image_assets.len() {
+            if !doc.image_assets[slot - 1].form.parts.is_empty() {
+                form_emit(mut out, doc.image_assets[slot - 1].form.parts[0], resource)
+                resource += doc.image_assets[slot - 1].form.parts.len() - 1
+                continue
+            }
+            let mask = if doc.image_assets[slot - 1].alpha.is_empty() { 0 } else { next_mask }
+            pdf_image_object(mut out, doc.image_assets[slot - 1], mask, false)
+            if mask > 0 { next_mask += 1 }
+        } else {
+            let mask = if doc.images[placement].alpha.is_empty() { 0 } else { next_mask }
+            pdf_image_object(mut out, doc.images[placement], mask, false)
+            if mask > 0 { next_mask += 1 }
+        }
+    }
+    if images.masks > 0 {
+        let id = image_base + image_count
+        for placement in images.placements {
+            let slot = doc.images[placement].slot
+            if slot > 0 && slot <= doc.image_assets.len() {
+                if doc.image_assets[slot - 1].alpha.is_empty() { continue }
+                push_obj_header(mut out, mut offsets, id)
+                pdf_image_object(mut out, doc.image_assets[slot - 1], 0, true)
+            } else {
+                if doc.images[placement].alpha.is_empty() { continue }
+                push_obj_header(mut out, mut offsets, id)
+                pdf_image_object(mut out, doc.images[placement], 0, true)
+            }
+            id += 1
+        }
+    }
+
+    if images.dependencies > 0 {
+        let id = form_base
+        for placement in images.placements {
+            let slot = doc.images[placement].slot
+            if slot == 0 || slot > doc.image_assets.len() { continue }
+            let base = id
+            let parts = doc.image_assets[slot - 1].form.parts.len()
+            if parts < 2 { continue }
+            for k in 1..parts {
+                push_obj_header(mut out, mut offsets, id)
+                form_emit(mut out, doc.image_assets[slot - 1].form.parts[k], base)
+                id += 1
+            }
+        }
+    }
+
+    if has_info {
+        push_obj_header(mut out, mut offsets, info_id)
+        out.push_str("<< /Producer (")
+        out.push_str(pdf_producer_label())
+        out.push_str(")")
+        let creator = if doc.pdf_options.creator.is_empty() { "BloodTex" } else { doc.pdf_options.creator.clone() }
+        pdf_info_string(mut out, "Creator", creator)
+        pdf_info_string(mut out, "Title", doc.doc_title)
+        pdf_info_string(mut out, "Author", doc.doc_author)
+        pdf_info_string(mut out, "Subject", doc.pdf_options.subject)
+        pdf_info_string(mut out, "Keywords", doc.pdf_options.keywords)
+        out.push_str(" >>\nendobj\n")
+    }
+
+    // Cross-reference table with exact 20-byte entries.
     let xref_offset = out.len()
     let total_entries = offsets.len()
     out.push_str("xref\n0 ")
@@ -555,183 +2504,49 @@ priv fn push_pdf_trailer(mut out: std.bytes.Bytes, offsets: Vec<u64>) {
         out.push_str(" 00000 n \n")
         obj_idx += 1
     }
+
+    // Trailer and EOF marker.
     out.push_str("trailer\n<< /Size ")
     out.push_u64(total_entries)
-    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    out.push_str(" /Root 1 0 R")
+    if has_info {
+        out.push_str(" /Info ")
+        out.push_u64(info_id)
+        out.push_str(" 0 R")
+    }
+    out.push_str(" >>\nstartxref\n")
     out.push_u64(xref_offset)
     out.push_str("\n%%EOF\n")
+
+    std.bytes.Bytes.into_vec(move out)
 }
 
-/// Serialize a laid-out document into a PDF 1.4 byte vector.
 pub fn write_pdf(doc: DocumentLayout) -> Vec<u8> {
-    let page_count = if doc.page_count == 0 { 1 } else { doc.page_count }
-    let line_count = doc.lines.len()
-    let sorted_by_page = true
-    let prev_page: u64 = 0
-    let li: u64 = 0
-    while li < line_count {
-        let lp = doc.lines[li].page
-        if lp < prev_page {
-            sorted_by_page = false
-        }
-        prev_page = lp
-        if lp >= page_count {
-            page_count = lp + 1
-        }
-        li += 1
-    }
-
-    // For unsorted caller-supplied layouts, bucket line indices per page in O(N + page_count).
-    let bucket_offsets: Vec<u64> = []
-    let bucket_order: Vec<u64> = []
-    if !sorted_by_page {
-        let counts = Vec.filled<u64>(page_count, 0)
-        let k: u64 = 0
-        while k < line_count {
-            let p = doc.lines[k].page
-            counts[p] = counts[p] + 1
-            k += 1
-        }
-        bucket_offsets = Vec.with_capacity<u64>(page_count + 1)
-        let running: u64 = 0
-        let bp: u64 = 0
-        while bp < page_count {
-            bucket_offsets.push(running)
-            running += counts[bp]
-            bp += 1
-        }
-        bucket_offsets.push(running)
-        let write_pos = Vec.with_capacity<u64>(page_count)
-        let wp: u64 = 0
-        while wp < page_count {
-            write_pos.push(bucket_offsets[wp])
-            wp += 1
-        }
-        bucket_order = Vec.filled<u64>(line_count, 0)
-        k = 0
-        while k < line_count {
-            let p = doc.lines[k].page
-            let slot = write_pos[p]
-            bucket_order[slot] = k
-            write_pos[p] = slot + 1
-            k += 1
-        }
-    }
-
-    let est_bytes = line_count * 108 + page_count * 220 + 512
-    let out = std.bytes.Bytes.with_capacity(est_bytes)
-    let offsets = Vec.with_capacity<u64>(5 + page_count * 2)
-    push_pdf_preamble(mut out, mut offsets, page_count)
-
-    let stream = std.bytes.Bytes.with_capacity(4096)
-    let line_cursor: u64 = 0
-    let page_idx: u64 = 0
-    while page_idx < page_count {
-        stream.clear()
-        let started = false
-        if sorted_by_page {
-            while line_cursor < line_count && doc.lines[line_cursor].page == page_idx {
-                if !started {
-                    stream.push_str("BT\n")
-                    started = true
-                }
-                push_pdf_line(mut stream, doc.lines[line_cursor])
-                line_cursor += 1
-            }
-        } else {
-            let b_start = bucket_offsets[page_idx]
-            let b_end = bucket_offsets[page_idx + 1]
-            let bi = b_start
-            while bi < b_end {
-                if !started {
-                    stream.push_str("BT\n")
-                    started = true
-                }
-                push_pdf_line(mut stream, doc.lines[bucket_order[bi]])
-                bi += 1
-            }
-        }
-        if started {
-            stream.push_str("ET\n")
-        }
-        push_pdf_page_objs(mut out, mut offsets, page_idx, doc.page_width, doc.page_height, stream.view_of())
-        page_idx += 1
-    }
-
-    push_pdf_trailer(mut out, offsets)
-    std.bytes.Bytes.into_vec(move out)
+    write_pdf_impl(doc, PdfUnicodeFont { data: [], map: [] }, [])
 }
 
-priv fn estimate_pdf_bytes(tex: str) -> u64 {
-    let src: [u8] = tex
-    let n = src.len()
-    if n == 0 {
-        return 1024
-    }
-    let sample = if n < 512 { n } else { 512 }
-    let non_ascii: u64 = 0
-    let esc: u64 = 0
-    let i: u64 = 0
-    while i < sample {
-        let b = src[i]
-        if b >= 128 {
-            non_ascii += 1
-        } else if b == '(' || b == ')' || b == '\\' {
-            esc += 1
-        }
-        i += 1
-    }
-    // Non-ASCII bytes expand up to 4x as octal escapes, so size up front to avoid 2x reallocs.
-    if non_ascii * 10 >= sample || esc * 8 >= sample {
-        return n * 3 + n / 2 + 1024
-    }
-    n + n / 2 + 1024
+pub fn write_pdf_with_font(doc: DocumentLayout, font: PdfUnicodeFont) -> Vec<u8> {
+    write_pdf_impl(doc, font, [])
 }
 
-/// Output of the fused single-pass parse, layout, and PDF rendering pipeline.
-pub struct DirectPdfOutput {
-    pub pdf: Vec<u8>,
-    pub token_count: u64,
-    pub block_count: u64,
+pub fn write_pdf_with_type1_fonts(doc: DocumentLayout, font: PdfUnicodeFont, type1_fonts: Vec<PdfType1Font>) -> Vec<u8> {
+    write_pdf_impl(doc, font, type1_fonts)
 }
 
-/// Parse, lay out, and render `tex` directly to a PDF 1.4 byte vector in a single fused pass.
-pub fn parse_and_render(tex: str) -> DirectPdfOutput fails { ParseError } {
-    let src_len = tex.len()
-    let out = std.bytes.Bytes.with_capacity(estimate_pdf_bytes(tex))
-    let offsets = Vec.with_capacity<u64>(5 + src_len / 1024 + 8)
-    offsets.push(0)
-    offsets.push(0)
-    offsets.push(0)
-    offsets.push(0)
-    offsets.push(0)
-    push_pdf_header(mut out)
-    let stats = parse_stream_into_pdf(tex, mut out, mut offsets)?
-    push_pdf_root_objs(mut out, mut offsets, stats.page_count, false)
-    push_pdf_trailer(mut out, offsets)
-    DirectPdfOutput {
-        pdf: std.bytes.Bytes.into_vec(move out),
-        token_count: stats.token_count,
-        block_count: stats.block_count,
-    }
+/// Lay out parsed blocks and render them to a PDF 1.4 byte vector.
+priv fn render(tex: str, blocks: Vec<Block>) -> Vec<u8> {
+    let doc = layout_blocks(tex, blocks)
+    write_pdf(doc)
 }
 
-/// Lay out parsed blocks directly into a single PDF 1.4 byte vector with a 4 KiB page buffer.
-pub fn render(tex: str, blocks: Vec<Block>) -> Vec<u8> {
-    let src_len = tex.len()
-    let out = std.bytes.Bytes.with_capacity(estimate_pdf_bytes(tex))
-    let offsets = Vec.with_capacity<u64>(5 + src_len / 1024 + 8)
-    // Reserve slots 0..4; Objects 1..4 are emitted after page objects once page_count is known.
-    offsets.push(0)
-    offsets.push(0)
-    offsets.push(0)
-    offsets.push(0)
-    offsets.push(0)
-    push_pdf_header(mut out)
-    let page_count = layout_stream_into_pdf(tex, blocks, mut out, mut offsets)
-    push_pdf_root_objs(mut out, mut offsets, page_count, false)
-    push_pdf_trailer(mut out, offsets)
-    std.bytes.Bytes.into_vec(move out)
+pub fn render_with_font(tex: str, blocks: Vec<Block>, font: PdfUnicodeFont) -> Vec<u8> {
+    let doc = layout_blocks(tex, blocks)
+    write_pdf_with_font(doc, font)
+}
+
+pub fn render_with_type1_fonts(tex: str, blocks: Vec<Block>, font: PdfUnicodeFont, type1_fonts: Vec<PdfType1Font>) -> Vec<u8> {
+    let doc = layout_blocks(tex, blocks)
+    write_pdf_with_type1_fonts(doc, font, type1_fonts)
 }
 
 priv fn contains_ascii(haystack: [u8], needle_str: str) -> bool {
@@ -834,6 +2649,168 @@ priv fn assert_valid_xref_and_offsets(view: [u8], expected_obj_count: u64) {
     assert std.bytes.find(view, entry_pos, view.len(), trailer.view_of()) == entry_pos
 }
 
+test "pdf scaled TikZ widths emit TeX print_scaled operators" {
+    let stream = std.bytes.Bytes.new()
+    push_pdf_scaled(mut stream, 19587)
+    stream.push_byte(' ')
+    push_pdf_scaled(mut stream, 8030)
+    stream.push_byte(' ')
+    push_pdf_scaled(mut stream, 652920)
+    stream.push_byte(' ')
+    push_pdf_scaled(mut stream, 65292)
+    let view = stream.view_of()
+    assert contains_ascii(view, "0.29887")
+    assert contains_ascii(view, "0.12253")
+    assert contains_ascii(view, "9.96277")
+    assert contains_ascii(view, "0.99628")
+}
+
+test "pdf rectangle rules emit explicit scaled TikZ widths" {
+    let rule = PageRule {
+        page: 0,
+        x_x100: 8200,
+        y_x100: 7320,
+        w_x100: 5670,
+        h_x100: 2835,
+        is_stroke: true,
+        line_width_x100: 75,
+        line_width_sp: 19587,
+        r: 255,
+        g: 0,
+        b: 0,
+    }
+    let stream = std.bytes.Bytes.new()
+    push_pdf_rule_stream(mut stream, rule)
+    let view = stream.view_of()
+    assert contains_ascii(view, "0.29887 w")
+    assert contains_ascii(view, " re S")
+}
+
+test "pdf TikZ rectangle path emits PGF corner operators" {
+    let rect = PageVector {
+        kind: 3, closed: true, color_model: 0, k: 0,
+        page: 0,
+        x1_x100: 8200,
+        y1_x100: 7320,
+        x2_x100: 13870,
+        y2_x100: 10155,
+        is_stroke: true,
+        line_width_x100: 75,
+        line_width_sp: 19587,
+        corners_sp: [0, 0, 3715473, 1857736],
+        r: 255,
+        g: 0,
+        b: 0,
+    }
+    let stream = std.bytes.Bytes.new()
+    push_pdf_vector_stream(mut stream, rect)
+    let view = stream.view_of()
+    assert contains_ascii(view, "0.29887 w")
+    assert contains_ascii(view, "0.0 0.0 m")
+    assert contains_ascii(view, "0.0 28.3468 l")
+    assert contains_ascii(view, "56.69362 28.3468 l")
+    assert contains_ascii(view, "56.69362 0.0 l")
+    assert contains_ascii(view, "h")
+    assert contains_ascii(view, "S")
+}
+
+test "pdf explicit TikZ line widths emit measured PGF operators" {
+    let stream = std.bytes.Bytes.new()
+    push_pdf_line_width(mut stream, 40)
+    push_pdf_line_width(mut stream, 50)
+    push_pdf_line_width(mut stream, 100)
+    push_pdf_line_width(mut stream, 200)
+    let view = stream.view_of()
+    assert contains_ascii(view, "0.3985 w")
+    assert contains_ascii(view, "0.49814 w")
+    assert contains_ascii(view, "0.99628 w")
+    assert contains_ascii(view, "1.99255 w")
+}
+
+test "pdf TikZ named line widths emit measured PGF operators" {
+    let stream = std.bytes.Bytes.new()
+    push_pdf_line_width(mut stream, 10)
+    push_pdf_line_width(mut stream, 20)
+    push_pdf_line_width(mut stream, 40)
+    push_pdf_line_width(mut stream, 60)
+    push_pdf_line_width(mut stream, 80)
+    push_pdf_line_width(mut stream, 120)
+    push_pdf_line_width(mut stream, 160)
+    let view = stream.view_of()
+    assert contains_ascii(view, "0.09962 w")
+    assert contains_ascii(view, "0.19925 w")
+    assert contains_ascii(view, "0.3985 w")
+    assert contains_ascii(view, "0.59776 w")
+    assert contains_ascii(view, "0.79701 w")
+    assert contains_ascii(view, "1.19553 w")
+    assert contains_ascii(view, "1.59404 w")
+}
+
+test "pdf vector colors emit CMYK and gray operators" {
+    let cmyk = PageVector {
+        page: 0,
+        kind: 0,
+        x1_x100: 100,
+        y1_x100: 200,
+        x2_x100: 300,
+        y2_x100: 400,
+        is_stroke: true,
+        line_width_x100: 40,
+        line_width_sp: 0,
+        r: 255,
+        g: 0,
+        b: 0,
+        color_model: 1,
+        k: 0,
+    }
+    let gray = PageVector {
+        page: 0,
+        kind: 0,
+        x1_x100: 100,
+        y1_x100: 200,
+        x2_x100: 300,
+        y2_x100: 400,
+        is_stroke: true,
+        line_width_x100: 40,
+        line_width_sp: 0,
+        r: 128,
+        g: 0,
+        b: 0,
+        color_model: 2,
+        k: 0,
+    }
+    let stream = std.bytes.Bytes.new()
+    push_pdf_vector_color(mut stream, cmyk)
+    push_pdf_vector_color(mut stream, gray)
+    let view = stream.view_of()
+    assert contains_ascii(view, "1.00 0.00 0.00 0.00 K")
+    assert contains_ascii(view, "0.50 G")
+}
+
+test "pdf dashed vector stream emits dash operator" {
+    let stream = std.bytes.Bytes.new()
+    let vector = PageVector {
+        page: 0,
+        kind: 2,
+        x1_x100: 100,
+        y1_x100: 200,
+        x2_x100: 300,
+        y2_x100: 400,
+        is_stroke: true,
+        line_width_x100: 75,
+        line_width_sp: 0,
+        r: 204,
+        g: 0,
+        b: 0,
+        color_model: 0,
+        k: 0,
+    }
+    push_pdf_vector_stream(mut stream, vector)
+    let view = stream.view_of()
+    assert contains_ascii(view, "[ 2.98883 2.98883 ] 0.0 d")
+    assert contains_ascii(view, " l S")
+}
+
 test "pdf write_pdf expands page count to cover highest line page" {
     let lines = Vec.new<PositionedLine>()
     lines.push(PositionedLine {
@@ -843,12 +2820,23 @@ test "pdf write_pdf expands page count to cover highest line page" {
         font_id: FONT_BODY,
         font_size: BODY_FONT_SIZE,
         text: "Page three",
+        color_r: 0,
+        color_g: 0,
+        color_b: 0,
+        word_space_x100: 0,
     })
     let doc = DocumentLayout {
         page_width: PAGE_WIDTH,
         page_height: PAGE_HEIGHT,
         page_count: 1,
         lines,
+        rules: [],
+        vectors: [],
+        links: [],
+        outlines: [],
+        images: [],
+        doc_title: "",
+        doc_author: "",
     }
     let pdf = write_pdf(doc)
     let view = pdf.view_of()
@@ -874,4 +2862,703 @@ test "pdf xref offsets match every object and multi-page structure" {
     assert std.bytes.ends_with(view, std.bytes.of_str("%%EOF\n").view_of())
     assert contains_ascii(view, "/Kids [6 0 R 8 0 R")
     assert_valid_xref_and_offsets(view, expected_objects)
+}
+
+test "pdf unicode lines use CID codes and ToUnicode mappings" {
+    let lines = Vec.new<PositionedLine>()
+    lines.push(PositionedLine {
+        page: 0,
+        x: MARGIN_LEFT,
+        y: 700,
+        font_id: FONT_BODY,
+        font_size: BODY_FONT_SIZE,
+        text: "café 日本",
+        color_r: 0,
+        color_g: 0,
+        color_b: 0,
+        word_space_x100: 0,
+    })
+    let doc = DocumentLayout {
+        page_width: PAGE_WIDTH,
+        page_height: PAGE_HEIGHT,
+        page_count: 1,
+        lines,
+        rules: [],
+        vectors: [],
+        links: [],
+        outlines: [],
+        images: [],
+        doc_title: "",
+        doc_author: "",
+    }
+    let pdf = write_pdf(doc)
+    let view = pdf.view_of()
+    assert contains_ascii(view, "/Subtype /Type0")
+    assert contains_ascii(view, "/Encoding /Identity-H")
+    assert contains_ascii(view, "/ToUnicode")
+    assert contains_ascii(view, "/CMapName /Adobe-Identity-UCS def")
+    assert contains_ascii(view, "/W [1 [500 500 500 550 500 1000 1000]]")
+    assert contains_ascii(view, "<0004> <00E9>")
+    assert contains_ascii(view, "<0006> <65E5>")
+    assert contains_ascii(view, "<0001000200030004000500060007> Tj")
+    assert contains_ascii(view, "/Type /FontDescriptor")
+    assert_valid_xref_and_offsets(view, 10)
+}
+
+test "pdf embedded unicode font emits FontFile2 and CID map" {
+    let lines = Vec.new<PositionedLine>()
+    lines.push(PositionedLine {
+        page: 0,
+        x: MARGIN_LEFT,
+        y: 700,
+        font_id: FONT_BODY,
+        font_size: BODY_FONT_SIZE,
+        text: "café",
+        color_r: 0,
+        color_g: 0,
+        color_b: 0,
+        word_space_x100: 0,
+    })
+    let doc = DocumentLayout {
+        page_width: PAGE_WIDTH,
+        page_height: PAGE_HEIGHT,
+        page_count: 1,
+        lines,
+        rules: [],
+        vectors: [],
+        links: [],
+        outlines: [],
+        images: [],
+        doc_title: "",
+        doc_author: "",
+    }
+    let data = Vec.new<u8>()
+    data.push(0x54)
+    data.push(0x52)
+    data.push(0)
+    data.push(1)
+    let map = Vec.new<PdfGidMap>()
+    map.push(PdfGidMap { codepoint: 99, gid: 1 })
+    map.push(PdfGidMap { codepoint: 97, gid: 2 })
+    map.push(PdfGidMap { codepoint: 102, gid: 3 })
+    map.push(PdfGidMap { codepoint: 233, gid: 4 })
+    let font = PdfUnicodeFont { data, map }
+    let pdf = write_pdf_with_font(doc, font)
+    let view = pdf.view_of()
+    assert contains_ascii(view, "/FontFile2")
+    assert contains_ascii(view, "/CIDToGIDMap")
+    assert contains_ascii(view, "/Subtype /TrueType")
+    assert contains_ascii(view, "/Length 4 /Length1 4")
+    assert_valid_xref_and_offsets(view, 12)
+}
+
+test "pdf embedded fixed CM fonts emit body and bold descriptors" {
+    let lines = Vec.new<PositionedLine>()
+    lines.push(PositionedLine {
+        page: 0,
+        x: MARGIN_LEFT,
+        y: 700,
+        font_id: FONT_BODY,
+        font_size: BODY_FONT_SIZE,
+        text: "Roman",
+        color_r: 0,
+        color_g: 0,
+        color_b: 0,
+        word_space_x100: 0,
+    })
+    lines.push(PositionedLine {
+        page: 0,
+        x: MARGIN_LEFT,
+        y: 680,
+        font_id: FONT_BOLD,
+        font_size: BODY_FONT_SIZE,
+        text: "Bold",
+        color_r: 0,
+        color_g: 0,
+        color_b: 0,
+        word_space_x100: 0,
+    })
+    let doc = DocumentLayout {
+        page_width: PAGE_WIDTH,
+        page_height: PAGE_HEIGHT,
+        page_count: 1,
+        lines,
+        rules: [],
+        vectors: [],
+        links: [],
+        outlines: [],
+        images: [],
+        doc_title: "",
+        doc_author: "",
+    }
+    let body_data = Vec.new<u8>()
+    body_data.push(0x52)
+    let bold_data = Vec.new<u8>()
+    bold_data.push(0x42)
+    let type1 = Vec.new<PdfType1Font>()
+    type1.push(PdfType1Font {
+        font_id: FONT_BODY,
+        name: "/CMR10",
+        data: body_data,
+        length1: 1,
+        length2: 0,
+        length3: 0,
+        descriptor: " /FontBBox [-40 -250 1009 750] /ItalicAngle 0 /Ascent 694 /Descent -194 /CapHeight 683 /StemV 69 /XHeight 431",
+    })
+    type1.push(PdfType1Font {
+        font_id: FONT_BOLD,
+        name: "/CMBX10",
+        data: bold_data,
+        length1: 1,
+        length2: 0,
+        length3: 0,
+        descriptor: " /FontBBox [-56 -250 1164 750] /ItalicAngle 0 /Ascent 694 /Descent -194 /CapHeight 686 /StemV 80 /XHeight 444",
+    })
+    let pdf = write_pdf_with_type1_fonts(doc, PdfUnicodeFont { data: [], map: [] }, type1)
+    let view = pdf.view_of()
+    assert contains_ascii(view, "/BaseFont /CMR10")
+    assert contains_ascii(view, "/BaseFont /CMBX10")
+    assert contains_ascii(view, "/Type /FontDescriptor")
+    assert contains_ascii(view, "/FontFile")
+    assert contains_ascii(view, "/ToUnicode")
+    assert contains_ascii(view, "/F1 11 Tf")
+    assert contains_ascii(view, "/F2 11 Tf")
+    assert_valid_xref_and_offsets(view, 12)
+}
+
+test "pdf extra CM font names use standard PDF Base-14 fallbacks" {
+    assert pdf_base_font_name(FONT_ITALIC) == "/Times-Italic"
+    assert pdf_base_font_name(FONT_SANS) == "/Helvetica"
+    assert pdf_base_font_name(FONT_MONO) == "/Courier"
+    assert pdf_base_font_name(FONT_SMALLCAPS) == "/Times-Roman"
+    assert pdf_base_font_name(FONT_SLANTED) == "/Times-Italic"
+    assert pdf_base_font_name(FONT_SCRIPT) == "/Times-Roman"
+    assert pdf_base_font_name(FONT_BOLD) == "/Times-Bold"
+    assert pdf_base_font_name(FONT_SANS_BOLD) == "/Helvetica-Bold"
+}
+
+test "pdf embedded small-caps Type1 font emits descriptor and font stream" {
+    let lines = Vec.new<PositionedLine>()
+    lines.push(PositionedLine {
+        page: 0,
+        x: MARGIN_LEFT,
+        y: 700,
+        font_id: FONT_SMALLCAPS,
+        font_size: BODY_FONT_SIZE,
+        text: "Small Caps",
+        color_r: 0,
+        color_g: 0,
+        color_b: 0,
+        word_space_x100: 0,
+    })
+    let doc = DocumentLayout {
+        page_width: PAGE_WIDTH,
+        page_height: PAGE_HEIGHT,
+        page_count: 1,
+        lines,
+        rules: [],
+        vectors: [],
+        links: [],
+        outlines: [],
+        images: [],
+        doc_title: "",
+        doc_author: "",
+    }
+    let data = Vec.new<u8>()
+    data.push(0x50)
+    let type1 = Vec.new<PdfType1Font>()
+    type1.push(PdfType1Font {
+        font_id: FONT_SMALLCAPS,
+        name: "/CMCSC10",
+        data,
+        length1: 1,
+        length2: 0,
+        length3: 0,
+        descriptor: " /FontBBox [14 -250 1077 750] /ItalicAngle 0 /Ascent 683 /Descent -194 /CapHeight 683 /StemV 80 /XHeight 514",
+    })
+    let pdf = write_pdf_with_type1_fonts(doc, PdfUnicodeFont { data: [], map: [] }, type1)
+    let view = pdf.view_of()
+    assert contains_ascii(view, "/BaseFont /CMCSC10")
+    assert contains_ascii(view, "/Type /FontDescriptor")
+    assert contains_ascii(view, "/FontFile")
+    assert contains_ascii(view, "/ToUnicode")
+    assert contains_ascii(view, "/Subtype /Type1")
+    assert contains_ascii(view, "/Length1 1")
+    assert contains_ascii(view, "(Small Caps) Tj")
+    assert_valid_xref_and_offsets(view, 10)
+}
+
+test "pdf embedded slanted Type1 font emits CMSL10 descriptor and font stream" {
+    let lines = Vec.new<PositionedLine>()
+    lines.push(PositionedLine {
+        page: 0,
+        x: MARGIN_LEFT,
+        y: 700,
+        font_id: FONT_SLANTED,
+        font_size: BODY_FONT_SIZE,
+        text: "Slanted",
+        color_r: 0,
+        color_g: 0,
+        color_b: 0,
+        word_space_x100: 0,
+    })
+    let doc = DocumentLayout {
+        page_width: PAGE_WIDTH,
+        page_height: PAGE_HEIGHT,
+        page_count: 1,
+        lines,
+        rules: [],
+        vectors: [],
+        links: [],
+        outlines: [],
+        images: [],
+        doc_title: "",
+        doc_author: "",
+    }
+    let data = Vec.new<u8>()
+    data.push(0x50)
+    let type1 = Vec.new<PdfType1Font>()
+    type1.push(PdfType1Font {
+        font_id: FONT_SLANTED,
+        name: "/CMSL10",
+        data,
+        length1: 1,
+        length2: 0,
+        length3: 0,
+        descriptor: " /FontBBox [-62 -250 1123 750] /ItalicAngle -9 /Ascent 694 /Descent -194 /CapHeight 683 /StemV 79 /XHeight 431",
+    })
+    let pdf = write_pdf_with_type1_fonts(doc, PdfUnicodeFont { data: [], map: [] }, type1)
+    let view = pdf.view_of()
+    assert contains_ascii(view, "/BaseFont /CMSL10")
+    assert contains_ascii(view, "/Type /FontDescriptor")
+    assert contains_ascii(view, "/FontFile")
+    assert contains_ascii(view, "/ToUnicode")
+    assert contains_ascii(view, "/Subtype /Type1")
+    assert contains_ascii(view, "/Length1 1")
+    assert contains_ascii(view, "/ItalicAngle -9")
+    assert contains_ascii(view, "/StemV 79")
+    assert contains_ascii(view, "(Slanted) Tj")
+    assert_valid_xref_and_offsets(view, 10)
+}
+
+test "pdf embedded script Type1 font emits CMR8 descriptor and font stream" {
+    let lines = Vec.new<PositionedLine>()
+    lines.push(PositionedLine {
+        page: 0,
+        x: MARGIN_LEFT,
+        y: 700,
+        font_id: FONT_SCRIPT,
+        font_size: 7,
+        text: "2",
+        color_r: 0,
+        color_g: 0,
+        color_b: 0,
+        word_space_x100: 0,
+    })
+    let doc = DocumentLayout {
+        page_width: PAGE_WIDTH,
+        page_height: PAGE_HEIGHT,
+        page_count: 1,
+        lines,
+        rules: [],
+        vectors: [],
+        links: [],
+        outlines: [],
+        images: [],
+        doc_title: "",
+        doc_author: "",
+    }
+    let data = Vec.new<u8>()
+    data.push(0x50)
+    let type1 = Vec.new<PdfType1Font>()
+    type1.push(PdfType1Font {
+        font_id: FONT_SCRIPT,
+        name: "/CMR8",
+        data,
+        length1: 1,
+        length2: 0,
+        length3: 0,
+        descriptor: " /FontBBox [-36 -250 1070 750] /ItalicAngle 0 /Ascent 694 /Descent -194 /CapHeight 683 /StemV 76 /XHeight 431",
+    })
+    let pdf = write_pdf_with_type1_fonts(doc, PdfUnicodeFont { data: [], map: [] }, type1)
+    let view = pdf.view_of()
+    assert contains_ascii(view, "/BaseFont /CMR8")
+    assert contains_ascii(view, "/Type /FontDescriptor")
+    assert contains_ascii(view, "/FontFile")
+    assert contains_ascii(view, "/ToUnicode")
+    assert contains_ascii(view, "/Subtype /Type1")
+    assert contains_ascii(view, "/Length1 1")
+    assert contains_ascii(view, "/ItalicAngle 0")
+    assert contains_ascii(view, "/StemV 76")
+    assert contains_ascii(view, "(2) Tj")
+    assert_valid_xref_and_offsets(view, 10)
+}
+
+test "pdf visual order reverses only strong RTL runs" {
+    let text = "Hebrew: שלום עולם"
+    let cps = Vec.new<u64>()
+    let i: u64 = 0
+    while i < text.len() {
+        let d = uni_decode_at(text, i)
+        cps.push(d.codepoint)
+        i += d.byte_len
+    }
+    let ordered = pdf_visual_order(cps)
+    let joined = ""
+    for cp in ordered {
+        joined.push(uni_encode_codepoint(cp))
+    }
+    assert joined == "Hebrew: םלוע םולש"
+}
+
+test "pdf visual order preserves boundary spaces mirrors brackets and keeps digits LTR" {
+    let s1 = "שלום עולם Devanagari:"
+    let c1 = Vec.new<u64>()
+    let i: u64 = 0
+    while i < s1.len() {
+        let d = uni_decode_at(s1, i)
+        c1.push(d.codepoint)
+        i += d.byte_len
+    }
+    let o1 = pdf_visual_order(c1)
+    let j1 = ""
+    for cp in o1 { j1.push(uni_encode_codepoint(cp)) }
+    assert j1 == "םלוע םולש Devanagari:"
+
+    let s2 = "שלום (2026) עולם"
+    let c2 = Vec.new<u64>()
+    let k: u64 = 0
+    while k < s2.len() {
+        let d = uni_decode_at(s2, k)
+        c2.push(d.codepoint)
+        k += d.byte_len
+    }
+    let o2 = pdf_visual_order(c2)
+    let j2 = ""
+    for cp in o2 { j2.push(uni_encode_codepoint(cp)) }
+    assert j2 == "םלוע (2026) םולש"
+}
+
+test "pdf embedded Type1 emits encoding widths flags and ASCII fallback for OT1 missing glyphs" {
+    let lines = Vec.new<PositionedLine>()
+    lines.push(PositionedLine {
+        page: 0,
+        x: MARGIN_LEFT,
+        y: 700,
+        font_id: FONT_BODY,
+        font_size: BODY_FONT_SIZE,
+        text: "Hello world",
+        color_r: 0,
+        color_g: 0,
+        color_b: 0,
+        word_space_x100: 120,
+    })
+    lines.push(PositionedLine {
+        page: 0,
+        x: MARGIN_LEFT,
+        y: 680,
+        font_id: FONT_BODY,
+        font_size: BODY_FONT_SIZE,
+        text: "if x < 0 | y > 1",
+        color_r: 0,
+        color_g: 0,
+        color_b: 0,
+        word_space_x100: 0,
+    })
+    let doc = DocumentLayout {
+        page_width: PAGE_WIDTH,
+        page_height: PAGE_HEIGHT,
+        page_count: 1,
+        lines,
+        rules: [],
+        vectors: [],
+        links: [],
+        outlines: [],
+        images: [],
+        doc_title: "T",
+        doc_author: "",
+    }
+    let body_data = Vec.new<u8>()
+    body_data.push(0x52)
+    let type1 = Vec.new<PdfType1Font>()
+    type1.push(PdfType1Font {
+        font_id: FONT_BODY,
+        name: "/CMR10",
+        data: body_data,
+        length1: 1,
+        length2: 0,
+        length3: 0,
+        descriptor: " /FontBBox [-40 -250 1009 750] /ItalicAngle 0 /Ascent 694 /Descent -194 /CapHeight 683 /StemV 69 /XHeight 431",
+    })
+    let pdf = write_pdf_with_type1_fonts(doc, PdfUnicodeFont { data: [], map: [] }, type1)
+    let view = pdf.view_of()
+    assert contains_ascii(view, "/BaseEncoding /WinAnsiEncoding /Differences [32 /space 34 /quotedblright 39 /quoteright 96 /quoteleft]")
+    assert contains_ascii(view, "/FirstChar 32 /LastChar 126 /Widths [333 ")
+    assert contains_ascii(view, "/Flags 34")
+    assert contains_ascii(view, "1.20 Tw")
+    assert contains_ascii(view, "/BaseFont /Times-Roman /Encoding /WinAnsiEncoding")
+    assert contains_ascii(view, "/Producer (BloodTex ${bloodtex_version()})")
+}
+
+test "pdf unicode embedding succeeds with partial glyph map and deduplicates Type0" {
+    let lines = Vec.new<PositionedLine>()
+    lines.push(PositionedLine {
+        page: 0,
+        x: MARGIN_LEFT,
+        y: 700,
+        font_id: FONT_BODY,
+        font_size: BODY_FONT_SIZE,
+        text: "café",
+        color_r: 0,
+        color_g: 0,
+        color_b: 0,
+        word_space_x100: 0,
+    })
+    lines.push(PositionedLine {
+        page: 0,
+        x: MARGIN_LEFT,
+        y: 680,
+        font_id: FONT_BOLD,
+        font_size: BODY_FONT_SIZE,
+        text: "café",
+        color_r: 0,
+        color_g: 0,
+        color_b: 0,
+        word_space_x100: 0,
+    })
+    let doc = DocumentLayout {
+        page_width: PAGE_WIDTH,
+        page_height: PAGE_HEIGHT,
+        page_count: 1,
+        lines,
+        rules: [],
+        vectors: [],
+        links: [],
+        outlines: [],
+        images: [],
+        doc_title: "",
+        doc_author: "",
+    }
+    let data = Vec.new<u8>()
+    data.push(0x54)
+    data.push(0x52)
+    data.push(0)
+    data.push(1)
+    let map = Vec.new<PdfGidMap>()
+    map.push(PdfGidMap { codepoint: 99, gid: 1 })
+    // Deliberately omit 'a', 'f', 'é' to verify per-glyph fallback still embeds FontFile2.
+    let font = PdfUnicodeFont { data, map }
+    let pdf = write_pdf_with_font(doc, font)
+    let view = pdf.view_of()
+    assert contains_ascii(view, "/FontFile2")
+    let type0_needle = std.bytes.of_str("/Subtype /Type0")
+    let first_t0 = std.bytes.find(view, 0, view.len(), type0_needle.view_of())
+    assert first_t0 < view.len()
+    let second_t0 = std.bytes.find(view, first_t0 + 1, view.len(), type0_needle.view_of())
+    assert second_t0 == view.len()
+    assert_valid_xref_and_offsets(view, 12)
+}
+
+test "pdf ttf hmtx widths override heuristic CID widths" {
+    // Minimal valid sfnt with head (upem=2048), hhea (num_hmetrics=2), maxp (num_glyphs=2), hmtx (gid0=2048, gid1=455).
+    let ttf = std.bytes.Bytes.new()
+    // Offset table (12 bytes): sfnt 0x00010000, numTables=4
+    pdf_push_u16_be(mut ttf, 0x0001); pdf_push_u16_be(mut ttf, 0x0000)
+    pdf_push_u16_be(mut ttf, 4)
+    pdf_push_u16_be(mut ttf, 64)
+    pdf_push_u16_be(mut ttf, 2)
+    pdf_push_u16_be(mut ttf, 0)
+    // Directory (4 * 16 = 64 bytes -> tables start at offset 76)
+    ttf.push_str("head")
+    pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 0)
+    pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 76)
+    pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 20)
+    ttf.push_str("hhea")
+    pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 0)
+    pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 96)
+    pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 36)
+    ttf.push_str("maxp")
+    pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 0)
+    pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 132)
+    pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 6)
+    ttf.push_str("hmtx")
+    pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 0)
+    pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 138)
+    pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 8)
+    // head (20 bytes): upem=2048 at +18
+    let z: u64 = 0
+    while z < 18 { ttf.push_byte(0); z += 1 }
+    pdf_push_u16_be(mut ttf, 2048)
+    // hhea (36 bytes): num_hmetrics=2 at +34
+    z = 0
+    while z < 34 { ttf.push_byte(0); z += 1 }
+    pdf_push_u16_be(mut ttf, 2)
+    // maxp (6 bytes): num_glyphs=2 at +4
+    z = 0
+    while z < 4 { ttf.push_byte(0); z += 1 }
+    pdf_push_u16_be(mut ttf, 2)
+    // hmtx (8 bytes): gid0 aw=2048, gid1 aw=455 -> pdf width 222.168
+    pdf_push_u16_be(mut ttf, 2048); pdf_push_u16_be(mut ttf, 0)
+    pdf_push_u16_be(mut ttf, 455); pdf_push_u16_be(mut ttf, 0)
+
+    let data = ttf.view_of()
+    let (upem, nhm, ng, ho, hl) = pdf_ttf_metrics(data)
+    assert upem == 2048 && nhm == 2 && ng == 2 && ho == 138 && hl == 8
+    assert pdf_ttf_advance(data, upem, nhm, ng, ho, hl, 1, 0x0069) == 222168
+}
+
+test "pdf CMTT10 extends WinAnsi with visible space and keeps fixed pitch" {
+    let lines = Vec.new<PositionedLine>()
+    lines.push(PositionedLine {
+        page: 0,
+        x: MARGIN_LEFT,
+        y: 700,
+        font_id: FONT_MONO,
+        font_size: BODY_FONT_SIZE,
+        text: "let x = 1;",
+        color_r: 0,
+        color_g: 0,
+        color_b: 0,
+        word_space_x100: 0,
+    })
+    let doc = DocumentLayout {
+        page_width: PAGE_WIDTH,
+        page_height: PAGE_HEIGHT,
+        page_count: 1,
+        lines,
+        rules: [],
+        vectors: [],
+        links: [],
+        outlines: [],
+        images: [],
+        doc_title: "",
+        doc_author: "",
+    }
+    let data = Vec.new<u8>()
+    data.push(0x50)
+    let type1 = Vec.new<PdfType1Font>()
+    type1.push(PdfType1Font {
+        font_id: FONT_MONO,
+        name: "/CMTT10",
+        data,
+        length1: 1,
+        length2: 0,
+        length3: 0,
+        descriptor: " /FontBBox [-4 -233 537 696] /ItalicAngle 0 /Ascent 611 /Descent -222 /CapHeight 611 /StemV 80 /XHeight 431",
+    })
+    let pdf = write_pdf_with_type1_fonts(doc, PdfUnicodeFont { data: [], map: [] }, type1)
+    let view = pdf.view_of()
+    assert contains_ascii(view, "/BaseFont /CMTT10 /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding")
+    assert contains_ascii(view, "/Differences [127 /visiblespace] >> /FirstChar 32 /LastChar 127 /Widths [525 525 ")
+    assert contains_ascii(view, "<7F> <2423>")
+    assert contains_ascii(view, "/Flags 33")
+    assert_valid_xref_and_offsets(view, 10)
+}
+
+test "pdf Devanagari short-i emits ActualText span with logical UTF-16BE" {
+    let lines = Vec.new<PositionedLine>()
+    lines.push(PositionedLine {
+        page: 0,
+        x: MARGIN_LEFT,
+        y: 700,
+        font_id: FONT_BODY,
+        font_size: BODY_FONT_SIZE,
+        text: "नमस्ते दुनिया",
+        color_r: 0,
+        color_g: 0,
+        color_b: 0,
+        word_space_x100: 0,
+    })
+    let doc = DocumentLayout {
+        page_width: PAGE_WIDTH,
+        page_height: PAGE_HEIGHT,
+        page_count: 1,
+        lines,
+        rules: [],
+        vectors: [],
+        links: [],
+        outlines: [],
+        images: [],
+        doc_title: "",
+        doc_author: "",
+    }
+    let pdf = write_pdf(doc)
+    let view = pdf.view_of()
+    // Only the नि cluster is visually reordered, with logical ToUnicode.
+    assert contains_ascii(view, "/Span << /ActualText <FEFF0928093F> >> BDC")
+    let keys = pdf_deva_cids([0x928, 0x93f, 0x92f, 0x93e])
+    assert pdf_logical_code(keys[0]) == 0x928 && pdf_glyph_code(keys[0]) == 0x93f
+    assert pdf_logical_code(keys[1]) == 0x93f && pdf_glyph_code(keys[1]) == 0x928
+    assert keys[2] == 0x92f && keys[3] == 0x93e
+    assert contains_ascii(view, "EMC")
+    assert_valid_xref_and_offsets(view, 10)
+}
+
+test "pdf same-y script-run reflow uses real TTF hmtx widths" {
+    // Minimal sfnt: upem=2048, num_hmetrics=3: gid0=2048, gid1=455 (222/1000, narrow 'ï'), gid2=2048 (1000/1000, wide '—')
+    let ttf = std.bytes.Bytes.new()
+    pdf_push_u16_be(mut ttf, 0x0001); pdf_push_u16_be(mut ttf, 0x0000)
+    pdf_push_u16_be(mut ttf, 4); pdf_push_u16_be(mut ttf, 64); pdf_push_u16_be(mut ttf, 2); pdf_push_u16_be(mut ttf, 0)
+    ttf.push_str("head"); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 76); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 20)
+    ttf.push_str("hhea"); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 96); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 36)
+    ttf.push_str("maxp"); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 132); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 6)
+    ttf.push_str("hmtx"); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 138); pdf_push_u16_be(mut ttf, 0); pdf_push_u16_be(mut ttf, 12)
+    let z: u64 = 0
+    while z < 18 { ttf.push_byte(0); z += 1 }
+    pdf_push_u16_be(mut ttf, 2048)
+    z = 0
+    while z < 34 { ttf.push_byte(0); z += 1 }
+    pdf_push_u16_be(mut ttf, 3)
+    z = 0
+    while z < 4 { ttf.push_byte(0); z += 1 }
+    pdf_push_u16_be(mut ttf, 3)
+    pdf_push_u16_be(mut ttf, 2048); pdf_push_u16_be(mut ttf, 0)
+    pdf_push_u16_be(mut ttf, 455); pdf_push_u16_be(mut ttf, 0)
+    pdf_push_u16_be(mut ttf, 2048); pdf_push_u16_be(mut ttf, 0)
+    let map = Vec.new<PdfGidMap>()
+    map.push(PdfGidMap { codepoint: 0x00EF, gid: 1 })
+    map.push(PdfGidMap { codepoint: 0x2014, gid: 2 })
+    let font = PdfUnicodeFont { data: std.bytes.Bytes.into_vec(move ttf), map }
+    let lines = Vec.new<PositionedLine>()
+    // Narrow glyph at x=100, layout guessed +6pt -> x=106; true width 222*10/1000 = 2.22pt -> reflows to 102.22!
+    lines.push(PositionedLine { page: 0, x: 100, y: 700, font_id: FONT_BODY, font_size: 10, text: "ï", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0 })
+    lines.push(PositionedLine { page: 0, x: 106, y: 700, font_id: FONT_BODY, font_size: 10, text: "ve", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0 })
+    // Wide glyph at x=200, layout guessed +6pt -> x=206; true width 1000*10/1000 = 10.00pt -> reflows to 210!
+    lines.push(PositionedLine { page: 0, x: 200, y: 700, font_id: FONT_BODY, font_size: 10, text: "—", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0 })
+    lines.push(PositionedLine { page: 0, x: 206, y: 700, font_id: FONT_BODY, font_size: 10, text: "dash", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0 })
+    let doc = DocumentLayout { page_width: PAGE_WIDTH, page_height: PAGE_HEIGHT, page_count: 1, lines, rules: [], vectors: [], links: [], outlines: [], images: [], doc_title: "", doc_author: "" }
+    let pdf = write_pdf_with_font(doc, font)
+    let view = pdf.view_of()
+    assert contains_ascii(view, "1 0 0 1 102.22 700 Tm")
+    assert contains_ascii(view, "1 0 0 1 210 700 Tm")
+    assert_valid_xref_and_offsets(view, 12)
+}
+
+test "pdf text transform emits cm rotation and scale matrix" {
+    let lines = Vec.new<PositionedLine>()
+    lines.push(PositionedLine { page: 0, x: 100, y: 700, font_id: FONT_BODY, font_size: 11, text: "Rotated", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0 })
+    lines[0].transform = .Some(PageTextTransform { a_x1000: 966, b_x1000: 259, c_x1000: -259, d_x1000: 966 })
+    let doc = DocumentLayout { page_width: PAGE_WIDTH, page_height: PAGE_HEIGHT, page_count: 1, lines, rules: [], vectors: [], links: [], outlines: [], images: [], doc_title: "", doc_author: "" }
+    let pdf = write_pdf(doc)
+    let view = pdf.view_of()
+    assert contains_ascii(view, "/ActualText <FEFF0052006F00740061007400650064> >> BDC\nq\n0.966 0.259 -0.259 0.966 100 700 cm\nBT\n")
+    assert contains_ascii(view, "1 0 0 1 0 0 Tm\n(Rotated) Tj\nET\nQ\n")
+    assert_valid_xref_and_offsets(view, 6)
+}
+
+test "pdf font and leading reuse respects transforms and color restoration" {
+    let lines = Vec.new<PositionedLine>()
+    for i in 0..5 {
+        lines.push(PositionedLine { page: 0, x: 72, y: 700 - i * 15, font_id: FONT_BODY, font_size: 11, text: "Word", color_r: 255, color_g: 0, color_b: 0, word_space_x100: 0 })
+    }
+    lines[3].transform = .Some(PageTextTransform { a_x1000: 1000, b_x1000: 0, c_x1000: 0, d_x1000: 1000 })
+    lines[3].color_r = 0
+    lines[4].color_r = 0
+    let doc = DocumentLayout { page_width: PAGE_WIDTH, page_height: PAGE_HEIGHT, page_count: 1, lines, rules: [], vectors: [], links: [], outlines: [], images: [], doc_title: "", doc_author: "" }
+    let pdf = write_pdf(doc)
+    let view = pdf.view_of()
+    assert contains_ascii(view, "/F1 11 Tf\n1 0 0 1 72 700 Tm\n(Word) Tj\n0 -15 TD\n(Word) Tj\nT*\n(Word) Tj\nET\n")
+    assert contains_ascii(view, "72 655 cm\nBT\n0.00 0.00 0.00 rg\n/F1 11 Tf\n1 0 0 1 0 0 Tm\n")
+    assert contains_ascii(view, "Q\nEMC\nBT\n0.00 0.00 0.00 rg\n/F1 11 Tf\n1 0 0 1 72 640 Tm\n")
+    assert_valid_xref_and_offsets(view, 6)
 }

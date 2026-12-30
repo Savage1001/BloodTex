@@ -1,0 +1,464 @@
+namespace bloodtex
+
+// One sequence for both displayed and manually added divisions. The sequence
+// number is stable when text expansion changes byte positions, so duplicate
+// headings, abbreviated titles and unnumbered entries have distinct targets.
+pub struct Division {
+    pub start: u64,
+    pub body_start: u64,
+    pub after: u64,
+    pub rank: u64,
+    pub title: str,
+    pub short_title: str,
+    pub number: str,
+    pub value: u64,
+    pub starred: bool,
+    pub manual: bool,
+    pub appendix: bool,
+    pub destination: str = "",
+    pub linked: bool = false,
+    pub page: u64 = 0,
+    pub y: u64 = 0,
+}
+
+pub struct CaptionEntry {
+    pub longtable: bool = false,
+    pub start: u64,
+    pub after: u64,
+    pub kind: u64, // 1 figure, 2 table
+    pub number: str,
+    pub title: str,
+    pub short_title: str,
+    pub listed: bool,
+    pub manual: bool = false,
+    pub destination: str = "",
+    pub linked: bool = false,
+    pub page: u64 = 0,
+    pub y: u64 = 0,
+}
+
+pub struct Divisions {
+    pub captions: Vec<CaptionEntry>,
+    pub equations: Vec<EquationRow>,
+    pub theorems: Vec<TheoremEntry>,
+    pub entries: Vec<Division>,
+    pub toc_depth: i64,
+    pub chapters: bool,
+}
+
+pub fn division_rank(name: str) -> u64 {
+    if name == "part" { 0 }
+    else if name == "chapter" { 1 }
+    else if name == "section" { 2 }
+    else if name == "subsection" { 3 }
+    else if name == "subsubsection" { 4 }
+    else if name == "paragraph" { 5 }
+    else if name == "subparagraph" { 6 }
+    else { 7 }
+}
+
+pub fn division_name(rank: u64) -> str {
+    if rank == 0 { "part" }
+    else if rank == 1 { "chapter" }
+    else if rank == 2 { "section" }
+    else if rank == 3 { "subsection" }
+    else if rank == 4 { "subsubsection" }
+    else if rank == 5 { "paragraph" }
+    else { "subparagraph" }
+}
+
+pub fn division_depth(rank: u64, chapters: bool) -> i64 {
+    if rank == 0 && !chapters { 0 } else { rank.to_i64() - 1 }
+}
+
+@derive(Copy)
+pub struct DivisionFormat {
+    pub chapters: bool,
+    pub appendix: bool,
+}
+
+pub fn division_number(counters: Vec<i64>, rank: u64, format: DivisionFormat) -> str {
+    let chapters = format.chapters
+    let appendix = format.appendix
+    if rank == 0 {
+        return if counters[0] > 0 { layout_to_roman(counters[0].to_u64(), true) } else { "" }
+    }
+    let base: u64 = if chapters || rank == 1 { 1 } else { 2 }
+    let parts = std.bytes.Bytes.new()
+    let j = base
+    while j <= rank {
+        if parts.len() > 0 { parts.push_byte('.') }
+        if j == base && appendix && counters[j] > 0 {
+            parts.push_str(layout_to_alpha(counters[j].to_u64(), true))
+        } else {
+            let v = counters[j]
+            parts.push_str("$v")
+        }
+        j += 1
+    }
+    parts.into_str_lossy()
+}
+
+pub fn division_adjust(old: i64, value: i64, add: bool) -> i64 {
+    if !add { return value }
+    // Restrict TeX counters to their signed 31-bit magnitude.
+    if value > 2147483647 - old { return 2147483647 }
+    if value < -2147483647 - old { return -2147483647 }
+    old + value
+}
+
+// Match a package in comma-separated loading commands. Text in examples,
+// comments and the document body must not switch on reference semantics.
+pub fn uses_package(tex: str, name: str) -> bool {
+    if !tex.contains(name) { return false }
+    let i: u64 = 0
+    while i < tex.len() {
+        if tex.byte(i) == '%' {
+            while i < tex.len() && tex.byte(i) != '\n' && tex.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if tex.byte(i) != '\\' || i + 1 >= tex.len() { i += 1; continue }
+        if !cli_is_cmd_char(tex.byte(i + 1)) { i += 2; continue }
+        i += 1
+        let start = i
+        while i < tex.len() && cli_is_cmd_char(tex.byte(i)) { i += 1 }
+        let cmd = tex[start..i]
+        if cmd == "begin" { break }
+        if cmd != "usepackage" && cmd != "RequirePackage" { continue }
+        let (_, _, a) = cli_read_opt_bracket(tex, i)
+        let (ok, names, end) = cli_read_braced(tex, a)
+        if !ok { continue }
+        for item in pkg_split_names(names) {
+            if item == name { return true }
+        }
+        i = end
+    }
+    false
+}
+
+priv fn division_anchor(
+    counters: Vec<i64>, rank: u64, chapters: bool, appendix: bool, linked: bool, number: str,
+) -> str {
+    let prefix = if linked && appendix && rank == (if chapters { 1 } else { 2 }) {
+        "appendix"
+    } else { division_name(rank) }
+    let suffix = if rank == 0 { let v = counters[0]; "$v" }
+        else if !linked && appendix { division_number(counters, rank, DivisionFormat { chapters, appendix: false }) }
+        else { number.clone() }
+    "$prefix.$suffix"
+}
+
+pub fn scan_divisions(tex: str, envs: Vec<EnvMatch>) -> Divisions {
+    let n = tex.len()
+    let doc_start: u64 = 0
+    let doc_end = n
+    for env in envs {
+        if env.kind == ENV_KIND_DOCUMENT {
+            let block = env_body_block(env)
+            doc_start = block.start
+            doc_end = block.start + block.len
+            break
+        }
+    }
+    let options = layout_parse_preamble_options(tex, if doc_start > 0 { doc_start } else { n })
+    let chapters = options.doc_class == "report" || options.doc_class == "book"
+    let linked = uses_package(tex, "hyperref")
+    let thm = TheoremState { ams: uses_package(tex, "amsthm") }
+    let eq = EquationState { within: if chapters { 1 } else { 7 }, linked }
+    let unnumbered: u64 = 0
+    let destination = ""
+    let entries: Vec<Division> = []
+    let captions: Vec<CaptionEntry> = []
+    let float_kind: u64 = 0
+    let in_longtable = false
+    let longtable_counted = false
+    let figures: i64 = 0
+    let tables: i64 = 0
+    let sec_depth: i64 = if chapters { 2 } else { 3 }
+    let toc_depth = sec_depth
+    let toc_at_read = sec_depth
+    let seen_toc = false
+    let mainmatter = true
+    let appendix = false
+    let counters: Vec<i64> = [0, 0, 0, 0, 0, 0, 0]
+    let i: u64 = 0
+    let raw_index: u64 = 0
+    while i < doc_end {
+        if tex.byte(i) == '%' {
+            while i < doc_end && tex.byte(i) != '\n' && tex.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if tex.byte(i) != '\\' || i + 1 >= doc_end {
+            i += 1
+            continue
+        }
+        if i >= doc_start && tex.byte(i + 1) == '[' && !(env_skip_raw(envs, mut raw_index, i) > i) {
+            i = equation_display(tex, i, i + 2, doc_end, MATH_ENV_DISPLAYMATH, true, mut eq)
+            continue
+        }
+        if !cli_is_cmd_char(tex.byte(i + 1)) || (env_skip_raw(envs, mut raw_index, i) > i) {
+            i += 2
+            continue
+        }
+        let start = i
+        i += 1
+        let from = i
+        while i < doc_end && cli_is_cmd_char(tex.byte(i)) { i += 1 }
+        let cmd = tex[from..i]
+        if cmd == "verb" {
+            let (ok, _, end) = cli_read_verb(tex, i)
+            if ok { i = end }
+            continue
+        }
+        if cmd == "newtheorem" || cmd == "theoremstyle" || cmd == "swapnumbers" {
+            i = theorem_declare(mut thm, tex, cmd, i)
+            continue
+        }
+        if cmd == "numberwithin" || cmd == "counterwithin" || cmd == "counterwithout" {
+            let p = cli_skip_ws_comments(tex, i)
+            if p < n && tex.byte(p) == '*' { p += 1 }
+            let (_, _, next) = cli_read_opt_bracket(tex, p)
+            let (ok1, name, a1) = cli_read_braced(tex, next)
+            let (ok2, base, a2) = cli_read_braced(tex, a1)
+            if ok1 && ok2 {
+                if name == "equation" {
+                    eq.within = if cmd == "counterwithout" { 7 } else { division_rank(base) }
+                    eq.prefix = ""
+                    eq.anchor_prefix = ""
+                } else {
+                    theorem_set_parent(mut thm, name, if cmd == "counterwithout" { "" } else { base })
+                }
+                i = a2
+            }
+            continue
+        }
+        if cmd == "setcounter" || cmd == "addtocounter" || cmd == "stepcounter" || cmd == "refstepcounter" {
+            let (ok, raw_counter, after) = cli_read_braced(tex, i)
+            if !ok { continue }
+            i = after
+            let name = cli_trim_reference(raw_counter)
+            let value: i64 = 1
+            if cmd == "setcounter" || cmd == "addtocounter" {
+                let (valid, raw, end) = cli_read_braced(tex, i)
+                if !valid { continue }
+                i = end
+                let (numeric, parsed) = layout_parse_signed_int(raw)
+                if !numeric || parsed < -2147483647 || parsed > 2147483647 { continue }
+                value = parsed
+            }
+            let add = cmd != "setcounter"
+            let rank = division_rank(name)
+            if rank < 7 {
+                counters[rank] = division_adjust(counters[rank], value, add)
+                if rank > 0 && (cmd == "stepcounter" || cmd == "refstepcounter") {
+                    if rank == eq.within { eq.count = 0 }
+                    theorem_reset(mut thm, rank)
+                    for idx in rank + 1..7 { counters[idx] = 0 }
+                }
+            } else if name == "equation" {
+                eq.count = division_adjust(eq.count, value, add)
+            } else if name == "figure" {
+                figures = division_adjust(figures, value, add)
+            } else if name == "table" {
+                tables = division_adjust(tables, value, add)
+            } else if name == "secnumdepth" {
+                sec_depth = division_adjust(sec_depth, value, add)
+            } else if name == "tocdepth" {
+                toc_depth = division_adjust(toc_depth, value, add)
+            } else {
+                theorem_adjust(mut thm, name, value, add)
+            }
+            continue
+        }
+        if i < doc_start { continue }
+        if cmd == "begin" || cmd == "end" {
+            let (ok, raw_name, after) = cli_read_braced(tex, i)
+            if ok {
+                let name = cli_trim_reference(raw_name)
+                let kind = math_classify_env(name, 0, name.len())
+                if cmd == "begin" && (name == "subequations" || (kind >= MATH_ENV_EQUATION && kind <= MATH_ENV_EQNARRAY)) {
+                    if eq.within < 7 && (eq.within != 1 || counters[1] > 0) {
+                        let prefix = division_number(counters, eq.within, DivisionFormat { chapters, appendix })
+                        let target = division_number(counters, eq.within, DivisionFormat { chapters, appendix: false })
+                        eq.prefix = "$prefix."
+                        eq.anchor_prefix = "$target."
+                    } else {
+                        eq.prefix = ""
+                        eq.anchor_prefix = ""
+                    }
+                    if name != "subequations" {
+                        let starred = name.ends_with("*") || kind == MATH_ENV_DISPLAYMATH
+                        i = equation_display(tex, start, after, doc_end, kind, starred, mut eq)
+                        continue
+                    }
+                }
+                if name == "subequations" {
+                    equation_group(mut eq, cmd == "begin", start, doc_end)
+                } else if name == "figure" || name == "figure*" || name == "table" || name == "table*" || name == "longtable" {
+                    in_longtable = cmd == "begin" && name == "longtable"
+                    longtable_counted = false
+                    float_kind = if cmd == "end" { 0 } else if name.starts_with("figure") { 1 } else { 2 }
+                } else if cmd == "begin" {
+                    let format = DivisionFormat { chapters, appendix }
+                    i = theorem_begin(mut thm, tex, start, after, name, counters, format, linked, mut eq)
+                    continue
+                }
+                i = after
+            }
+        } else if cmd == "bloodtocentry" || cmd == "bloodfloatentry" {
+            let (_, _, a) = cli_read_braced(tex, i)
+            let (ok, _, end) = cli_read_braced(tex, a)
+            if ok { i = end }
+        } else if cmd == "caption" || cmd == "captionof" {
+            let p = cli_skip_ws_comments(tex, i)
+            let starred = p < n && tex.byte(p) == '*'
+            if starred { p += 1 }
+            let kind = float_kind
+            if cmd == "captionof" {
+                let (ok_type, name, a) = cli_read_braced(tex, p)
+                if !ok_type { continue }
+                kind = if name == "figure" { 1 } else if name == "table" { 2 } else { 0 }
+                p = a
+            }
+            let (has_short, short, a1) = cli_read_opt_bracket(tex, p)
+            let (ok, long, end) = cli_read_braced(tex, if has_short { a1 } else { p })
+            if !ok || kind == 0 { continue }
+            let number = ""
+            let target = ""
+            if !starred {
+                if kind == 1 { figures = division_adjust(figures, 1, true) }
+                else if !in_longtable || !longtable_counted { tables = division_adjust(tables, 1, true) }
+                if in_longtable { longtable_counted = true }
+                let value = if kind == 1 { figures } else { tables }
+                if chapters && counters[1] > 0 {
+                    let chapter = division_number(counters, 1, DivisionFormat { chapters: true, appendix })
+                    number = "$chapter.$value"
+                } else { number = "$value" }
+                let prefix = if kind == 1 { "figure" } else { "table" }
+                if chapters && counters[1] > 0 && !linked {
+                    let ch = counters[1]
+                    target = "$prefix.$ch.$value"
+                } else { target = "$prefix.$number" }
+            }
+            let short_title = cli_trim_reference(if has_short { short } else { long })
+            let listed = !starred && !short_title.is_empty()
+            captions.push(CaptionEntry {
+                start, after: end, kind, number, title: cli_trim_reference(long), short_title, listed,
+                longtable: in_longtable,
+                destination: target, linked,
+            })
+            i = end
+        } else if cmd == "tableofcontents" || cmd == "listoffigures" || cmd == "listoftables"
+                || cmd == "bloodlistheading" || cmd == "phantomsection" {
+            if cmd == "tableofcontents" && !seen_toc {
+                toc_at_read = toc_depth
+                seen_toc = true
+            }
+            if linked {
+                unnumbered += 1
+                let prefix = if chapters && cmd != "phantomsection" { "chapter" } else { "section" }
+                destination = "$prefix*.$unnumbered"
+            }
+        } else if cmd == "frontmatter" || cmd == "backmatter" {
+            mainmatter = false
+        } else if cmd == "mainmatter" {
+            mainmatter = true
+        } else if cmd == "appendix" {
+            appendix = true
+            if chapters { figures = 0; tables = 0 }
+            let first: u64 = if chapters { 1 } else { 2 }
+            for k in first..7 { counters[k] = 0 }
+        } else if cmd == "addcontentsline" {
+            let (ok1, dest, a1) = cli_read_braced(tex, i)
+            let (ok2, level, a2) = cli_read_braced(tex, a1)
+            let (ok3, text, a3) = cli_read_braced(tex, a2)
+            if ok1 && ok2 && ok3 {
+                i = a3
+                let rank = division_rank(cli_trim_reference(level))
+                let extension = cli_trim_reference(dest)
+                if extension == "lof" || extension == "lot" {
+                    let title = cli_trim_reference(text)
+                    captions.push(CaptionEntry {
+                        start, after: a3, kind: if extension == "lof" { 1 } else { 2 },
+                        title: title.clone(), short_title: title, number: "", listed: true, manual: true,
+                        destination: destination.clone(), linked,
+                    })
+                } else if extension == "toc" && rank < 7 {
+                    let title = cli_trim_reference(text)
+                    entries.push(Division {
+                        start, body_start: a3 - text.len() - 1, after: a3, rank,
+                        title: title.clone(), short_title: title, number: "", value: 0,
+                        starred: false, manual: true, appendix, destination: destination.clone(), linked,
+                    })
+                }
+            }
+        } else {
+            let rank = division_rank(cmd)
+            if rank >= 7 { continue }
+            let p = cli_skip_ws_comments(tex, i)
+            let starred = p < n && tex.byte(p) == '*'
+            if starred { p += 1 }
+            let (has_short, short, a1) = cli_read_opt_bracket(tex, p)
+            let (ok, long, end) = cli_read_braced(tex, if has_short { a1 } else { p })
+            if !ok { continue }
+            i = end
+            let numbered = !starred && division_depth(rank, chapters) <= sec_depth
+                && !(rank == 1 && chapters && !mainmatter)
+            let number = ""
+            if numbered {
+                counters[rank] = division_adjust(counters[rank], 1, true)
+                theorem_reset(mut thm, rank)
+                if rank == 1 { figures = 0; tables = 0 }
+                if rank > 0 && rank <= eq.within && eq.within < 7 { eq.count = 0 }
+                if rank != 0 {
+                    for k in rank + 1..7 { counters[k] = 0 }
+                }
+                number = division_number(counters, rank, DivisionFormat { chapters, appendix })
+                destination = division_anchor(counters, rank, chapters, appendix, linked, number)
+            } else if linked {
+                unnumbered += 1
+                let prefix = if rank == 1 { "chapter" } else if rank == 0 { "part" } else { "section" }
+                destination = "$prefix*.$unnumbered"
+            }
+            let value: u64 = if counters[rank] > 0 { counters[rank].to_u64() } else { 0 }
+            entries.push(Division {
+                start, body_start: end - long.len() - 1, after: end, rank,
+                title: cli_trim_reference(long),
+                short_title: cli_trim_reference(if has_short { short } else { long }),
+                number, value, starred, manual: false, appendix, destination: destination.clone(), linked,
+            })
+        }
+    }
+    Divisions { entries, captions, equations: eq.rows, theorems: thm.entries, toc_depth: if seen_toc { toc_at_read } else { toc_depth }, chapters }
+}
+
+test "division numbering respects depth, optional titles and unnumbered additions" {
+    let tex = r"\documentclass{article}\setcounter{secnumdepth}{2}\setcounter{tocdepth}{1}\begin{document}\tableofcontents\section*{Intro}\addcontentsline{toc}{section}{Intro}\section[Short]{Long}\subsection{Next}\subsubsection{Detail}\setcounter{secnumdepth}{5}\subsubsection{Visible}\paragraph{Run in}\subparagraph{Deeper}\appendix\section{Data}\end{document}"
+    let d = scan_divisions(tex, env_match(tex)?)
+    assert !d.chapters && d.toc_depth == 1 && d.entries.len() == 9
+    assert d.entries[0].starred && d.entries[0].number.is_empty() && d.entries[1].manual
+    assert d.entries[2].short_title == "Short" && d.entries[2].title == "Long" && d.entries[2].number == "1"
+    assert d.entries[3].number == "1.1" && d.entries[4].number.is_empty()
+    assert d.entries[5].number == "1.1.1" && d.entries[7].number == "1.1.1.1.1"
+    assert d.entries[8].number == "A"
+}
+
+test "division counters handle book matter, resets and verbatim" {
+    let tex = "\\documentclass{book}\\begin{document}\\frontmatter\\chapter{Intro}\\mainmatter\\chapter{Data}\\setcounter{section}{4}\\section{First}\\subsection{Next}\\verb|\\chapter{Ignored}|%\\section{Ignored}\n\\appendix\\chapter{Tables}\\section{More}\\backmatter\\chapter{Notes}\\end{document}"
+    let d = scan_divisions(tex, env_match(tex)?)
+    assert d.chapters && d.toc_depth == 2 && d.entries.len() == 7
+    assert d.entries[0].number.is_empty() && d.entries[1].number == "1"
+    assert d.entries[2].number == "1.5" && d.entries[3].number == "1.5.1"
+    assert d.entries[4].number == "A" && d.entries[5].number == "A.1" && d.entries[6].number.is_empty()
+}
+
+test "captions count commands, preserve short forms and reset at numbered chapters" {
+    let tex = r"\documentclass{book}\begin{document}\chapter{First}\begin{figure}\caption{A}\caption*{Unnumbered}\caption[Short]{Long}\end{figure}\chapter{Next}\captionof{table}{B}\appendix\chapter{Data}\captionof{figure}{C}\end{document}"
+    let ds = scan_divisions(tex, env_match(tex)?)
+    assert ds.captions.len() == 5
+    assert ds.captions[0].number == "1.1" && ds.captions[0].short_title == "A"
+    assert ds.captions[1].number.is_empty() && !ds.captions[1].listed
+    assert ds.captions[2].number == "1.2" && ds.captions[2].short_title == "Short"
+    assert ds.captions[3].number == "2.1" && ds.captions[3].kind == 2
+    assert ds.captions[4].number == "A.1"
+}

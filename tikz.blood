@@ -1,0 +1,745 @@
+namespace bloodtex
+
+// Diagram coordinates are signed hundredths of a PDF point until the
+// complete picture (including labels) can be placed on a page.
+@derive(Copy)
+pub struct PlotPoint {
+    pub x: i64 = 0,
+    pub y: i64 = 0,
+}
+
+@derive(Copy)
+pub struct PlotSegment {
+    pub end: PlotPoint,
+    pub curve: bool = false,
+    pub move_to: bool = false,
+    pub first: PlotPoint = PlotPoint {},
+    pub second: PlotPoint = PlotPoint {},
+}
+
+pub struct TikzPath {
+    pub start: PlotPoint,
+    pub segments: Vec<PlotSegment> = [],
+    pub options: str = "",
+    pub stroke: bool = true,
+    pub fill: bool = false,
+    pub closed: bool = false,
+    pub ellipse: bool = false,
+    pub radii: PlotPoint = PlotPoint {},
+    pub rectangle: bool = false,
+    pub corners: Vec<i64> = [],
+}
+
+pub struct TikzLabel {
+    pub source: u64 = 0,
+    pub pos: PlotPoint,
+    pub text: str,
+    pub options: str,
+    pub size: u64 = 10,
+    pub baseline: i64 = 0,
+}
+
+priv struct TikzStyle {
+    name: str,
+    options: str,
+}
+
+priv struct TikzCoordinate {
+    shape: TikzShape = TikzShape {},
+    name: str,
+    point: PlotPoint,
+}
+
+pub struct TikzImage {
+    pub pos: PlotPoint,
+    pub item: GraphicBox,
+}
+
+pub struct TikzScene {
+    pub images: Vec<TikzImage> = [],
+    pub overlay: bool = false,
+    pub times: bool = false,
+    pub paths: Vec<TikzPath> = [],
+    pub labels: Vec<TikzLabel> = [],
+    pub low: PlotPoint = PlotPoint {},
+    pub high: PlotPoint = PlotPoint {},
+    has_point: bool = false,
+}
+
+priv struct TikzState {
+    fonts: FontMetrics = FontMetrics {},
+    graphics: Vec<GraphicSize> = [],
+    width: u64 = 468,
+    base: u64 = 10,
+    styles: Vec<TikzStyle> = [],
+    coords: Vec<TikzCoordinate> = [],
+    defaults: str = "",
+}
+
+pub fn plot_bound(mut scene: TikzScene, pt: PlotPoint) {
+    if !scene.has_point {
+        scene.low = pt
+        scene.high = pt
+        scene.has_point = true
+    }
+    if pt.x < scene.low.x { scene.low.x = pt.x }
+    if pt.y < scene.low.y { scene.low.y = pt.y }
+    if pt.x > scene.high.x { scene.high.x = pt.x }
+    if pt.y > scene.high.y { scene.high.y = pt.y }
+}
+
+pub fn plot_split(raw: str, delimiter: u8) -> Vec<str> {
+    let terms: Vec<str> = []
+    let depth: u64 = 0
+    let i: u64 = 0
+    let from: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || (depth == 0 && raw.byte(i) == delimiter) {
+            let token = cli_trim_reference(raw[from..i])
+            if !token.is_empty() { terms.push(token) }
+            from = i + 1
+        } else {
+            let b = raw.byte(i)
+            if b == '\\' && i + 1 < raw.len() { i += 1 }
+            else if b == '{' || b == '[' || b == '(' { depth += 1 }
+            else if depth > 0 && (b == '}' || b == ']' || b == ')') { depth -= 1 }
+        }
+        i += 1
+    }
+    terms
+}
+
+pub fn plot_key(item: str) -> (str, str) {
+    for i in 0..item.len() {
+        if item.byte(i) != '=' { continue }
+        let key = cli_trim_reference(item[0..i])
+        let raw = cli_trim_reference(item[i + 1..item.len()])
+        if raw.len() > 1 && raw.starts_with("{") && raw.ends_with("}") {
+            return (key, raw[1..raw.len() - 1].clone())
+        }
+        return (key, raw)
+    }
+    (cli_trim_reference(item), "")
+}
+
+pub fn plot_option(options: str, name: str) -> str {
+    if !options.contains(name) { return "" }
+    let result = ""
+    for item in plot_split(options, ',') {
+        let (key, value) = plot_key(item)
+        if key == name { result = value }
+    }
+    result
+}
+
+priv fn tikz_register_styles(mut state: TikzState, source: str) {
+    for token in plot_split(source, ',') {
+        let (key, value) = plot_key(token)
+        let append = key.ends_with("/.append style")
+        if key == ">" || key == "arrows" || key == "shorten >" || key == "shorten <" {
+            state.defaults.push(",")
+            state.defaults.push(token)
+            continue
+        }
+        if !key.ends_with("/.style") && !append { continue }
+        let count: u64 = if append { 14 } else { 7 }
+        if key.len() <= count { continue }
+        let name = cli_trim_reference(key[0..key.len() - count])
+        let options = value.clone()
+        if append {
+            for spec in state.styles {
+                if spec.name == name { options = "${spec.options},${value}" }
+            }
+        }
+        state.styles.push(TikzStyle { name, options })
+    }
+}
+
+priv fn tikz_style_options(state: TikzState, source: str, depth: u64) -> str {
+    if depth > 8 { return "" }
+    let out = std.bytes.Bytes.new()
+    for opt in plot_split(source, ',') {
+        if opt.contains("/.style") || opt.contains("/.append style") { continue }
+        let next = opt.clone()
+        let i = state.styles.len()
+        while i > 0 {
+            i -= 1
+            if state.styles[i].name == opt {
+                next = tikz_style_options(state, state.styles[i].options, depth + 1)
+                break
+            }
+        }
+        if next.is_empty() { continue }
+        if out.len() > 0 { out.push_byte(',') }
+        out.push_str(next)
+        if out.len() > 32768 { break }
+    }
+    out.into_str_lossy()
+}
+
+priv fn tikz_setup(mut state: TikzState, prefix: str) {
+    if !prefix.contains("\\tikzset") && !prefix.contains("\\tikzstyle") { return }
+    for t in scan(prefix) {
+        if t.kind != TOK_COMMAND { continue }
+        let end = t.start + t.len
+        let cmd = prefix[t.start..end]
+        if cmd == "\\tikzset" {
+            let (ok, opts, _) = cli_read_braced(prefix, end)
+            if ok { tikz_register_styles(mut state, opts) }
+        } else if cmd == "\\tikzstyle" {
+            let (ok, name, p) = cli_read_braced(prefix, end)
+            let pos = cli_skip_ws_comments(prefix, p)
+            if !ok || pos >= prefix.len() || prefix.byte(pos) != '=' { continue }
+            let (valid, opts, _) = cli_read_opt_bracket(prefix, pos + 1)
+            if valid { state.styles.push(TikzStyle { name, options: opts }) }
+        }
+    }
+}
+
+pub fn plot_dimension(raw: str, factor: i64) -> (bool, i64) {
+    let s = cli_trim_reference(raw)
+    let (ok, v, end) = layout_parse_signed_x100(s, 0)
+    if !ok || v < -10000000 || v > 10000000 { return (false, 0) }
+    if end == s.len() { return (true, v * factor / 100) }
+    let size = tex_read_number(TexStore {}, s, 0, true, 0)
+    if size.error != 0 || size.next != s.len() { return (false, 0) }
+    (true, size.value * 720000 / 7227 / 65536)
+}
+
+priv fn plot_lerp(a: PlotPoint, b: PlotPoint, t: i64) -> PlotPoint {
+    PlotPoint { x: a.x + (b.x - a.x) * t / 100, y: a.y + (b.y - a.y) * t / 100 }
+}
+
+priv fn plot_on_segment(start: PlotPoint, segment: PlotSegment, t: i64) -> PlotPoint {
+    if !segment.curve { return plot_lerp(start, segment.end, t) }
+    let a = plot_lerp(start, segment.first, t)
+    let b = plot_lerp(segment.first, segment.second, t)
+    let c = plot_lerp(segment.second, segment.end, t)
+    plot_lerp(plot_lerp(a, b, t), plot_lerp(b, c, t), t)
+}
+
+priv fn tikz_label_fraction(opts: str, mid: bool) -> i64 {
+    let raw = plot_option(opts, "pos")
+    if !raw.is_empty() {
+        let (ok, n, _) = layout_parse_signed_x100(raw, 0)
+        if ok && n >= -1000 && n <= 1000 { return n }
+    }
+    if opts.contains("very near start") { return 13 }
+    if opts.contains("very near end") { return 88 }
+    if opts.contains("near start") { return 25 }
+    if opts.contains("near end") { return 75 }
+    if opts.contains("at start") { return 0 }
+    if opts.contains("at end") { return 100 }
+    if mid || opts.contains("midway") { return 50 }
+    100
+}
+
+priv fn tikz_read_node(mut state: TikzState, src: str, after: u64, base: str) -> (bool, str, str, str, u64) {
+    let (has, opts, p) = cli_read_opt_bracket(src, after)
+    let cur = if has { p } else { after }
+    let (named, name, tail) = tab_read_delimited(src, cur, src.len(), '(', ')')
+    if named { cur = tail }
+    let (ok, text, end) = cli_read_braced(src, cur)
+    let raw = if has { "$base,$opts" } else { base.clone() }
+    let options = tikz_style_options(state, raw, 0)
+    (ok, text, options, name, end)
+}
+
+priv fn tikz_label(mut scene: TikzScene, mut state: TikzState, at: PlotPoint, name: str, text: str, options: str) {
+    let item = graphic_read(state.graphics, text, 0, state.width)
+    if item.slot > 0 {
+        let w = item.w.to_i64()
+        let h = item.h.to_i64()
+        let center = tikz_place_box(mut scene, mut state, at, name, options, state.base, w, h, item.depth.to_i64())
+        let pos = PlotPoint { x: center.x - w / 2, y: center.y - h / 2 }
+        scene.images.push(TikzImage { pos, item })
+        return
+    }
+    let size: u64 = if options.contains("\\tiny") { 5 } else if options.contains("\\scriptsize") { if state.base == 12 { 8 } else { 7 } }
+        else if options.contains("\\footnotesize") { 8 } else if options.contains("\\small") { 9 }
+        else if options.contains("\\large") { 12 } else { state.base }
+    let visible = tab_normalize_cell_text(text)
+    let face = if scene.times { FONT_TIMES } else { FONT_BODY }
+    let w = font_measure(state.fonts, visible, face, size).to_i64()
+    let height = tikz_spacing(options, "text height", state.width, if visible.is_empty() { 0 } else { size.to_i64() * 68 })
+    let depth = tikz_spacing(options, "text depth", state.width, 0)
+    let h = height + depth
+    let center = tikz_place_box(mut scene, mut state, at, name, options, size, w, h, depth)
+    if !visible.is_empty() {
+        scene.labels.push(TikzLabel { pos: center, text: visible, options: options.clone(), size, baseline: depth - h / 2 })
+    }
+}
+
+priv fn tikz_waypoint(mut scene: TikzScene, mut state: TikzState, cmd: str, src: str, opts: str) {
+    let (named, raw, p) = tab_read_delimited(src, 0, src.len(), '(', ')')
+    let q = cli_skip_ws_comments(src, if named { p } else { 0 })
+    let (more, local, end) = cli_read_opt_bracket(src, q)
+    let options = if more { tikz_style_options(state, "$opts,$local", 0) } else { opts.clone() }
+    if more { q = cli_skip_ws_comments(src, end) }
+    let name = if named { cli_trim_reference(raw) } else { plot_option(options, "name") }
+    let matrix = tikz_transform(state, options, TikzTransform {}, 0)
+    let point = tikz_canvas(tikz_origin(matrix))
+    if tex_keyword(src, q, "at") {
+        let (ok, pos, last) = tikz_coord(state, src, q + 2, matrix, PlotPoint {})
+        if !ok { return }
+        q = last
+        point = pos
+    } else {
+        let at = plot_option(options, "at")
+        if !at.is_empty() {
+            let (ok, pos, _) = tikz_coord(state, at, 0, matrix, PlotPoint {})
+            if !ok { return }
+            point = pos
+        }
+    }
+    if cmd == "coordinate" {
+        if !name.is_empty() { state.coords.push(TikzCoordinate { name, point }) }
+        return
+    }
+    let (valid, label, _) = cli_read_braced(src, q)
+    if valid { tikz_label(mut scene, mut state, point, name, label, options) }
+}
+
+priv fn tikz_path_marker(mut scene: TikzScene, mut state: TikzState, src: str, p: u64,
+        a: PlotPoint, segment: PlotSegment, mid: bool) -> u64 {
+    let (ok, text, opts, name, end) = tikz_read_node(mut state, src, p, "")
+    if !ok { return p }
+    let pt = plot_on_segment(a, segment, tikz_label_fraction(opts, mid))
+    tikz_label(mut scene, mut state, pt, name, text, opts)
+    end
+}
+
+priv fn tikz_add_path(mut scene: TikzScene, move path: TikzPath) {
+    if path.segments.is_empty() && !path.ellipse { return }
+    let bounds = TikzScene {}
+    if path.ellipse {
+        plot_bound(mut bounds, PlotPoint { x: path.start.x - path.radii.x, y: path.start.y - path.radii.y })
+        plot_bound(mut bounds, PlotPoint { x: path.start.x + path.radii.x, y: path.start.y + path.radii.y })
+    } else {
+        plot_bound(mut bounds, path.start)
+        for part in path.segments {
+            plot_bound(mut bounds, part.end)
+            if part.curve {
+                plot_bound(mut bounds, part.first)
+                plot_bound(mut bounds, part.second)
+            }
+        }
+    }
+    let edge = if path.stroke { layout_tikz_line_width(path.options).to_i64() / 2 } else { 0 }
+    plot_bound(mut scene, PlotPoint { x: bounds.low.x - edge, y: bounds.low.y - edge })
+    plot_bound(mut scene, PlotPoint { x: bounds.high.x + edge, y: bounds.high.y + edge })
+    scene.paths.push(move path)
+}
+
+// PGF uses a secant through the neighboring samples as the tangent at
+// an interior point. Open curves have zero tangents at both ends.
+priv fn tikz_plot_control(pt: PlotPoint, before: PlotPoint, after: PlotPoint, k: f64) -> PlotPoint {
+    let delta = tikz_multiple(tikz_between_points(before, after), k)
+    let q = tikz_sum(tikz_vector(pt), delta)
+    if tikz_inside(q) { tikz_canvas(q) } else { pt }
+}
+
+priv fn tikz_plot_points(mut scene: TikzScene, state: TikzState, src: str, options: str, tf: TikzTransform) {
+    let i: u64 = 0
+    while i < src.len() && !tex_keyword(src, i, "plot") { i += 1 }
+    if i == src.len() { return }
+    let (has, raw, after) = cli_read_opt_bracket(src, i + 4)
+    let opts = if has { tikz_style_options(state, "$options,$raw", 0) } else { options.clone() }
+    i = if has { after } else { i + 4 }
+    while i < src.len() && !tex_keyword(src, i, "coordinates") { i += 1 }
+    if i == src.len() { return }
+    let (ok, samples, _) = cli_read_braced(src, i + 11)
+    if !ok { return }
+    let pts: Vec<PlotPoint> = []
+    i = 0
+    while i < samples.len() {
+        if samples.byte(i) != '(' { i += 1; continue }
+        let (valid, pt, next) = tikz_coord(state, samples, i, tf, PlotPoint {})
+        if !valid { i += 1; continue }
+        pts.push(pt)
+        i = next
+    }
+    let n = pts.len()
+    if n < 2 { return }
+    let smooth = opts.contains("smooth")
+    let cycle = n > 2 && opts.contains("smooth cycle")
+    let (given, tension) = tikz_number(plot_option(opts, "tension"))
+    let k = 0.2775 * if given { tension } else { 0.5 }
+    let path = TikzPath { start: pts[if cycle { 1 } else { 0 }], options: opts, closed: cycle }
+    let count = if cycle { n } else { n - 1 }
+    for j in 0..count {
+        let idx = if cycle { (j + 1) % n } else { j }
+        let next = (idx + 1) % n
+        let a = pts[idx]
+        let b = pts[next]
+        let part = PlotSegment { end: b, curve: smooth }
+        if smooth {
+            part.first = if !cycle && idx == 0 { a } else { tikz_plot_control(a, pts[(idx + n - 1) % n], b, k) }
+            part.second = if !cycle && next + 1 == n { b } else { tikz_plot_control(b, a, pts[(next + 1) % n], -k) }
+        }
+        path.segments.push(part)
+    }
+    tikz_add_path(mut scene, move path)
+}
+
+priv fn tikz_path(mut scene: TikzScene, mut state: TikzState, cmd: str, src: str, options: str, tf: TikzTransform) {
+    if src.contains("plot") && src.contains("coordinates") {
+        tikz_plot_points(mut scene, state, src, options, tf)
+        return
+    }
+    let (ok, initial, start) = tikz_coord(state, src, 0, tf, PlotPoint {})
+    if !ok { return }
+    let stroke = cmd == "draw" || cmd == "filldraw"
+    let fill = cmd == "fill" || cmd == "filldraw"
+    for opt in plot_split(options, ',') {
+        let (key, val) = plot_key(opt)
+        if key == "draw" { stroke = val != "none" }
+        if key == "fill" { fill = val != "none" }
+    }
+    let path = TikzPath { start: initial, options: options.clone(), stroke, fill }
+    let starting = tikz_implicit(state, src, 0)
+    let relative = initial
+    let cur = initial
+    let prev = initial
+    let prior = PlotSegment { end: initial }
+    let i = start
+    while i < src.len() {
+        let q = cli_skip_ws_comments(src, i)
+        if q >= src.len() { break }
+        if tex_keyword(src, q, "node") {
+            i = tikz_path_marker(mut scene, mut state, src, q + 4, prev, prior, false)
+            continue
+        }
+        if tex_keyword(src, q, "coordinate") {
+            let (valid, name, end) = tab_read_delimited(src, q + 10, src.len(), '(', ')')
+            if !valid { break }
+            state.coords.push(TikzCoordinate { name, point: cur })
+            i = end
+            continue
+        }
+        let arc = tex_keyword(src, q, "arc")
+        if arc || tex_keyword(src, q, "circle") || tex_keyword(src, q, "ellipse") {
+            let pos = q + if arc { 3 } else if tex_keyword(src, q, "ellipse") { 7 } else { 6 }
+            let (valid, curve, end) = tikz_read_arc(src, pos, tf, arc)
+            if !valid || !tikz_trace_arc(mut path, cur, curve, !arc) || !arc { break }
+            let count = path.segments.len()
+            if count == 0 { break }
+            prior = path.segments[count - 1]
+            prev = if count > 1 { path.segments[count - 2].end } else { path.start }
+            starting = TikzShape {}
+            cur = prior.end
+            relative = cur
+            i = end
+            continue
+        }
+        if tex_keyword(src, q, "rectangle") {
+            let p = cli_skip_ws_comments(src, q + 9)
+            let (valid, target, _) = tikz_coord(state, src, p, tf, cur)
+            if valid {
+                let (oka, ax, ay, _) = layout_parse_tikz_coord_sp(src, 0)
+                let (okb, bx, by, _) = layout_parse_tikz_coord_sp(src, p)
+                if oka && okb && tikz_identity(tf) {
+                    path.corners = [ax, ay, bx, by]
+                }
+                tikz_rectangle(mut path, cur, target, tf)
+            }
+            break
+        }
+        let edge = tex_keyword(src, q, "edge")
+        let to = tex_keyword(src, q, "to")
+        let c1 = cur
+        let c2 = cur
+        let relative_second = false
+        let cubic = false
+        let orthogonal: u64 = 0
+        if tex_keyword(src, q, "..") {
+            q = cli_skip_ws_comments(src, q + 2)
+            if !tex_keyword(src, q, "controls") { break }
+            let (a, ca, first_end) = tikz_coord(state, src, q + 8, tf, cur)
+            if !a { break }
+            c1 = ca
+            c2 = ca
+            q = cli_skip_ws_comments(src, first_end)
+            if tex_keyword(src, q, "and") {
+                // A relative second control is measured from the endpoint.
+                let control = cli_skip_ws_comments(src, q + 3)
+                relative_second = control < src.len() && src.byte(control) == '+'
+                let (b, cb, second_end) = tikz_coord(state, src, control, tf, PlotPoint {})
+                if !b { break }
+                c2 = cb
+                q = cli_skip_ws_comments(src, second_end)
+            }
+            if !tex_keyword(src, q, "..") { break }
+            q += 2
+            cubic = true
+        } else if edge {
+            q += 4
+        } else if tex_keyword(src, q, "--") || to {
+            q += 2
+        } else if tex_keyword(src, q, "-|") || tex_keyword(src, q, "|-") {
+            orthogonal = if src.byte(q) == '-' { 1 } else { 2 }
+            q += 2
+        } else { break }
+        q = cli_skip_ws_comments(src, q)
+        let route = ""
+        if to || edge {
+            let (has, local, end) = cli_read_opt_bracket(src, q)
+            if has { q = cli_skip_ws_comments(src, end) }
+            route = tikz_style_options(state, if edge { "$options,every edge,$local" } else { "$options,$local" }, 0)
+            if !edge && has { path.options = route.clone() }
+        }
+        let pending: Vec<u64> = []
+        while tex_keyword(src, q, "node") {
+            pending.push(q + 4)
+            let (valid, _, _, _, end) = tikz_read_node(mut state, src, q + 4, "")
+            if !valid { break }
+            q = cli_skip_ws_comments(src, end)
+        }
+        let close = tex_keyword(src, q, "cycle")
+        let (valid, target, tail) = if close { (true, initial, q + 5) } else { tikz_coord(state, src, q, tf, relative) }
+        if !valid { break }
+        if relative_second {
+            c2.x += target.x
+            c2.y += target.y
+        }
+        let final_shape = if close { TikzShape {} } else { tikz_implicit(state, src, q) }
+        let raw = PlotSegment { end: target, first: c1, second: c2, curve: cubic }
+        let (begin, segment) = tikz_connector(cur, target, starting, final_shape, raw, orthogonal, route)
+        if edge {
+            for at in pending { let _ = tikz_path_marker(mut scene, mut state, src, at, begin, segment, true) }
+            if plot_option(route, "draw") != "none" {
+                tikz_add_path(mut scene, TikzPath { start: begin, segments: [segment], options: route })
+            }
+            i = tail
+            continue
+        }
+        if starting.rx > 0 && !path.segments.is_empty() {
+            path.segments.push(PlotSegment { end: begin, move_to: true })
+        }
+        if path.segments.is_empty() { path.start = begin }
+        prev = begin
+        if orthogonal > 0 {
+            prev = if orthogonal == 1 { PlotPoint { x: segment.end.x, y: begin.y } }
+                else { PlotPoint { x: begin.x, y: segment.end.y } }
+            path.segments.push(PlotSegment { end: prev })
+        }
+        starting = final_shape
+        prior = segment
+        for at in pending { let _ = tikz_path_marker(mut scene, mut state, src, at, prev, prior, true) }
+        if close {
+            path.closed = true
+            if prior.curve { path.segments.push(prior) }
+            break
+        }
+        path.segments.push(prior)
+        // A single plus keeps the previous absolute or double-plus origin.
+        if src.byte(q) != '+' || tex_keyword(src, q, "++") { relative = target }
+        cur = target
+        i = tail
+    }
+    if stroke || fill { tikz_add_path(mut scene, move path) }
+}
+
+pub fn tikz_scene(fonts: FontMetrics, prefix: str, options: str, src: str, graphics: Vec<GraphicSize>, width: u64,
+        base: u64, times: bool, page: PlotPoint, origin: PlotPoint) -> TikzScene {
+    let scene = TikzScene { overlay: options.contains("overlay"), times }
+    let state = TikzState { fonts: fonts.clone(), graphics: graphics.clone(), width, base }
+    if src.contains("current page") {
+        for anchor in ["center", "north", "south", "east", "west", "north west", "north east", "south west", "south east"] {
+            let x = if anchor.contains("west") { 0 } else if anchor.contains("east") { page.x } else { page.x / 2 }
+            let y = if anchor.contains("south") { 0 } else if anchor.contains("north") { page.y } else { page.y / 2 }
+            state.coords.push(TikzCoordinate { name: "current page.$anchor", point: PlotPoint { x: x - origin.x, y: y - origin.y } })
+        }
+    }
+    tikz_setup(mut state, prefix)
+    tikz_register_styles(mut state, options)
+    let defaults = state.defaults
+    state.defaults = tikz_style_options(state, "$defaults,every picture,$options", 0)
+    let scopes: Vec<str> = []
+    let scope_styles: Vec<u64> = []
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        i = cli_skip_ws_comments(src, i)
+        if i >= n { break }
+        if src.byte(i) != '\\' { i += 1; continue }
+        let j = i + 1
+        while j < n && cli_is_cmd_char(src.byte(j)) { j += 1 }
+        let cmd = src[i + 1..j]
+        i = j
+        if cmd == "tikzset" {
+            let (valid, raw, end) = cli_read_braced(src, j)
+            if valid { tikz_register_styles(mut state, raw); i = end }
+            continue
+        }
+        if cmd == "begin" || cmd == "end" {
+            let (ok, env, end) = cli_read_braced(src, j)
+            if !ok || env != "scope" { continue }
+            i = end
+            if cmd == "begin" {
+                scopes.push(state.defaults.clone())
+                scope_styles.push(state.styles.len())
+                let (has, opts, next) = cli_read_opt_bracket(src, end)
+                if has {
+                    tikz_register_styles(mut state, opts)
+                    state.defaults.push(",")
+                    state.defaults.push(opts)
+                    i = next
+                }
+            } else if !scopes.is_empty() {
+                let k = scopes.len() - 1
+                state.defaults = scopes[k].clone()
+                state.styles.truncate(scope_styles[k])
+                scope_styles.truncate(k)
+                scopes.truncate(k)
+            }
+            continue
+        }
+        if cmd != "draw" && cmd != "fill" && cmd != "filldraw" && cmd != "path"
+                && cmd != "node" && cmd != "coordinate" { continue }
+        let (has, raw, after) = cli_read_opt_bracket(src, j)
+        let p = cli_skip_ws_comments(src, if has { after } else { j })
+        let head = state.defaults
+        let kind = if cmd == "node" { "every node" } else { "every path" }
+        let opts = tikz_style_options(state, "$head,$kind,$raw", 0)
+        let q = p
+        while q < n && src.byte(q) != ';' {
+            if src.byte(q) == '{' {
+                let (ok, _, tail) = cli_read_braced(src, q)
+                if ok { q = tail; continue }
+            }
+            q += 1
+        }
+        let stmt = src[p..q].clone()
+        let first_label = scene.labels.len()
+        if cmd == "node" || cmd == "coordinate" {
+            tikz_waypoint(mut scene, mut state, cmd, stmt, opts)
+        } else {
+            let tf = tikz_transform(state, opts, TikzTransform {}, 0)
+            tikz_path(mut scene, mut state, cmd, stmt, opts, tf)
+        }
+        for k in first_label..scene.labels.len() { scene.labels[k].source = prefix.len() + j - cmd.len() - 1 }
+        i = if q < n { q + 1 } else { n }
+    }
+    scene
+}
+
+
+// Expand list-valued TikZ loops before validating command names. A variable
+// matches an entire control word, so a variable such as \n cannot eat \node.
+priv fn tikz_loop(text: str, start: u64, offset: u64, sync: bool, mut runs: Vec<SyncRun>) -> (bool, str, u64) {
+    let i = cli_skip_ws_comments(text, start)
+    let vars: Vec<str> = []
+    while i < text.len() && text.byte(i) == '\\' {
+        let first = i
+        i += 1
+        while i < text.len() && cli_is_cmd_char(text.byte(i)) { i += 1 }
+        if i == first + 1 || vars.len() >= 32 { return (false, "", start) }
+        vars.push(text[first..i].clone())
+        i = cli_skip_ws_comments(text, i)
+        if i >= text.len() || text.byte(i) != '/' { break }
+        i = cli_skip_ws_comments(text, i + 1)
+    }
+    if vars.is_empty() || !tex_keyword(text, i, "in") { return (false, "", start) }
+    let (valid, list, next) = cli_read_braced(text, i + 2)
+    if !valid { return (false, "", start) }
+    let first = cli_skip_ws_comments(text, next)
+    let (group, code, end) = cli_read_braced(text, first)
+    if !group {
+        end = first
+        while end < text.len() && text.byte(end) != ';' {
+            if text.byte(end) == '{' {
+                let (ok, _, after) = cli_read_braced(text, end)
+                if !ok { return (false, "", start) }
+                end = after
+            } else { end += 1 }
+        }
+        if end == text.len() { return (false, "", start) }
+        end += 1
+        code = text[first..end].clone()
+    }
+    let source = first + if group { 1 } else { 0 }
+    let body = scan(code)
+    let out = std.bytes.Bytes.new()
+    let items = plot_split(list, ',')
+    if items.len() > 8192 || items.len() * code.len() > 4194304 { return (false, "", start) }
+    for item in items {
+        let fields = plot_split(item, '/')
+        if fields.len() != vars.len() { return (false, "", start) }
+        let prev: u64 = 0
+        for t in body {
+            if t.kind != TOK_COMMAND { continue }
+            let command = code[t.start..t.start + t.len]
+            for v in 0..vars.len() {
+                if command != vars[v] { continue }
+                if sync { sync_copy(mut runs, offset + out.len(), source + prev, t.start - prev) }
+                out.push_str(code[prev..t.start])
+                if sync { sync_copy(mut runs, offset + out.len(), source + t.start, 0) }
+                out.push_str(fields[v])
+                prev = t.start + t.len
+                break
+            }
+            if out.len() > 4194304 { return (false, "", start) }
+        }
+        if sync { sync_copy(mut runs, offset + out.len(), source + prev, code.len() - prev) }
+        out.push_str(code[prev..code.len()])
+        out.push_byte('\n')
+    }
+    (true, out.into_str_lossy(), end)
+}
+
+pub fn tikz_expand_loops(text: str) -> str {
+    let refs = SyncExpansion {}
+    tikz_expand_loops_tracked(text, mut refs)
+}
+
+pub fn tikz_expand_loops_tracked(text: str, mut refs: SyncExpansion) -> str {
+    let runs: Vec<SyncRun> = []
+    if refs.enabled { sync_expand_to(mut refs, text) }
+    let out = std.bytes.Bytes.new()
+    let prev: u64 = 0
+    let in_picture = false
+    for t in scan(text) {
+        if t.kind != TOK_COMMAND || t.start < prev { continue }
+        let name = text[t.start..t.start + t.len]
+        if name == "\\begin" || name == "\\end" {
+            let (ok, env, _) = cli_read_braced(text, t.start + t.len)
+            if ok && env == "tikzpicture" { in_picture = name == "\\begin" }
+        }
+        if name != "\\foreach" || !in_picture { continue }
+        let checkpoint = runs.len()
+        if refs.enabled { sync_copy(mut runs, out.len(), prev, t.start - prev) }
+        let offset = out.len() + t.start - prev
+        let (ok, expanded, end) = tikz_loop(text, t.start + t.len, offset, refs.enabled, mut runs)
+        if !ok { runs.truncate(checkpoint); continue }
+        out.push_str(text[prev..t.start])
+        out.push_str(expanded)
+        if out.len() > 8388608 { return text.clone() }
+        prev = end
+    }
+    if refs.enabled { sync_copy(mut runs, out.len(), prev, text.len() - prev) }
+    out.push_str(text[prev..text.len()])
+    let result = out.into_str_lossy()
+    if refs.enabled { sync_expansion(mut refs, result, move runs) }
+    result
+}
+
+test "TikZ named boxes distinguish automatic borders and explicit centers" {
+    let src = "\\node[draw,inner sep=0,outer sep=0,minimum size=10bp] (a) at (20bp,10bp) {};"
+    src.push("\\node[draw,inner sep=0,outer sep=0,minimum size=10bp,right=30bp of a] (b) {};")
+    src.push("\\draw (a) -- (b); \\draw (a.center) -- (b.center);")
+    let scene = tikz_scene(FontMetrics {}, "", "", src, [], 400, 10, false, PlotPoint {}, PlotPoint {})
+    assert scene.paths.len() == 4
+    assert scene.paths[2].start.x == 2500 && scene.paths[2].segments[0].end.x == 5500
+    assert scene.paths[3].start.x == 2000 && scene.paths[3].segments[0].end.x == 6000
+}
+
+test "TikZ relative points and cubic controls use their own origins" {
+    let src = "\\draw (10bp,20bp) -- +(5bp,2bp) -- +(0,12bp) -- ++(3bp,4bp) -- +(1bp,1bp);"
+    src.push("\\draw (0,0) .. controls +(0,5bp) and +(0,-5bp) .. (30bp,30bp);")
+    let scene = tikz_scene(FontMetrics {}, "", "", src, [], 400, 10, false, PlotPoint {}, PlotPoint {})
+    assert scene.paths.len() == 2 && scene.paths[0].segments.len() == 4
+    assert scene.paths[0].segments[1].end.x == 1000 && scene.paths[0].segments[3].end.y == 2500
+    let curve = scene.paths[1].segments[0]
+    assert curve.curve && curve.first.y == 500 && curve.second.x == 3000 && curve.second.y == 2500
+}

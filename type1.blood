@@ -1,0 +1,83 @@
+namespace bloodtex
+
+// PFB stores segments with six-byte headers. PDF /FontFile contains only
+// their concatenated payloads. The ASCII trailer belongs to Length3.
+pub fn type1_read_pfb(data: [u8], font_id: u64, name: str, descriptor: str) -> Option<PdfType1Font> {
+    let i: u64 = 0
+    let body = Vec.new<u8>()
+    let clear: u64 = 0
+    let encrypted: u64 = 0
+    let trailer: u64 = 0
+    body.reserve(data.len())
+    while i + 2 <= data.len() {
+        if data[i] != 0x80 { return .None }
+        let kind = data[i + 1]
+        if kind == 3 {
+            if clear == 0 || encrypted == 0 { return .None }
+            return .Some(PdfType1Font {
+                font_id,
+                name: name.clone(),
+                descriptor: descriptor.clone(),
+                data: body,
+                length1: clear,
+                length2: encrypted,
+                length3: trailer,
+            })
+        }
+        if i + 6 > data.len() { return .None }
+        let size = data[i + 2].to_u64() + data[i + 3].to_u64() * 256
+            + data[i + 4].to_u64() * 65536 + data[i + 5].to_u64() * 16777216
+        i += 6
+        if size > data.len() - i { return .None }
+        if kind == 1 {
+            if encrypted == 0 { clear += size } else { trailer += size }
+        } else if kind == 2 && clear > 0 && trailer == 0 {
+            encrypted += size
+        } else {
+            return .None
+        }
+        body.push_bytes(data[i..i + size])
+        i += size
+    }
+    .None
+}
+
+test "type1 strips PFB frames and accounts for multiple encrypted segments and trailer" {
+    let raw: Vec<u8> = [128, 1, 2, 0, 0, 0, 37, 33, 128, 2, 1, 0, 0, 0, 90,
+        128, 2, 2, 0, 0, 0, 128, 3, 128, 1, 1, 0, 0, 0, 48, 128, 3]
+    let font = type1_read_pfb(raw.view_of(), 1, "/Example", "")
+    if font is .Some(f) {
+        assert f.length1 == 2 && f.length2 == 3 && f.length3 == 1
+        assert f.data.len() == 6 && f.data[0] == 37 && f.data[4] == 3 && f.data[5] == 48
+    } else {
+        assert false
+    }
+}
+
+test "type1 rejects truncated and out-of-order segments and honors 32-bit sizes" {
+    let short: Vec<u8> = [128, 1, 3, 0, 0, 0, 1]
+    let huge: Vec<u8> = [128, 1, 1, 0, 1, 0, 37, 128, 2, 1, 0, 0, 0, 33, 128, 3]
+    let reversed: Vec<u8> = [128, 2, 1, 0, 0, 0, 0, 128, 3]
+    assert type1_read_pfb(short.view_of(), 0, "", "") is .None
+    assert type1_read_pfb(huge.view_of(), 0, "", "") is .None
+    assert type1_read_pfb(reversed.view_of(), 0, "", "") is .None
+}
+
+test "Computer Modern advances distinguish shapes and uppercase small caps" {
+    assert cm_advance(FONT_BODY, 'a') == 500
+    assert cm_advance(FONT_ITALIC, 'a') == 511
+    assert cm_advance(FONT_BOLD_ITALIC, 'a') == 591
+    assert cm_advance(FONT_SMALLCAPS, 'a') == 613
+    assert cm_advance(FONT_SMALLCAPS, 'A') == 813
+}
+
+test "optical font sizes select a real master and retain style" {
+    assert cm_face(FONT_BODY, 11) == FONT_BODY
+    let display = cm_face(FONT_BODY, 21)
+    assert display != FONT_BODY && cm_style(display) == FONT_BODY
+    let (face, _, _) = cm_face_info(display)
+    assert face == "/CMR17"
+    assert cm_advance(display, 'a') < cm_advance(FONT_BODY, 'a')
+    let (heading, _, _) = cm_face_info(cm_face(FONT_BOLD, 14))
+    assert heading == "/CMBX12"
+}

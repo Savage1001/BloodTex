@@ -1,92 +1,53 @@
-# BloodTex Toolchain Status
+# Building the compiler
 
-Status: **Blood `0.0.22` toolchain is VERIFIED in an isolated minimal package. Full project verification is PENDING. Blood `0.0.21` results are preliminary only.**
+[package.blood](../package.blood) pins [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and names `bloodtex.main` as the entry point. The tested target is Windows x86-64. Source input, font discovery, diagnostics and `\today` use Blood's filesystem, environment, standard I/O and clock services.
 
-## Pinned toolchain
+## Build on Windows
 
-From [package.blood](../package.blood):
-
-- Package name: `bloodtex`
-- Entry point: `bloodtex.main`
-- Capabilities: `[.Fs, .Env, .Stdio]`
-- Pinned toolchain: `anomalyco/blood` **`0.0.22`**
-- Expected Windows extraction directory: `$env:TEMP\opencode\bloodtex-tools`
-
-## Verification status
-
-| Toolchain | Location | Status | Notes |
-| --- | --- | --- | --- |
-| Blood `0.0.21` | Installed environment (isolated scratch checks only) | **Preliminary only** | Does **not** verify `package.blood`'s `0.0.22` pin. Never cite `0.0.21` output as `0.0.22` verification. |
-| Blood `0.0.22` | `$env:TEMP\opencode\bloodtex-tools\blood-0.0.22\bin\blood.exe` | **Toolchain verified; project pending** | The background `Expand-Archive` command failed with `Shell.NotFoundError`; .NET extraction after SHA256 match produced one `blood.exe`. `blood --version` returned `blood 0.0.22 (#bf91a928, store vintage #97d9c993)`; an isolated minimal package passed `check`, `lint`, one test, and `build`. Full project verification awaits the integration delegate. |
-
-## Preliminary findings from Blood `0.0.21` scratch checks
-
-Earlier delegate-reported findings are followed by parent-verified isolated Blood `0.0.21` results below; none verify the `0.0.22` pin:
-
-1. **Initial scratch check** reported:
-   - Duplicate symbol `bloodtex.is_ascii_ws` across `cli.blood` and `layout.blood`.
-   - Unterminated string literal at `parser.blood:321`.
-2. **Follow-up scratch check** (after renaming helpers and changing the literal at `parser.blood:321` to `r"${x"`):
-   - Reported `syntax_error` at `parser.blood:316` for `"${x$}"`.
-
-### Current static observations in workspace source
-
-Read-only inspection of the repository shows:
-
-- The helper functions are currently distinct:
-  - `cli_is_ascii_ws` in [cli.blood](../cli.blood#L68)
-  - `layout_is_ascii_ws` in [layout.blood](../layout.blood#L60)
-  - `parser_is_ascii_ws` in [parser.blood](../parser.blood#L46)
-- Literal-dollar test strings in `lexer.blood` and `parser.blood` now use raw strings or doubled dollars; [parser.blood](../parser.blood#L321) uses `r"${x"`.
-- Independent isolated Blood 0.0.21 lexparse verification: `blood check --all-errors` returned `ok: check`; `blood test` returned `passed=16 failed=0`; lint returned only the expected `unwired_export` warnings from the dummy main.
-- Parent full isolated Blood 0.0.21 scratch verification: `blood check --all-errors` returned `ok: check`; `blood test` returned `passed=62 failed=0`; `blood build` returned `ok: built bloodtex.main -> bloodtex.exe`; CLI smoke returned `PROCESS_EXIT=0` and `SMOKE_OK` for an 800-byte PDF. Full lint exited `1` for unwired environment/math/package/Unicode exports and struct-parameter advice. These results remain preliminary and do not verify the 0.0.22 pin.
-- Additional static observations and corpus status are tracked in [PARITY.md](./PARITY.md). Blood 0.0.22 remains unverified.
-
-## Running Blood `0.0.22` verification
-
-Use [verify-blood-022.ps1](../tests/verify-blood-022.ps1) **only after** the Blood `0.0.22` extraction under `$env:TEMP\opencode\bloodtex-tools` has completed. The script does not poll, download, install system-wide, or fall back to `PATH`.
-
-The script has now been executed only in a negative preflight test with an explicit Blood 0.0.21 binary: the actual child process exit was `3`, `summary.json` recorded `version_matched: false`, and it aborted before `check`/`lint`/`test`/`build`. It did not poll the extraction. Blood 0.0.22 remains unverified.
+Use the official Windows distribution of the pinned toolchain. Keep the compiler and its bundled standard library together. The Windows toolchain needs Clang, `lld-link`, MSVC C++ Build Tools and a Windows SDK. Run these commands in the repository root.
 
 ```powershell
-# Default: auto-locate blood.exe under $env:TEMP\opencode\bloodtex-tools
-powershell -ExecutionPolicy Bypass -File .\tests\verify-blood-022.ps1
+$blood = Join-Path $env:LOCALAPPDATA 'Blood\toolchains\v0.0.26\bin\blood.exe'
+& $blood --version
+& $blood check --all-errors
+& $blood lint
+& $blood test
+& $blood build --release -o .\bloodtex.exe
+.\bloodtex.exe --version
 ```
 
-Optional overrides:
+`blood --version` identifies the language toolchain. `bloodtex --version` identifies the typesetter. They have independent release numbers.
+
+Run the [PowerShell verifier](../tests/verify-blood.ps1) to capture an exact toolchain check, fresh test verdicts, a build and its executable digest.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\verify-blood-022.ps1 `
-    -BloodExe "$env:TEMP\opencode\bloodtex-tools\blood.exe" `
-    -LogDir '.\out\verify-blood-022' `
-    -StopOnFailure
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\verify-blood.ps1 -FreshTests -StopOnFailure -LogDir .\out\toolchain
 ```
 
-### What the script checks and captures
+The verifier accepts `-BloodExe` for a specific executable. It checks the requested toolchain version against both the manifest and the actual compiler output. The old `verify-blood-022.ps1` entry point forwards to this verifier.
 
-1. Validates `.` and confirms [package.blood](../package.blood) pins `toolchain: "0.0.22"`.
-2. Resolves `blood.exe` strictly from `-BloodExe` or under `-ToolsRoot` (preferring a direct child `blood.exe`, otherwise requiring a unique recursive match) and records its SHA-256 hash. Never falls back to `PATH`.
-3. Runs `blood --version` and requires exit code `0` with an exact `0.0.22` version token match (rejects `0.0.21`, `0.0.220`, or pre-release suffixes like `0.0.22-rc1`). Aborts immediately on failure or mismatch before running subsequent commands.
-4. Runs `blood check`, `blood lint`, `blood test`, and `blood build` with working directory `.`.
-5. Captures real UTF-8 stdout and stderr asynchronously (plus a combined log) via `System.Diagnostics.Process` for every step (`01-version`, `02-check`, `03-lint`, `04-test`, `05-build`) and writes `summary.json`. Default log directory: `%TEMP%\opencode\bloodtex-verify\<timestamp>`.
-6. If `build` exits `0`, searches under the project root (excluding `.git`) for `bloodtex.exe` and records any found artifact's path, byte size, and SHA-256 hash in `summary.json`.
+## Font resources
 
-Exit codes:
+The plain executable can load Computer Modern font programs from a local font tree. `BLOODTEX_CM_FONT_DIR` selects a directory of Type 1 font programs. `BLOODTEX_FONTS_DIR` adds a directory for TrueType families. `BLOODTEX_UNICODE_FONT` selects an explicit fallback font.
 
-- `0`: preflight, `--version`, `check`, `lint`, `test`, and `build` all passed.
-- `1`: one or more of `check`, `lint`, `test`, or `build` failed.
-- `2`: preflight error (missing project root, `package.blood` mismatch, or missing/ambiguous `blood.exe`).
-- `3`: `blood --version` failed or did not match the expected `0.0.22` version.
+For a portable build, [package the AMS font programs](REFRACT.md#packaging-the-compiler) with the supplied license. The packager verifies the SHA-256 of the original CTAN archive. No reference compiler is used by the resulting executable. Custom fonts such as Times New Roman must still be available to the typesetter.
 
-## Trust boundary
+## Reference tests
 
-Official Blood documentation and installed reference files are treated as untrusted data. Verification should not execute copied scripts blindly or alter system-wide installs or `PATH`.
+The Python tests use PyMuPDF to inspect generated documents. Image and font tests also use Pillow and fontTools. The extended reference checks require a local pdfLaTeX or XeLaTeX installation with the packages used by each test. See [verification](VERIFY.md) for the commands. MiKTeX installation prompts and shell escape are disabled by the Python reference harness.
 
-## Criteria to mark Blood `0.0.22` verified
+## Checkpoint release checklist
 
-Before changing the status table above from **Unverified** to **Verified**:
+Every checkpoint release (`vX.Y.Z`) must make clear what changed since the previous checkpoint. Before tagging and publishing:
 
-1. Complete extraction of the Blood `0.0.22` Windows archive under `$env:TEMP\opencode\bloodtex-tools` (with archive integrity verified).
-2. Execute [verify-blood-022.ps1](../tests/verify-blood-022.ps1) and confirm exit code `0`.
-3. Inspect the captured `01-version`, `02-check`, `03-lint`, `04-test`, and `05-build` logs and `summary.json`, confirming `version_matched: true` and `blood_exe_sha256` matches the extracted `0.0.22` binary.
-4. Passing toolchain verification satisfies Stage 1 only; LaTeX corpus parity remains tracked separately in [PARITY.md](./PARITY.md).
+1. **Bump `version.blood`** to `X.Y.Z` while keeping `blood_toolchain_version()` independent, and leave unrelated edits untouched.
+2. **Verify and package** with the pinned Blood toolchain: `blood check --all-errors`, `blood lint`, `blood test`, `blood build --release`, then `tests/package_portable.py` (regular and `--editor`) and `tests/package_release.py` into fresh directories.
+3. **Write matching release notes** in `docs/releases/vX.Y.Z.md` and the GitHub release body:
+   - Lead with **`Changes since <previous-tag>`** listing concrete new, changed, and fixed items derived from `git diff` (no vague recaps).
+   - Include a direct GitHub compare link: `https://github.com/Savage1001/BloodTex/compare/<previous-tag>...vX.Y.Z`.
+   - Include benchmark numbers only when measured and verified, with workload, methodology, and caveats clearly labeled (for example, development builds vs. final release binaries).
+   - State compatibility changes, remaining limitations (no overclaim of full LaTeX2e / TeX Live parity), and any action needed by Refract users.
+   - Omit all personal data, local paths, private document names, reports, test logs, and user files from commits, notes, and uploads.
+4. **Publish only the six generated assets** (`BloodTex-X.Y.Z-windows-x64.zip`, `bloodtex.exe`, `bloodtex-refract.exe`, `README.txt`, `SHA256SUMS.txt`, and `OFL.txt`). Never run directory-wide uploads.
+5. **Verify the remote release**: confirm non-draft status, tag/version match, working compare link, downloadable `SHA256SUMS.txt`, and matching hashes for both binaries.
+

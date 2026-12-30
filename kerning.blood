@@ -1,0 +1,422 @@
+namespace bloodtex
+
+// Horizontal pair positioning for embedded faces. Read the optional
+// tables while the font is mapped. Only the non-zero pairs present in
+// the expanded document are kept during paragraph layout.
+// https://learn.microsoft.com/typography/opentype/spec/gpos
+// https://learn.microsoft.com/typography/opentype/spec/kern
+
+@derive(Copy)
+priv struct FontPair {
+    key: u64,
+    advance: i64, // millionths of an em, including sign
+}
+
+priv const PAIR_BASE: u64 = 0x110000
+
+priv fn font_pair_keys(text: str) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    // Repeated ASCII pairs make up most prose. Deduplicate these before
+    // sorting so the temporary buffer stays small for long documents.
+    let seen: Vec<u8> = []
+    seen.resize_u8(128 * 128, 0)
+    let i: u64 = 0
+    let prev: u64 = 0
+    let mapped_prev: u64 = 0
+    let mapped_end: u64 = 0
+    while i < text.len() {
+        let start = i
+        let cp = text.byte(i).to_u64()
+        if cp < 128 { i += 1 }
+        else {
+            let d = uni_decode_at(text, i)
+            if d.byte_len == 0 { break }
+            cp = d.codepoint
+            i += d.byte_len
+        }
+        if cp <= 32 { prev = 0; mapped_prev = 0; continue }
+        // Keep both variants. A local font choice can switch the TeX
+        // mapping on or off without re-reading the OpenType tables.
+        if start >= mapped_end {
+            let mapped = cp
+            if cp < 64 || cp == 96 {
+                let next: u8 = if i < text.len() { text.byte(i) } else { 0 }
+                let third: u8 = if i + 1 < text.len() { text.byte(i + 1) } else { 0 }
+                let (code, count) = uni_text_mapping(text.byte(start), next, third, true)
+                if count > 0 { mapped = code; mapped_end = start + count }
+            }
+            if mapped_prev != 0 && (mapped_prev != prev || mapped != cp) {
+                keys.push(mapped_prev * PAIR_BASE + mapped)
+            }
+            mapped_prev = mapped
+        }
+        if prev != 0 {
+            if prev < 128 && cp < 128 {
+                let index = prev * 128 + cp
+                if seen[index] == 0 {
+                    seen[index] = 1
+                    keys.push(prev * PAIR_BASE + cp)
+                }
+            } else { keys.push(prev * PAIR_BASE + cp) }
+        }
+        prev = cp
+    }
+    keys.sort_u64()
+    let result: Vec<u64> = []
+    for key in keys {
+        if result.is_empty() || key != result[result.len() - 1] { result.push(key) }
+    }
+    result
+}
+
+priv fn font_pair_delta(face: TextAdvances, left: u64, right: u64) -> i64 {
+    if left <= 32 || right <= 32 || face.pairs.is_empty() { return 0 }
+    let key = left * PAIR_BASE + right
+    if key < face.pairs[0].key || key > face.pairs[face.pairs.len() - 1].key { return 0 }
+    let lo: u64 = 0
+    let hi = face.pairs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let pair = face.pairs[mid]
+        if key == pair.key { return pair.advance }
+        if key > pair.key { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+priv fn kern_signed(data: [u8], offset: u64) -> i64 {
+    let raw = pdf_read_u16_be(data, offset)
+    if raw < 32768 { raw.to_i64() } else { raw.to_i64() - 65536 }
+}
+
+// Return the first record whose initial field is at least the requested
+// value. Coverage and ClassDef format 2 search on the last glyph of each
+// range. All table-relative inputs are bounded before a binary search.
+priv fn kern_find(data: [u8], offset: u64, count: u64, stride: u64, value: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if pdf_read_u16_be(data, offset + mid * stride) < value { lo = mid + 1 }
+        else { hi = mid }
+    }
+    lo
+}
+
+priv fn kern_coverage(data: [u8], p: u64, glyph: u64) -> Option<u64> {
+    let format = pdf_read_u16_be(data, p)
+    let count = pdf_read_u16_be(data, p + 2)
+    if format == 1 && p + 4 + count * 2 <= data.len() {
+        let i = kern_find(data, p + 4, count, 2, glyph)
+        if i < count && pdf_read_u16_be(data, p + 4 + 2 * i) == glyph { return .Some(i) }
+    } else if format == 2 && p + 4 + count * 6 <= data.len() {
+        let i = kern_find(data, p + 6, count, 6, glyph)
+        if i < count {
+            let q = p + 4 + 6 * i
+            let start = pdf_read_u16_be(data, q)
+            if start <= glyph { return .Some(pdf_read_u16_be(data, q + 4) + glyph - start) }
+        }
+    }
+    .None
+}
+
+priv fn kern_class(data: [u8], p: u64, glyph: u64) -> Option<u64> {
+    let format = pdf_read_u16_be(data, p)
+    if format == 1 {
+        let start = pdf_read_u16_be(data, p + 2)
+        let count = pdf_read_u16_be(data, p + 4)
+        if p + 6 + count * 2 > data.len() { return .None }
+        if glyph >= start && glyph < start + count {
+            return .Some(pdf_read_u16_be(data, p + 6 + 2 * (glyph - start)))
+        }
+    } else if format == 2 {
+        let count = pdf_read_u16_be(data, p + 2)
+        if p + 4 + count * 6 > data.len() { return .None }
+        let i = kern_find(data, p + 6, count, 6, glyph)
+        let q = p + 4 + i * 6
+        if i < count && glyph >= pdf_read_u16_be(data, q) { return .Some(pdf_read_u16_be(data, q + 4)) }
+    } else { return .None }
+    .Some(0)
+}
+
+priv fn kern_value_size(format: u64) -> u64 {
+    let remaining = format
+    let size: u64 = 0
+    while remaining > 0 {
+        remaining = remaining & (remaining - 1)
+        size += 2
+    }
+    size
+}
+
+@derive(Copy)
+priv struct KernRule {
+    lookup: u64,
+    offset: u64,
+    coverage: u64,
+    stride: u64,
+    advance: u64,
+}
+
+// A zero value still consumes the match within its lookup. An absent
+// pair allows subsequent subtables in the same lookup to match instead.
+priv fn kern_pair_pos(data: [u8], rule: KernRule, left: u64, right: u64) -> Option<i64> {
+    let index = kern_coverage(data, rule.coverage, left) ?? return .None
+    let p = rule.offset
+    let off: u64 = 0
+    if pdf_read_u16_be(data, p) == 1 {
+        let sets = pdf_read_u16_be(data, p + 8)
+        if index >= sets || p + 10 + 2 * sets > data.len() { return .None }
+        let rel = pdf_read_u16_be(data, p + 10 + index * 2)
+        if rel == 0 { return .None }
+        let at = p + rel
+        let count = pdf_read_u16_be(data, at)
+        let stride = rule.stride + 2
+        if at + 2 + count * stride > data.len() { return .None }
+        let i = kern_find(data, at + 2, count, stride, right)
+        if i >= count || pdf_read_u16_be(data, at + 2 + stride * i) != right { return .None }
+        off = at + 4 + i * stride
+    } else {
+        let a = pdf_read_u16_be(data, p + 8)
+        let b = pdf_read_u16_be(data, p + 10)
+        let rows = pdf_read_u16_be(data, p + 12)
+        let cols = pdf_read_u16_be(data, p + 14)
+        if a == 0 || b == 0 || p + 16 + rows * cols * rule.stride > data.len() { return .None }
+        let row = kern_class(data, p + a, left) ?? return .None
+        let col = kern_class(data, p + b, right) ?? return .None
+        if row >= rows || col >= cols { return .None }
+        off = p + 16 + (row * cols + col) * rule.stride
+    }
+    .Some(kern_signed(data, off + rule.advance))
+}
+
+// Follow only the Latin default language's kern feature. DFLT is used
+// when a font does not list a Latin script. Other GPOS features can also
+// contain type 2 subtables and must not be applied as kerning.
+priv fn kern_gpos_rules(data: [u8]) -> Vec<KernRule> {
+    let result: Vec<KernRule> = []
+    if data.len() < 10 || pdf_read_u16_be(data, 0) != 1 { return result }
+    let scripts = pdf_read_u16_be(data, 4)
+    let features = pdf_read_u16_be(data, 6)
+    let lookups = pdf_read_u16_be(data, 8)
+    if scripts == 0 || features == 0 || lookups == 0 { return result }
+    let n = pdf_read_u16_be(data, scripts)
+    if scripts + 2 + n * 6 > data.len() { return result }
+    let lang: u64 = 0
+    for i in 0..n {
+        let rec = scripts + 2 + i * 6
+        let tag = pdf_read_u32_be(data, rec)
+        if tag != 0x6c61746e && tag != 0x44464c54 { continue }
+        let rel = pdf_read_u16_be(data, rec + 4)
+        let offset = pdf_read_u16_be(data, scripts + rel)
+        if rel == 0 || offset == 0 { continue }
+        lang = scripts + rel + offset
+        if tag == 0x6c61746e { break }
+    }
+    if lang == 0 || lang + 6 > data.len() { return result }
+    let num = pdf_read_u16_be(data, lang + 4)
+    let total = pdf_read_u16_be(data, features)
+    let count = pdf_read_u16_be(data, lookups)
+    if lang + 6 + 2 * num > data.len() || features + 2 + 6 * total > data.len()
+        || lookups + 2 + 2 * count > data.len() { return result }
+
+    let indices: Vec<u64> = []
+    // The required feature (0xffff when unused) precedes the ordered list.
+    for i in 0..num + 1 {
+        let idx = pdf_read_u16_be(data, lang + if i == 0 { 2 } else { 4 + 2 * i })
+        if idx >= total { continue }
+        let rec = features + 2 + 6 * idx
+        if pdf_read_u32_be(data, rec) != 0x6b65726e { continue } // kern
+        let at = features + pdf_read_u16_be(data, rec + 4)
+        let used = pdf_read_u16_be(data, at + 2)
+        if at == features || at + 4 + 2 * used > data.len() || indices.len() + used > 512 { continue }
+        for k in 0..used {
+            let value = pdf_read_u16_be(data, at + 4 + 2 * k)
+            if value < count { indices.push(value) }
+        }
+    }
+    indices.sort_u64()
+    let last = count
+    for idx in indices {
+        if idx == last { continue }
+        last = idx
+        let at = lookups + pdf_read_u16_be(data, lookups + 2 + 2 * idx)
+        let kind = pdf_read_u16_be(data, at)
+        if at == lookups || (kind != 2 && kind != 9) { continue }
+        let used = pdf_read_u16_be(data, at + 4)
+        if at + 6 + 2 * used > data.len() || used + result.len() > 512 { continue }
+        for k in 0..used {
+            let p = at + pdf_read_u16_be(data, at + 6 + 2 * k)
+            if p == at { continue }
+            if kind == 9 {
+                if pdf_read_u16_be(data, p) != 1 || pdf_read_u16_be(data, p + 2) != 2 { continue }
+                let offset = pdf_read_u32_be(data, p + 4)
+                if offset < 8 { continue }
+                p += offset
+            }
+            let format = pdf_read_u16_be(data, p)
+            if format != 1 && format != 2 { continue }
+            let coverage = p + pdf_read_u16_be(data, p + 2)
+            let a = pdf_read_u16_be(data, p + 4)
+            let b = pdf_read_u16_be(data, p + 6)
+            if coverage == p || coverage + 4 > data.len() || a > 255 || b > 255 || (a & 4) == 0 { continue }
+            let stride = kern_value_size(a) + kern_value_size(b)
+            result.push(KernRule { lookup: idx, offset: p, coverage, stride, advance: kern_value_size(a & 3) })
+        }
+    }
+    result
+}
+
+priv fn kern_legacy(data: [u8], left: u64, right: u64) -> i64 {
+    if data.len() < 4 || pdf_read_u16_be(data, 0) != 0 { return 0 }
+    let tables = pdf_read_u16_be(data, 2)
+    let offset: u64 = 4
+    let value: i64 = 0
+    let pair = left * 65536 + right
+    for i in 0..tables {
+        if offset + 6 > data.len() { break }
+        let len = pdf_read_u16_be(data, offset + 2)
+        let flags = pdf_read_u16_be(data, offset + 4)
+        // Some single-subtable fonts exceed the 16-bit length field. In
+        // that case the containing sfnt table is the authoritative bound.
+        let count = pdf_read_u16_be(data, offset + 6)
+        let size = 14 + 6 * count
+        if tables == 1 && size > 65535 && size % 65536 == len { len = size }
+        if len < 6 || offset + len > data.len() { break }
+        if (flags & 0xfff7) == 1 && size <= len {
+            let lo: u64 = 0
+            let hi = count
+            while lo < hi {
+                let mid = (hi + lo) / 2
+                let p = offset + 14 + 6 * mid
+                let key = pdf_read_u32_be(data, p)
+                if key == pair {
+                    if (flags & 8) != 0 { value = 0 }
+                    value += kern_signed(data, p + 4)
+                    break
+                }
+                if key < pair { lo = mid + 1 } else { hi = mid }
+            }
+        }
+        offset += len
+    }
+    value
+}
+
+priv fn ttf_pair_advances(data: [u8], keys: Vec<u64>) -> Vec<FontPair> {
+    let result: Vec<FontPair> = []
+    if keys.is_empty() { return result }
+    let head = ttf_table(data, "head")
+    if head.len < 20 { return result }
+    let units = pdf_read_u16_be(data, head.start + 18).to_i64()
+    if units == 0 { return result }
+    let gpos = ttf_table(data, "GPOS")
+    let positioning = data[gpos.start..gpos.start + gpos.len]
+    let rules = kern_gpos_rules(positioning)
+    let kern = ttf_table(data, "kern")
+    if rules.is_empty() && kern.len < 4 { return result }
+    let legacy = data[kern.start..kern.start + kern.len]
+    let table = ttf_unicode_cmap(data)
+    let cmap = data[table.start..table.start + table.len]
+    let prev: u64 = 0
+    let left: u64 = 0
+    for key in keys {
+        let cp = key / PAIR_BASE
+        if cp != prev {
+            prev = cp
+            left = ttf_cmap_lookup(cmap, cp)
+        }
+        if left == 0 || left > 65535 { continue }
+        let right = ttf_cmap_lookup(cmap, key % PAIR_BASE)
+        if right == 0 || right > 65535 { continue }
+        let value: i64 = 0
+        if rules.is_empty() { value = kern_legacy(legacy, left, right) }
+        else {
+            let matched: u64 = 65536
+            for rule in rules {
+                if rule.lookup == matched { continue }
+                if kern_pair_pos(positioning, rule, left, right) is .Some(delta) {
+                    value += delta
+                    matched = rule.lookup
+                }
+            }
+        }
+        if value == 0 || value > units * 8 || value < -units * 8 { continue }
+        let advance = (value * 1000000 + if value < 0 { -units / 2 } else { units / 2 }) / units
+        result.push(FontPair { key, advance })
+    }
+    result
+}
+
+test "document pair keys are sorted, distinct and never cross a space" {
+    let keys = font_pair_keys("To AV To ÁV A V")
+    assert keys.len() == 3
+    assert keys[0] == 65 * PAIR_BASE + 86
+    assert keys[1] == 84 * PAIR_BASE + 111
+    assert keys[2] == 193 * PAIR_BASE + 86
+}
+
+test "legacy kerning respects horizontal flags and rejects incomplete tables" {
+    let data: Vec<u8> = [
+        0, 0, 0, 1, 0, 0, 0, 20, 0, 1,
+        0, 1, 0, 6, 0, 0, 0, 0, 0, 3, 0, 5, 255, 183,
+    ]
+    assert kern_legacy(data.view_of(), 3, 5) == -73
+    assert kern_legacy(data.view_of(), 5, 3) == 0
+    for i in 0..data.len() { assert kern_legacy(data[0..i], 3, 5) == 0 }
+    data[9] = 5
+    assert kern_legacy(data.view_of(), 3, 5) == 0
+    data[9] = 1
+    data[11] = 2
+    assert kern_legacy(data.view_of(), 3, 5) == 0
+}
+
+test "pair positioning bounds both class indices and the value matrix" {
+    // PairPos format 2, 2x2 matrix, format 1 coverage and both kinds of
+    // ClassDef. First glyph 3 and second glyph 5 belong to class 1.
+    let data: Vec<u8> = [
+        0, 2, 0, 24, 0, 4, 0, 0, 0, 30, 0, 38, 0, 2, 0, 2,
+        0, 0, 0, 0, 0, 0, 255, 175,
+        0, 1, 0, 1, 0, 3,
+        0, 1, 0, 3, 0, 1, 0, 1,
+        0, 2, 0, 1, 0, 5, 0, 6, 0, 1,
+    ]
+    let rule = KernRule { lookup: 1, offset: 0, coverage: 24, stride: 2, advance: 0 }
+    assert (kern_pair_pos(data.view_of(), rule, 3, 5) ?? 1) == -81
+    assert (kern_pair_pos(data.view_of(), rule, 3, 6) ?? 1) == -81
+    assert (kern_pair_pos(data.view_of(), rule, 3, 7) ?? 1) == 0
+    assert kern_pair_pos(data.view_of(), rule, 2, 5) is .None
+    for i in 0..data.len() { assert kern_pair_pos(data[0..i], rule, 3, 5) is .None }
+    data[47] = 2
+    assert kern_pair_pos(data.view_of(), rule, 3, 5) is .None
+    data[47] = 1
+    data[37] = 2
+    assert kern_pair_pos(data.view_of(), rule, 3, 5) is .None
+    data[37] = 1
+    data[12] = 255
+    assert kern_pair_pos(data.view_of(), rule, 3, 5) is .None
+}
+
+test "the first matching pair uses the advance field and preserves its sign" {
+    let data: Vec<u8> = [
+        0, 1, 0, 26, 0, 5, 0, 0, 0, 1, 0, 12,
+        0, 2, 0, 3, 0, 41, 0, 52, 0, 7, 0, 42, 255, 238,
+        0, 2, 0, 1, 0, 5, 0, 5, 0, 0,
+    ]
+    let rule = KernRule { lookup: 2, offset: 0, coverage: 26, stride: 4, advance: 2 }
+    assert (kern_pair_pos(data.view_of(), rule, 5, 3) ?? 0) == 52
+    assert (kern_pair_pos(data.view_of(), rule, 5, 7) ?? 0) == -18
+    assert kern_pair_pos(data.view_of(), rule, 5, 4) is .None
+    assert kern_pair_pos(data.view_of(), rule, 4, 7) is .None
+    data[10] = 255
+    assert kern_pair_pos(data.view_of(), rule, 5, 7) is .None
+}
+
+
+test "pair collection preserves literal and mapped punctuation" {
+    let keys = font_pair_keys("n't A--B")
+    assert (for key in keys { if key == 39 * PAIR_BASE + 116 { break true } } else { false })
+    assert (for key in keys { if key == 0x2019 * PAIR_BASE + 116 { break true } } else { false })
+    assert (for key in keys { if key == 65 * PAIR_BASE + 0x2013 { break true } } else { false })
+    assert (for key in keys { if key == 0x2013 * PAIR_BASE + 66 { break true } } else { false })
+}

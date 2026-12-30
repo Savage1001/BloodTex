@@ -1,0 +1,202 @@
+namespace bloodtex
+
+// Anchor offsets include the outer separation. The painted shape and
+// picture bounds use the inner box alone.
+@derive(Copy)
+priv struct TikzShape {
+    rx: i64 = 0,
+    ry: i64 = 0,
+    base: i64 = 0,
+    mid: i64 = 0,
+    circle: bool = false,
+}
+
+priv fn tikz_anchor(shape: TikzShape, anchor: str) -> (bool, PlotPoint) {
+    let pt = PlotPoint {}
+    if anchor.is_empty() || anchor == "center" { return (true, pt) }
+    if anchor == "north" || anchor == "north west" || anchor == "north east" { pt.y = shape.ry }
+    else if anchor == "south" || anchor == "south west" || anchor == "south east" { pt.y = -shape.ry }
+    else if anchor == "base" || anchor == "base west" || anchor == "base east" { pt.y = shape.base }
+    else if anchor == "mid" || anchor == "mid west" || anchor == "mid east" { pt.y = shape.mid }
+    else if anchor != "west" && anchor != "east" { return (false, pt) }
+    if anchor.ends_with("west") { pt.x = -shape.rx }
+    if anchor.ends_with("east") { pt.x = shape.rx }
+    if shape.circle && pt.x != 0 && pt.y != 0 && (anchor.starts_with("north") || anchor.starts_with("south")) {
+        pt.x = pt.x * 7071 / 10000
+        pt.y = pt.y * 7071 / 10000
+    }
+    (true, pt)
+}
+
+priv fn tikz_named(state: TikzState, name: str) -> (bool, PlotPoint) {
+    let split = name.len()
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { split = i }
+    }
+    let k = state.coords.len()
+    while k > 0 {
+        k -= 1
+        let node = state.coords[k]
+        if node.name == name { return (true, node.point) }
+        if split < name.len() && node.name == name[0..split] {
+            let (ok, v) = tikz_anchor(node.shape, name[split + 1..name.len()])
+            if ok { return (true, PlotPoint { x: node.point.x + v.x, y: node.point.y + v.y }) }
+            return (false, PlotPoint {})
+        }
+    }
+    (false, PlotPoint {})
+}
+
+priv fn tikz_spacing(options: str, key: str, width: u64, fallback: i64) -> i64 {
+    let raw = plot_option(options, key)
+    if raw.is_empty() || raw == "auto" { return fallback }
+    let (ok, amount) = tikz_length(raw)
+    if ok { return std.f64.round(amount).to_i64() }
+    if raw.starts_with("-") { return -graphic_length(raw[1..raw.len()], width).to_i64() }
+    graphic_length(raw, width).to_i64()
+}
+
+priv fn tikz_place_box(mut scene: TikzScene, mut state: TikzState, at: PlotPoint,
+        name: str, options: str, size: u64, w: i64, h: i64, depth: i64) -> PlotPoint {
+    let inner = tikz_spacing(options, "inner sep", state.width, size.to_i64() * 240000 / 7227)
+    let outer = tikz_spacing(options, "outer sep", state.width, layout_tikz_line_width(options).to_i64() / 2)
+    let rx = w / 2 + tikz_spacing(options, "inner xsep", state.width, inner)
+    let ry = h / 2 + tikz_spacing(options, "inner ysep", state.width, inner)
+    let minimum = tikz_spacing(options, "minimum size", state.width, 0)
+    let min_x = tikz_spacing(options, "minimum width", state.width, minimum) / 2
+    let min_y = tikz_spacing(options, "minimum height", state.width, minimum) / 2
+    let circle = options.contains("circle")
+    if circle {
+        let radius = std.f64.round(std.f64.hypot(rx.to_f64(), ry.to_f64())).to_i64()
+        rx = radius
+        ry = radius
+    }
+    if rx < min_x { rx = min_x }
+    if ry < min_y { ry = min_y }
+    if circle {
+        if rx < ry { rx = ry }
+        ry = rx
+    }
+    let shape = TikzShape { circle,
+        rx: rx + tikz_spacing(options, "outer xsep", state.width, outer),
+        ry: ry + tikz_spacing(options, "outer ysep", state.width, outer),
+        base: depth - h / 2,
+        mid: depth - h / 2 + size.to_i64() * 214 / 10,
+    }
+    let (target, anchor) = tikz_position(state, at, options)
+    let (_, delta) = tikz_anchor(shape, anchor)
+    let center = PlotPoint { x: target.x - delta.x, y: target.y - delta.y }
+    if !name.is_empty() {
+        state.coords.push(TikzCoordinate { name: name.clone(), point: center, shape })
+    }
+    plot_bound(mut scene, PlotPoint { x: center.x - rx, y: center.y - ry })
+    plot_bound(mut scene, PlotPoint { x: center.x + rx, y: center.y + ry })
+    tikz_paint_shape(mut scene, options, center, rx, ry, circle)
+    center
+}
+
+
+// The positioning library interprets "above right=2mm and 4mm of A"
+// as two gaps between opposing anchors. For a single diagonal distance
+// it uses the unit vector of the diagonal.
+priv fn tikz_directions(key: str) -> (i64, i64) {
+    if key == "above" { return (0, 1) }
+    if key == "below" { return (0, -1) }
+    if key == "left" || key == "base left" || key == "mid left" { return (-1, 0) }
+    if key == "right" || key == "base right" || key == "mid right" { return (1, 0) }
+    if key == "above left" { return (-1, 1) }
+    if key == "above right" { return (1, 1) }
+    if key == "below left" { return (-1, -1) }
+    if key == "below right" { return (1, -1) }
+    (0, 0)
+}
+
+priv fn tikz_compass(x: i64, y: i64, key: str) -> str {
+    let anchor = if y > 0 { "north" } else if y < 0 { "south" } else if key.starts_with("base ") { "base" }
+        else if key.starts_with("mid ") { "mid" } else { "" }
+    if x != 0 {
+        if !anchor.is_empty() { anchor.push(" ") }
+        anchor.push(if x > 0 { "east" } else { "west" })
+    }
+    anchor
+}
+
+priv fn tikz_find_shape(state: TikzState, name: str) -> TikzShape {
+    let i = state.coords.len()
+    while i > 0 {
+        i -= 1
+        if state.coords[i].name == name { return state.coords[i].shape }
+    }
+    TikzShape {}
+}
+
+priv fn tikz_position(state: TikzState, point: PlotPoint, opts: str) -> (PlotPoint, str) {
+    let at = point
+    let anchor = ""
+    for option in plot_split(opts, ',') {
+        let (k, val) = plot_key(option)
+        if k == "anchor" { anchor = val.clone(); continue }
+        let (x, y) = tikz_directions(k)
+        if x == 0 && y == 0 { continue }
+        let p: u64 = 0
+        while p < val.len() {
+            if (p == 0 || uni_is_ascii_ws(val.byte(p - 1))) && tex_keyword(val, p, "of ") { break }
+            p += 1
+        }
+        let dist = cli_trim_reference(val[0..p])
+        at = point
+        anchor = tikz_compass(-x, -y, k)
+        if p < val.len() {
+            let target = cli_trim_reference(val[p + 3..val.len()])
+            let (ok, base) = tikz_named(state, target)
+            if !ok { continue }
+            at = base
+            if opts.contains("on grid") { anchor = "center" }
+            else {
+                let shape = tikz_find_shape(state, target)
+                let (_, offset) = tikz_anchor(shape, tikz_compass(x, y, k))
+                at.x += offset.x
+                at.y += offset.y
+            }
+            if dist.is_empty() {
+                dist = plot_option(opts, "node distance")
+                if dist.is_empty() { dist = "1cm" }
+            }
+        }
+        if dist.is_empty() { continue }
+        let i: u64 = 0
+        while i < dist.len() && !tex_keyword(dist, i, "and") { i += 1 }
+        let raw_y = cli_trim_reference(dist[0..i])
+        let raw_x = if i < dist.len() { cli_trim_reference(dist[i + 3..dist.len()]) } else { raw_y.clone() }
+        let (okx, vx) = tikz_axis(raw_x, TikzVector { x: 2834.64566929134 }, false)
+        let (oky, vy) = tikz_axis(raw_y, TikzVector { y: 2834.64566929134 }, true)
+        if !okx || !oky { continue }
+        let scale = if i == dist.len() && x != 0 && y != 0 { 0.707106781186548f64 } else { 1.0f64 }
+        let v = tikz_sum(tikz_multiple(vx, scale * x.to_f64()), tikz_multiple(vy, scale * y.to_f64()))
+        if !tikz_inside(v) { continue }
+        let shift = tikz_canvas(v)
+        at.x += shift.x
+        at.y += shift.y
+    }
+    (at, anchor)
+}
+
+priv fn tikz_paint_shape(mut scene: TikzScene, options: str, center: PlotPoint, rx: i64, ry: i64, circle: bool) {
+    let stroke = false
+    let fill = false
+    for item in plot_split(options, ',') {
+        let (key, val) = plot_key(item)
+        if key == "draw" { stroke = val != "none" }
+        if key == "fill" { fill = val != "none" }
+    }
+    if !stroke && !fill { return }
+    if circle {
+        tikz_add_path(mut scene, TikzPath { start: center, options: options.clone(), stroke, fill,
+            ellipse: true, radii: PlotPoint { x: rx, y: ry } })
+    } else {
+        let a = PlotPoint { x: center.x - rx, y: center.y - ry }
+        let b = PlotPoint { x: center.x + rx, y: center.y + ry }
+        tikz_add_path(mut scene, TikzPath { start: a, options: options.clone(), stroke, fill,
+            rectangle: true, segments: [PlotSegment { end: b }] })
+    }
+}

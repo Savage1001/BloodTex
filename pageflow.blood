@@ -1,0 +1,111 @@
+namespace bloodtex
+
+pub const PAGE_PLAIN: u64 = 0
+pub const PAGE_EMPTY: u64 = 1
+pub const PAGE_HEADINGS: u64 = 2
+pub const PAGE_MYHEADINGS: u64 = 3
+pub const PAGE_FANCY: u64 = 4
+
+pub fn page_style(name: str) -> u64 {
+    if name == "empty" { PAGE_EMPTY }
+    else if name == "headings" { PAGE_HEADINGS }
+    else if name == "myheadings" { PAGE_MYHEADINGS }
+    else if name == "fancy" { PAGE_FANCY }
+    else { PAGE_PLAIN }
+}
+
+pub fn page_format(name: str) -> u64 {
+    if name == "roman" { 1 }
+    else if name == "Roman" { 2 }
+    else if name == "alph" { 3 }
+    else if name == "Alph" { 4 }
+    else if name == "gobble" { 5 }
+    else { 0 }
+}
+
+pub struct PageRecord {
+    pub number: i64 = 1,
+    pub format: u64 = 0,
+    pub style: u64 = PAGE_PLAIN,
+    pub special: bool = false,
+    pub left_mark: str = "",
+    pub right_mark: str = "",
+}
+
+pub fn PageRecord.label(page: PageRecord) -> str {
+    let value = page.number
+    if page.format == 5 { return "" }
+    if page.format == 0 { return "$value" }
+    if value < 1 { return "" }
+    if page.format <= 2 {
+        // Roman output grows linearly in the number of thousands.
+        if value > 399999 { return "$value" }
+        return layout_to_roman(value.to_u64(), page.format == 2)
+    }
+    layout_to_alpha(value.to_u64(), page.format == 4)
+}
+
+// A special style (\thispagestyle, title or chapter opening) belongs to
+// just one physical sheet. Only the running style propagates to a new sheet.
+pub struct PageFlow {
+    pub running: u64,
+    pub pages: Vec<PageRecord> = [],
+}
+
+pub fn sync_page_flow(mut flow: PageFlow, sheet: u64) {
+    while flow.pages.len() <= sheet {
+        let page = PageRecord { style: flow.running }
+        if !flow.pages.is_empty() {
+            let previous = flow.pages[flow.pages.len() - 1]
+            page.number = previous.number + 1
+            page.format = previous.format
+            page.left_mark = previous.left_mark.clone()
+            page.right_mark = previous.right_mark.clone()
+        }
+        flow.pages.push(page)
+    }
+}
+
+pub fn set_page_style(mut flow: PageFlow, sheet: u64, style: u64, special: bool) {
+    sync_page_flow(mut flow, sheet)
+    if !special { flow.running = style }
+    if special || !flow.pages[sheet].special {
+        flow.pages[sheet].style = style
+        flow.pages[sheet].special = special
+    }
+}
+
+pub fn set_page_number(mut flow: PageFlow, sheet: u64, number: i64, add: bool) {
+    sync_page_flow(mut flow, sheet)
+    if number < -2147483647 || number > 2147483647 { return }
+    let value = if add { flow.pages[sheet].number + number } else { number }
+    if value >= -2147483647 && value <= 2147483647 { flow.pages[sheet].number = value }
+}
+
+pub fn start_numbering(mut flow: PageFlow, sheet: u64, format: u64) {
+    sync_page_flow(mut flow, sheet)
+    flow.pages[sheet].format = format
+    flow.pages[sheet].number = 1
+}
+
+pub fn page_range_break(page: PageRecord, index: u64, previous: PageRecord) -> bool {
+    index == 0 || page.format != previous.format || page.number != previous.number + 1
+        || page.number <= 1 && page.format != 5
+}
+
+test "special page styles survive a running style change on the same sheet" {
+    let flow = PageFlow { running: PAGE_PLAIN }
+    set_page_style(mut flow, 0, PAGE_EMPTY, true)
+    set_page_style(mut flow, 0, PAGE_FANCY, false)
+    start_numbering(mut flow, 0, page_format("roman"))
+    sync_page_flow(mut flow, 3)
+    assert flow.pages.len() == 4 && flow.pages[0].style == PAGE_EMPTY
+    assert flow.pages[1].style == PAGE_FANCY && flow.pages[3].label() == "iv"
+    set_page_number(mut flow, 3, 5, true)
+    assert flow.pages[3].label() == "ix"
+    start_numbering(mut flow, 4, page_format("arabic"))
+    set_page_number(mut flow, 4, -1, true)
+    sync_page_flow(mut flow, 5)
+    assert flow.pages[4].label() == "0" && flow.pages[5].label() == "1"
+}
+

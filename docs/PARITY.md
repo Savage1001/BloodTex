@@ -1,24 +1,6 @@
-# BloodTex Parity Corpus and Verification Plan
+# Interpreting the compatibility tests
 
-Status: **NOT AT PARITY — UNVERIFIED**. Zero corpus cases have been executed against BloodTex or a reference LaTeX engine in this task. Do not claim parity until every case in [manifest.json](../tests/parity/manifest.json) passes end-to-end verification and the resulting PDF artifacts and diagnostics are inspected.
-
-## Scope and relationship to `GOAL.md` and `docs/SPEC.md`
-
-- [GOAL.md](../GOAL.md) records the initial project checkpoint and notes that the first milestone does not claim complete TeX Live compatibility.
-- [docs/SPEC.md](./SPEC.md) divides implementation into three milestones:
-  1. Core document commands, sectioning, basic text styling, labels/references, and simple page layout.
-  2. Environments, math parsing, and package handling.
-  3. Broader LaTeX/TeX Live compatibility, with each added feature covered by tests.
-- This document defines the representative parity corpus under `tests/parity/` covering the nine normal LaTeX compiler feature categories: document commands, sectioning, text styles, environments, math, labels/references, packages, Unicode, and errors.
-- Passing all 42 corpus cases establishes parity across the representative feature matrix below. True TeX Live / LaTeX2e compatibility beyond these cases (e.g., full TeX macro expansion/catcodes, BibTeX/Biber engines, MakeIndex, TikZ/PGF, raster/vector image decoders, OpenType shaping, full `babel`/`polyglossia` hyphenation and RTL bidi) must continue to expand this corpus before claiming complete TeX Live compatibility.
-
-## Observed BloodTex baseline (preliminary isolated verification)
-
-- [package.blood](../package.blood) still pins `anomalyco/blood 0.0.22`; that toolchain remains unverified.
-- Parent-verified isolated Blood 0.0.21 scratch results across all current `.blood` files: `blood check --all-errors` passed, all 62 tests passed, and `blood build` produced `bloodtex.exe`.
-- Parent-verified CLI smoke produced an 800-byte PDF with `PROCESS_EXIT=0` and `SMOKE_OK`; `(Intro) Tj` and `(Hello world.) Tj` were present, `%%EOF`/`startxref` were present, and the comment token did not leak.
-- Full lint still exits `1` because environment/math/package/Unicode APIs are not wired into production code; integration is required before lint can pass.
-- All 42 corpus cases remain `pending_unverified`; no corpus case or reference LaTeX run has occurred, and parity is not claimed.
+BloodTex has several complementary test suites. The [fixed manifest](../tests/parity/manifest.json) is a regression baseline. Its cases include positive documents and expected failures. The [verification guide](VERIFY.md) explains the local tools and commands.
 
 ## Corpus overview
 
@@ -38,86 +20,69 @@ Manifest: [tests/parity/manifest.json](../tests/parity/manifest.json) (42 primar
 
 **Total: 42 primary corpus cases (34 positive, 8 negative).**
 
-### Deferred asset & edge-case coverage to add next
+## What the checks establish
 
-These areas are explicitly noted as follow-on corpus additions beyond the initial 42-case manifest:
+1. Compile each corpus case with the specified input files, options and pass count. Check the requested status code. Negative cases exercise diagnostics, source locations and the absence of new PDF output.
+2. Inspect successful PDFs using the runner's structural checks and external validators. The expected text, missing text, page count and paper dimensions are properties of a case. A matching page count alone cannot establish correct page content.
+3. Generate independent reference documents with pdfLaTeX or XeLaTeX. Compare words, formula pieces, coordinates, paragraph breaks, labels, navigation, and graphical primitives using the relevant `tests/verify_*.py` script. Each script states its tolerance or checks an exact discrete value.
+4. For optimizations with no intended rendering change, compare the previous and new BloodTex PDFs at the same date and with identical fonts. `verify_pdf_equivalence.py` checks every page's text, page size, annotations, actual destination coordinates and rasterized pixels, plus the document outline and page labels.
+5. Verify the editor contract separately. Use the [temporary Refract host](REFRACT.md#test-an-integration-without-editing-the-host) for native rendering, retained text, links, diagnostics, rebuilds and SyncTeX jumps.
 
-- Real embedded raster and vector images via `\includegraphics` (PNG, JPEG, PDF XObject embedding) without `[draft]`.
-- External bibliography toolchains (`.bib` with BibTeX / Biber) and index generation (`makeindex`).
-- Vector drawing packages (`tikz`, `pgfplots`).
-- UTF-8 BOM stripping and CRLF (`\r\n`) line-ending normalization tests (kept separate from LF `.tex` fixtures to avoid editor rewriting).
-- Mismatched math delimiter pairs (`\[ x + y \)` and `$x + y\]`), unclosed `\verb`, malformed `tabular` column specs, and cyclic `\input` / package dependency detection.
+## Font selection and spacing
 
-## Exact verification plan
-
-Every command below is **planned and not yet executed**. Never record a case as passing without capturing actual stdout, stderr, exit code, and PDF inspection output.
-
-### Stage 1 — Blood toolchain and unit/lint checks
-
-Wait for the verified Windows Blood `0.0.22` extraction under `$env:TEMP\opencode\bloodtex-tools` to complete, then run from the repository root (PowerShell):
+The [font tests](../tests/verify_fontspec.py) use FontTools to build small TrueType faces with known advances, pair adjustments and embedding permissions. The default run checks scoped features, conflicting OpenType and legacy kerning values, PDF font reuse, edited files and diagnostics. The installed-font run also compares character positions, type sizes, colors and face names against XeLaTeX on Windows. It requires Times New Roman, Arial, Calibri, Consolas, Verdana, Georgia, Trebuchet MS and Cambria.
 
 ```powershell
-$Blood = "$env:TEMP\opencode\bloodtex-tools\blood.exe" # adjust to actual extracted path
-& $Blood --version
-& $Blood check
-& $Blood lint
-& $Blood test
-& $Blood build
+python tests/verify_fontspec.py --bloodtex .\bloodtex.exe
+python tests/verify_fontspec.py --bloodtex .\bloodtex.exe --installed
 ```
 
-All five commands must exit `0` and `$Blood --version` must confirm `0.0.22`. Record the exact executable path produced by `blood build` (referred to below as `$BloodTex`).
+## Page geometry
 
-### Stage 2 — Run BloodTex over every corpus case
-
-For each entry in `tests/parity/manifest.json`:
-
-1. Create a clean scratch output directory (e.g., `out/parity/<case-id>/`) so auxiliary files (`.aux`, `.toc`, `.lof`, `.lot`) never leak between cases.
-2. Run `$BloodTex` with working directory set to the `.tex` file's parent directory (so `included_fragment.tex` and `bloodtexdemo.sty` resolve naturally as in standard LaTeX), passing the input filename and explicit output PDF path (adjust CLI flags to match the final `bloodtex.main` CLI contract once implemented):
-   - Multi-pass cases (`passes_required: 2`): invoke `$BloodTex` twice (or confirm `$BloodTex` internally converges across passes) and verify the second pass produces zero unresolved reference warnings (except `ref-03-undefined-and-duplicate`, which intentionally retains `??`/`[?]` warnings).
-3. Assert process exit status:
-   - `expected_exit: "zero"` -> exit code `0`, output PDF file exists and is non-empty.
-   - `expected_exit: "nonzero"` -> exit code `!= 0`, stderr/stdout includes source filename, expected line number (and column where specified in `assertions.expected_line`/`expected_column`), and every token in `assertions.required_diagnostics`; no corrupt final PDF left behind.
-4. For positive cases, validate the produced PDF artifact:
-   - Structural validity: starts with `%PDF-`, ends with `%%EOF`, xref/trailer parses cleanly with `pdfinfo` / `qpdf --check` (when available).
-   - Page count and paper size match `assertions.min_pages` and `assertions.page_size` (where specified).
-   - Extracted text (e.g., via `pdftotext <out.pdf> -` or equivalent PDF text extractor) contains every string in `assertions.required_text` and contains zero strings from `assertions.absent_text` (ensuring raw unexpanded macros, comment bodies, and unresolved placeholders do not leak).
-   - Layout spot check: visually inspect rendered page images (e.g., via `pdftoppm -png`) for typography, bold/italic/mono/size differentiation, math layout, tables, headers/footers, float placement, and Unicode glyph rendering.
-
-### Stage 3 — Reference LaTeX oracle comparison (when TeX Live / MiKTeX is available)
-
-If a standard TeX distribution is installed on the verification machine, run each corpus case into a separate `out/reference/<case-id>/` directory:
-
-- For `reference_engine: "pdflatex"`:
-  ```powershell
-  pdflatex -interaction=nonstopmode -halt-on-error -output-directory <out_dir> <file.tex>
-  ```
-  Run twice when `passes_required` is `2`.
-- For `reference_engine: "xelatex"` (Unicode cases `uni-01`..`uni-04`):
-  ```powershell
-  xelatex -interaction=nonstopmode -halt-on-error -output-directory <out_dir> <file.tex>
-  ```
-  Note: `uni-03-multilingual-scripts.tex` uses raw UTF-8 across Greek, Cyrillic, Hebrew, Arabic, Devanagari, and CJK. With default Latin Modern fonts, `xelatex` alone will log missing-glyph warnings unless appropriate Unicode fonts (via `fontspec`/script fonts) are installed and selected in a reference wrapper; BloodTex itself must ingest UTF-8 natively without dropping code points.
-- Compare BloodTex against the reference oracle on:
-  - exit status agreement (pass vs nonzero fail; warning-only exit 0 for `ref-03-undefined-and-duplicate`),
-  - page count (exact or justified layout difference documented),
-  - normalized extracted text parity (headings, numbering, cross-references, citations, table cells, math tokens, Unicode strings),
-  - rendered PDF layout fidelity (side-by-side PNG inspection).
-
-### Stage 4 — Manifest self-validation (does not test BloodTex)
-
-To check that `tests/parity/manifest.json` stays structurally consistent with the files on disk:
+[Geometry comparisons](../tests/verify_geometry.py) run 105 documents covering 332 pages against each selected engine. The tests read the PDF sheet size, text origin, and image bounds. They compare the image dimensions with the reference engine's logged line width and text height, avoiding scaling error from the reference image. XeLaTeX jobs with font-relative geometry load `fontspec` in both compilers.
 
 ```powershell
-$m = Get-Content .\tests\parity\manifest.json -Raw | ConvertFrom-Json
-$m.cases.Count -eq $m.total_cases
-($m.cases.id | Sort-Object -Unique).Count -eq $m.total_cases
-$m.cases | ForEach-Object { if (-not (Test-Path (Join-Path . $_.file))) { "MISSING: $($_.file)" } }
+python tests/verify_geometry.py --bloodtex .\bloodtex.exe
+python tests/verify_geometry.py --bloodtex .\bloodtex.exe --reference xelatex
 ```
 
-## Acceptance criteria for declaring parity
+These jobs need PyMuPDF, `geometry`, `graphicx`, and `fancyhdr`. Use `--keep` with a new directory to retain the source, PDFs and engine logs. The tests cover paired and inferred margins, named and custom paper sizes, mirrored pages, binding offsets, columns, layout rectangles, and changes to a document in progress. They also check that headers, footers, rules, and footnotes retain the correct positions when a saved layout is restored.
 
-Parity may be marked achieved **only** when:
+The checks allow 0.03 PDF points of error in sheet dimensions, 0.2 in text-block dimensions, and one point in the text origin. Reserving room for margin notes does not test the placement of `\marginpar` content. The suite does not cover the entire `geometry` package.
 
-1. `blood --version` (`0.0.22`), `blood check`, `blood lint`, `blood test`, and `blood build` all pass with captured command output.
-2. Every one of the 42 cases in `tests/parity/manifest.json` passes Stage 2 (exit code, PDF validity, text/negative-text assertions, diagnostic line checks, and visual rendering inspection).
-3. Any cases where BloodTex differs from Stage 3 reference LaTeX output are either fixed or explicitly resolved in the specification before updating `status` fields or setting `parity_claimed: true`.
+## Paragraphs and fixed figures
+
+[Paragraph comparisons](../tests/verify_paragraphs.py) use XeLaTeX with Times New Roman, Arial and Consolas on Windows. They check line breaks, character order and horizontal glyph positions at five widths. The punctuation samples cover font selection, explicit symbols, verbatim input, and scoped TeX ligatures. The reader treats a hyphen and a Unicode hyphen from the same Consolas glyph as equivalent.
+
+```powershell
+python tests/verify_paragraphs.py --bloodtex .\bloodtex.exe
+```
+
+[Fixed-figure comparisons](../tests/verify_fixed_floats.py) cover the `[H]` placement option in the `float` package for standard 10, 11 and 12 pt articles. Each engine runs 255 generated pages with captions, consecutive figures, headings, paragraph breaks and framed or nested minipages. The checks compare normalized line text, baselines and image bounds. The tolerances are 0.65 PDF point horizontally for images and 1.25 points vertically. Passing these cases leaves general deferred float placement and output routines in other classes open.
+
+```powershell
+python tests/verify_fixed_floats.py --bloodtex .\bloodtex.exe
+python tests/verify_fixed_floats.py --bloodtex .\bloodtex.exe --reference xelatex
+```
+
+Both reference engines need `graphicx`, `geometry` and `float`. To use a local copy of `float.sty`, add `--float-sty path\to\float.sty`. Only the reference job receives that file. The XeLaTeX comparison uses `fontspec` and Times New Roman. Use `--report results.json` for the measured positions and `--keep <new-directory>` to retain the sources and PDFs.
+
+## TikZ and image overlays
+
+The [diagram suite](../tests/verify_tikz.py) generates a PNG and compiles the [same pictures](../tests/tikz_cases.tex) with each engine in separate temporary directories. It requires PyMuPDF and a TeX installation with TikZ. Run both commands from the repository root.
+
+```powershell
+python tests/verify_tikz.py --bloodtex .\bloodtex.exe
+python tests/verify_tikz.py --bloodtex .\bloodtex.exe --reference xelatex
+```
+
+The comparison checks each page's image digest and position, ordered drawing operations, line endpoints, cubic control points, stroke patterns, paint colors and text origins. The geometry tolerance is 0.06 PDF points for diagrams and 0.25 for the text-node case, where glyph measurements also affect placement. Use `--keep` with a new directory to inspect both PDFs and `--report` with a JSON filename to see per-case differences. The separate `verify_graphics.py --fontspec` comparison checks arrow tips, loop-generated markers and Times New Roman.
+
+## How to read failures
+
+- Keep the reference job's log and report missing TeX packages or fonts. The reference runner disables shell escape and automatic package installation.
+- When comparing output from separate days, rerun both compilers on the same day if the source contains `\today`. A correct date change alters both the selected text and the rendered pixels.
+- Check the full set of requested fonts and their actual embedded programs. A PDF reader may use a substitute that hides a packaging issue.
+- A clean structural check does not validate typography. Targeted reference comparisons and inspection of rendered pages remain important.
+
+See the [implementation scope](SPEC.md) for features that can still differ from a full TeX distribution. The runner keeps `parity_claimed` false.

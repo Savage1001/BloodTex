@@ -79,6 +79,13 @@ pub struct PkgColorDef {
     pub spec: str,
 }
 
+pub struct PkgStySource {
+    pub name: str,
+    pub options_raw: str,
+    pub sty_source: str,
+    pub source_path: str,
+}
+
 pub struct PkgRegistry {
     pub search_dirs: Vec<str>,
     pub packages: Vec<PkgEntry>,
@@ -348,16 +355,16 @@ pub fn pkg_is_builtin(name: str) -> bool {
     if c0 == 'b' { return n == "booktabs" || n == "babel" || n == "bm" }
     if c0 == 'c' { return n == "color" || n == "caption" || n == "calc" || n == "cite" }
     if c0 == 'e' { return n == "enumitem" || n == "etoolbox" }
-    if c0 == 'f' { return n == "fancyhdr" || n == "fontenc" || n == "float" }
+    if c0 == 'f' { return n == "fancyhdr" || n == "fontenc" || n == "float" || n == "fontspec" }
     if c0 == 'g' { return n == "geometry" || n == "graphicx" || n == "graphics" }
     if c0 == 'h' { return n == "hyperref" }
     if c0 == 'i' { return n == "inputenc" || n == "ifthen" }
     if c0 == 'l' { return n == "listings" || n == "lmodern" || n == "longtable" || n == "latexsym" }
-    if c0 == 'm' { return n == "multirow" || n == "mathtools" || n == "microtype" }
+    if c0 == 'm' { return n == "multirow" || n == "mathtools" || n == "microtype" || n == "mathptmx" }
     if c0 == 'n' { return n == "natbib" }
-    if c0 == 'p' { return n == "parskip" }
+    if c0 == 'p' { return n == "parskip" || n == "pgfplots" }
     if c0 == 's' { return n == "subcaption" || n == "setspace" }
-    if c0 == 't' { return n == "tabularx" || n == "textcomp" }
+    if c0 == 't' { return n == "tabularx" || n == "textcomp" || n == "tikz" || n == "times" }
     if c0 == 'u' { return n == "url" }
     if c0 == 'v' { return n == "verbatim" }
     if c0 == 'x' { return n == "xcolor" || n == "xspace" }
@@ -638,6 +645,17 @@ priv fn pkg_register_builtin_features(mut reg: PkgRegistry, name: str, options_r
         pkg_push_unique(mut reg.commands, "geometry")
         pkg_push_unique(mut reg.commands, "newgeometry")
         pkg_push_unique(mut reg.commands, "restoregeometry")
+        pkg_push_unique(mut reg.commands, "savegeometry")
+        pkg_push_unique(mut reg.commands, "loadgeometry")
+        if pkg_has_option(options_raw, "a4paper") {
+            pkg_set_flag(mut reg, "geometry@a4paper", true)
+        }
+        if pkg_has_option(options_raw, "letterpaper") {
+            pkg_set_flag(mut reg, "geometry@letterpaper", true)
+        }
+        if pkg_has_option(options_raw, "landscape") {
+            pkg_set_flag(mut reg, "geometry@landscape", true)
+        }
     } else if name == "fancyhdr" {
         pkg_push_unique(mut reg.commands, "pagestyle")
         pkg_push_unique(mut reg.commands, "thispagestyle")
@@ -652,6 +670,8 @@ priv fn pkg_register_builtin_features(mut reg: PkgRegistry, name: str, options_r
         pkg_push_unique(mut reg.commands, "fancyfoot")
         pkg_push_unique(mut reg.commands, "headrulewidth")
         pkg_push_unique(mut reg.commands, "footrulewidth")
+        pkg_push_unique(mut reg.commands, "headrule")
+        pkg_push_unique(mut reg.commands, "footrule")
     } else if name == "booktabs" {
         pkg_push_unique(mut reg.commands, "toprule")
         pkg_push_unique(mut reg.commands, "midrule")
@@ -664,6 +684,7 @@ priv fn pkg_register_builtin_features(mut reg: PkgRegistry, name: str, options_r
     } else if name == "multirow" {
         pkg_push_unique(mut reg.commands, "multirow")
     } else if name == "xcolor" || name == "color" {
+        pkg_push_unique(mut reg.commands, "providecolor")
         pkg_push_unique(mut reg.commands, "definecolor")
         pkg_push_unique(mut reg.commands, "colorlet")
         pkg_push_unique(mut reg.commands, "textcolor")
@@ -679,6 +700,17 @@ priv fn pkg_register_builtin_features(mut reg: PkgRegistry, name: str, options_r
         pkg_define_color(mut reg, "yellow", "rgb", "1,1,0")
         pkg_define_color(mut reg, "orange", "rgb", "1,0.5,0")
         pkg_define_color(mut reg, "gray", "gray", "0.5")
+        pkg_define_color(mut reg, "cyan", "rgb", "0,1,1")
+        pkg_define_color(mut reg, "magenta", "rgb", "1,0,1")
+        pkg_define_color(mut reg, "brown", "rgb", "0.75,0.5,0.25")
+        pkg_define_color(mut reg, "lime", "rgb", "0.75,1,0")
+        pkg_define_color(mut reg, "olive", "rgb", "0.5,0.5,0")
+        pkg_define_color(mut reg, "pink", "rgb", "1,0.75,0.75")
+        pkg_define_color(mut reg, "purple", "rgb", "0.75,0,0.25")
+        pkg_define_color(mut reg, "teal", "rgb", "0,0.5,0.5")
+        pkg_define_color(mut reg, "violet", "rgb", "0.5,0,0.5")
+        pkg_define_color(mut reg, "darkgray", "gray", "0.25")
+        pkg_define_color(mut reg, "lightgray", "gray", "0.75")
     } else if name == "graphicx" || name == "graphics" {
         pkg_push_unique(mut reg.commands, "includegraphics")
         pkg_push_unique(mut reg.commands, "scalebox")
@@ -686,11 +718,14 @@ priv fn pkg_register_builtin_features(mut reg: PkgRegistry, name: str, options_r
         pkg_push_unique(mut reg.commands, "rotatebox")
         pkg_push_unique(mut reg.commands, "reflectbox")
         pkg_push_unique(mut reg.commands, "graphicspath")
+        pkg_push_unique(mut reg.commands, "DeclareGraphicsExtensions")
         if pkg_has_option(options_raw, "demo") {
             pkg_set_flag(mut reg, "graphicx@demo", true)
         }
-        if pkg_has_option(options_raw, "draft") {
-            pkg_set_flag(mut reg, "graphicx@draft", true)
+        if pkg_has_option(options_raw, "draft") || pkg_has_option(options_raw, "final") {
+            let draft = graphic_draft(options_raw)
+            pkg_set_flag(mut reg, "graphicx@draft", draft)
+            pkg_set_flag(mut reg, "graphicx@final", !draft)
         }
     } else if name == "listings" {
         pkg_push_unique(mut reg.commands, "lstinline")
@@ -717,6 +752,11 @@ priv fn pkg_register_builtin_features(mut reg: PkgRegistry, name: str, options_r
         pkg_push_unique(mut reg.known_envs, "align*")
         pkg_push_unique(mut reg.known_envs, "gather")
         pkg_push_unique(mut reg.known_envs, "gather*")
+        pkg_push_unique(mut reg.known_envs, "subequations")
+        pkg_push_unique(mut reg.known_envs, "alignat")
+        pkg_push_unique(mut reg.known_envs, "alignat*")
+        pkg_push_unique(mut reg.known_envs, "flalign")
+        pkg_push_unique(mut reg.known_envs, "flalign*")
         pkg_push_unique(mut reg.known_envs, "multline")
         pkg_push_unique(mut reg.known_envs, "multline*")
         pkg_push_unique(mut reg.known_envs, "split")
@@ -749,6 +789,40 @@ priv fn pkg_register_builtin_features(mut reg: PkgRegistry, name: str, options_r
     } else if name == "verbatim" {
         pkg_push_unique(mut reg.known_envs, "verbatim")
         pkg_push_unique(mut reg.known_envs, "comment")
+    } else if name == "array" || name == "tabularx" {
+        for cmd in ["arraybackslash", "newcolumntype", "extrarowheight"] {
+            pkg_push_unique(mut reg.commands, cmd)
+        }
+        if name == "tabularx" { pkg_push_unique(mut reg.known_envs, "tabularx") }
+    } else if name == "longtable" {
+        for feature in ["endfirsthead", "endhead", "endfoot", "endlastfoot", "arraybackslash"] {
+            pkg_push_unique(mut reg.commands, feature)
+        }
+        pkg_push_unique(mut reg.known_envs, "longtable")
+    } else if name == "fontspec" {
+        for feature in ["setmainfont", "setsansfont", "setmonofont", "defaultfontfeatures",
+                "fontspec", "addfontfeature", "addfontfeatures", "newfontfamily", "renewfontfamily", "providefontfamily",
+                "newfontface", "renewfontface", "providefontface"] {
+            pkg_push_unique(mut reg.commands, feature)
+        }
+    } else if name == "tikz" || name == "pgfplots" {
+        if !pkg_has_command(reg, "colorlet") { pkg_register_builtin_features(mut reg, "xcolor", "") }
+        pkg_push_unique(mut reg.commands, "draw")
+        pkg_push_unique(mut reg.commands, "fill")
+        pkg_push_unique(mut reg.commands, "node")
+        pkg_push_unique(mut reg.commands, "path")
+        pkg_push_unique(mut reg.commands, "coordinate")
+        for feature in ["filldraw", "tikzset", "tikzstyle", "usetikzlibrary", "clip", "path"] {
+            pkg_push_unique(mut reg.commands, feature)
+        }
+        pkg_push_unique(mut reg.known_envs, "scope")
+        pkg_push_unique(mut reg.known_envs, "tikzpicture")
+        if name == "pgfplots" {
+            for feature in ["addplot", "addlegendentry", "pgfplotsset", "usepgfplotslibrary", "legend"] {
+                pkg_push_unique(mut reg.commands, feature)
+            }
+            pkg_push_unique(mut reg.known_envs, "axis")
+        }
     }
 }
 
@@ -1290,7 +1364,11 @@ priv fn pkg_load_core(
                 pkg_skip_ws_and_comments(mut cur, sty_source)
                 let if_cmd = pkg_read_command_name(mut cur, sty_source)
                 if if_cmd.len() > 2 && if_cmd[0..2] == "if" {
-                    pkg_set_flag(mut reg, if_cmd[2..if_cmd.len()], false)
+                    let flag_name = if_cmd[2..if_cmd.len()].clone()
+                    pkg_set_flag(mut reg, flag_name, false)
+                    pkg_push_unique(mut reg.commands, if_cmd)
+                    pkg_push_unique(mut reg.commands, pkg_concat3(flag_name, "true", ""))
+                    pkg_push_unique(mut reg.commands, pkg_concat3(flag_name, "false", ""))
                 }
             } else if cmd == "DeclareOption" {
                 pkg_skip_ws_and_comments(mut cur, sty_source)
@@ -1323,6 +1401,20 @@ priv fn pkg_load_core(
                     let _ = pkg_read_command_name(mut cur, sty_source)
                 }
                 pkg_process_declared_options(mut reg, name, eff_opts)?
+            } else if cmd == "DeclareMathOperator" {
+                pkg_skip_ws_and_comments(mut cur, sty_source)
+                let star = cur.pos < n && sty_source.byte(cur.pos) == '*'
+                let spec = pkg_read_cmd_spec(mut cur, sty_source, name, false)?
+                let op = pkg_read_braced_group(mut cur, sty_source, name)?
+                let body = std.bytes.Bytes.new()
+                body.push_str(if star { "\\operatorname*{" } else { "\\operatorname{" })
+                body.push_str(op)
+                body.push_byte('}')
+                pkg_push_unique(mut reg.commands, spec.name)
+                reg.macros.push(PkgMacro {
+                    name: spec.name.clone(), arg_count: 0, has_default: false, default_arg: "",
+                    body: body.into_str_lossy(), owner: name.clone(),
+                })
             } else if cmd == "newcommand" || cmd == "renewcommand" || cmd == "providecommand" {
                 let spec = pkg_read_cmd_spec(mut cur, sty_source, name, false)?
                 let body = pkg_read_braced_group(mut cur, sty_source, name)?
@@ -1398,22 +1490,19 @@ pub fn pkg_load_list(mut reg: PkgRegistry, names_raw: str, options_raw: str, lin
     let names = pkg_split_names(names_raw)
     let i: u64 = 0
     while i < names.len() {
-        pkg_load_core(mut reg, names[i], options_raw, false, "", "", line, column)?
+        pkg_load(mut reg, names[i], options_raw, line, column)?
         i += 1
     }
 }
 
-/// Load a `.sty` package directly from an in-memory source string (nested `\RequirePackage` uses `Fs`).
+/// Load a `.sty` package directly from an in-memory source specification (nested `\RequirePackage` uses `Fs`).
 pub fn pkg_load_sty_source(
     mut reg: PkgRegistry,
-    name: str,
-    options_raw: str,
-    sty_source: str,
-    source_path: str,
+    spec: PkgStySource,
     line: u64,
     column: u64,
 ) needs { std.sys.Fs } fails { PkgError } {
-    pkg_load_core(mut reg, name, options_raw, true, sty_source, source_path, line, column)?
+    pkg_load_core(mut reg, spec.name, spec.options_raw, true, spec.sty_source, spec.source_path, line, column)?
 }
 
 priv fn pkg_skip_ascii_ws(s: str, start: u64) -> u64 {
@@ -1425,24 +1514,28 @@ priv fn pkg_skip_ascii_ws(s: str, start: u64) -> u64 {
 }
 
 priv fn pkg_find_matching_if_end(tex: str, start: u64) -> PkgIfSpan {
-    let n = tex.len()
+    let src: [u8] = tex
+    let n = src.len()
     let i = start
     let depth: u64 = 1
     let has_else = false
     let else_pos: u64 = 0
     let else_body: u64 = 0
     while i < n {
-        let b = tex.byte(i)
-        if b == '\\' && i + 1 < n {
+        i = std.bytes.find_byte2(src, i, n, '\\', '%')
+        if i == n { break }
+        if src[i] == '%' {
+            i = std.bytes.find_byte2(src, i + 1, n, '\n', '\r')
+        } else if i + 1 < n {
             let j = i + 1
-            if pkg_is_cmd_char(tex.byte(j)) {
+            if pkg_is_cmd_char(src[j]) {
                 j += 1
-                while j < n && pkg_is_cmd_char(tex.byte(j)) {
+                while j < n && pkg_is_cmd_char(src[j]) {
                     j += 1
                 }
                 let clen = j - (i + 1)
-                let c0 = tex.byte(i + 1)
-                if clen == 2 && c0 == 'f' && tex.byte(i + 2) == 'i' {
+                let c0 = src[i + 1]
+                if clen == 2 && c0 == 'f' && src[i + 2] == 'i' {
                     depth -= 1
                     if depth == 0 {
                         if !has_else {
@@ -1454,17 +1547,15 @@ priv fn pkg_find_matching_if_end(tex: str, start: u64) -> PkgIfSpan {
                     has_else = true
                     else_pos = i
                     else_body = pkg_skip_ascii_ws(tex, j)
-                } else if clen > 2 && c0 == 'i' && tex.byte(i + 2) == 'f' {
+                } else if clen > 2 && c0 == 'i' && src[i + 2] == 'f' {
                     depth += 1
                 }
                 i = j
             } else {
-                i += if tex.byte(i + 1) < 0x80 { 2 } else { 1 + uni_utf8_len(tex, i + 1) }
+                i += if src[i + 1] < 0x80 { 2 } else { 1 + uni_utf8_len_bytes(src, i + 1) }
             }
-        } else if b < 0x80 {
-            i += 1
         } else {
-            i += uni_utf8_len(tex, i)
+            break
         }
     }
     PkgIfSpan { found: false, then_end: n, else_start: n, fi_end: n }
@@ -1472,17 +1563,22 @@ priv fn pkg_find_matching_if_end(tex: str, start: u64) -> PkgIfSpan {
 
 /// Evaluate `\ifFLAG ... \else ... \fi` blocks in `tex` for flags registered in `reg`.
 pub fn pkg_eval_conditionals(reg: PkgRegistry, tex: str) -> str {
+    if reg.flags.is_empty() || !tex.contains("\\if") { return tex.clone() }
     let src: [u8] = tex
     let n = src.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     while i < n {
-        let next_bs = std.bytes.find_byte(src, i, n, '\\')
-        if next_bs > i {
-            out.push_bytes(src[i..next_bs])
-            if next_bs >= n { break }
+        let next = std.bytes.find_byte2(src, i, n, '\\', '%')
+        if next > i { out.push_bytes(src[i..next]) }
+        if next >= n { break }
+        i = next
+        if src[i] == '%' {
+            let eol = std.bytes.find_byte2(src, i + 1, n, '\r', '\n')
+            out.push_bytes(src[i..eol])
+            i = eol
+            continue
         }
-        i = next_bs
         if i + 1 < n && pkg_is_cmd_char(src[i + 1]) {
             let j = i + 1
             while j < n && pkg_is_cmd_char(src[j]) {
@@ -1513,7 +1609,7 @@ pub fn pkg_eval_conditionals(reg: PkgRegistry, tex: str) -> str {
             out.push_bytes(src[i..j])
             i = j
         } else if i + 1 < n {
-            let step: u64 = if src[i + 1] < 0x80 { 2 } else { 1 + utf8_char_len_bytes(src, i + 1, n) }
+            let step: u64 = if src[i + 1] < 0x80 { 2 } else { 1 + uni_utf8_len_bytes(src, i + 1) }
             out.push_bytes(src[i..i + step])
             i += step
         } else {
@@ -1643,7 +1739,26 @@ test "pkg loads builtins and registers commands and colors" {
         assert pkg_has_command(reg, "includegraphics")
         assert pkg_has_environment(reg, "lstlisting")
         assert pkg_has_color(reg, "orange")
+        assert pkg_has_color(reg, "cyan")
+        assert pkg_has_color(reg, "lightgray")
         assert pkg_get_flag(reg, "graphicx@demo")
+        assert pkg_has_command(reg, "headrule")
+
+        let g_reg = pkg_registry_new()
+        let g_ok = try {
+            pkg_load(mut g_reg, "geometry", "letterpaper,margin=1in", 1, 1)?
+            true
+        } catch {
+            PkgError { .. } => false,
+        }
+        assert g_ok
+        assert pkg_get_flag(g_reg, "geometry@letterpaper")
+        assert !pkg_get_flag(g_reg, "geometry@a4paper")
+
+        pkg_set_flag(mut g_reg, "myflag", true)
+        let evaled = pkg_eval_conditionals(g_reg, "\\ifmyflag OK % \\fi\n\\else BAD \\fi")
+        assert evaled.contains("OK")
+        assert !evaled.contains("BAD")
     }
 }
 
@@ -1745,4 +1860,15 @@ test "pkg rejects missing package cycles invalid names and option clashes" {
         }
         assert bad_kind == PKG_ERR_INVALID_NAME
     }
+}
+
+test "fast conditional scan preserves escaped symbols, comments and unselected branches" {
+    let reg = pkg_registry_new()
+    pkg_set_flag(mut reg, "visible", true)
+    pkg_set_flag(mut reg, "inner", false)
+    let nested = "\\ifvisible Body\\%\\ifinner No\\else yes\\fi\\else No\\fi"
+    assert pkg_eval_conditionals(reg, nested) == "Body\\%yes"
+    let comments = "% \\ifvisible false \\fi\n\\ifvisible OK% \\fi\n There\\else Outside\\fi"
+    assert pkg_eval_conditionals(reg, comments) == "% \\ifvisible false \\fi\nOK% \\fi\n There"
+    assert pkg_eval_conditionals(reg, "题\\é\\ifvisible 中\\else 乙\\fi\\") == "题\\é中\\"
 }

@@ -1,0 +1,252 @@
+namespace bloodtex
+
+pub struct PdfPageRange {
+    pub start: u64,
+    pub style: u64,
+    pub value: u64,
+    pub prefix: str = "",
+}
+
+pub struct PdfSettings {
+    pub title: str = "",
+    pub author: str = "",
+    pub subject: str = "",
+    pub keywords: str = "",
+    pub creator: str = "",
+    pub display_title: bool = false,
+    pub bookmarks: bool = true,
+    pub link_titles: bool = true,
+    pub link_numbers: bool = false,
+    pub numbered: bool = true,
+    pub open: bool = true,
+    pub depth: i64 = 6,
+}
+
+priv fn navigation_options(mut settings: PdfSettings, options: str, chapters: bool) {
+    for opt in pkg_parse_options(options) {
+        let enabled = !opt.has_value || (opt.value != "false" && opt.value != "0")
+        if opt.key == "bookmarks" { settings.bookmarks = enabled }
+        else if opt.key == "linktocpage" {
+            settings.link_titles = !enabled
+            settings.link_numbers = enabled
+        } else if opt.key == "linktoc" {
+            if opt.value == "none" || opt.value == "section" || opt.value == "page" || opt.value == "all" {
+                settings.link_titles = opt.value == "section" || opt.value == "all"
+                settings.link_numbers = opt.value == "page" || opt.value == "all"
+            }
+        } else if opt.key == "bookmarksopen" { settings.open = enabled }
+        else if opt.key == "bookmarksnumbered" { settings.numbered = enabled }
+        else if opt.key == "pdfdisplaydoctitle" { settings.display_title = enabled }
+        else if opt.key == "bookmarksdepth" {
+            let rank = division_rank(opt.value)
+            if rank < 7 { settings.depth = division_depth(rank, chapters) }
+            else {
+                let (ok, depth) = layout_parse_signed_int(opt.value)
+                if ok { settings.depth = depth }
+            }
+        } else if opt.key == "pdftitle" { settings.title = pdf_plain_text(opt.value) }
+        else if opt.key == "pdfauthor" { settings.author = pdf_plain_text(opt.value) }
+        else if opt.key == "pdfsubject" { settings.subject = pdf_plain_text(opt.value) }
+        else if opt.key == "pdfkeywords" { settings.keywords = pdf_plain_text(opt.value) }
+        else if opt.key == "pdfcreator" { settings.creator = pdf_plain_text(opt.value) }
+    }
+}
+
+pub fn pdf_settings(tex: str, chapters: bool, depth: i64) -> PdfSettings {
+    let settings = PdfSettings {}
+    if !tex.contains("hyperref") && !tex.contains("\\hypersetup") { return settings }
+    let i: u64 = 0
+    while i < tex.len() {
+        if tex.byte(i) == '%' {
+            while i < tex.len() && tex.byte(i) != '\r' && tex.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if tex.byte(i) != '\\' || i + 1 >= tex.len() { i += 1; continue }
+        if !cli_is_cmd_char(tex.byte(i + 1)) { i += 2; continue }
+        i += 1
+        let start = i
+        while i < tex.len() && cli_is_cmd_char(tex.byte(i)) { i += 1 }
+        let cmd = tex[start..i]
+        if cmd == "begin" {
+            let (_, env, after) = cli_read_braced(tex, i)
+            if env == "document" { break }
+            i = after
+        } else if cmd == "usepackage" || cmd == "RequirePackage" {
+            let (_, options, a) = cli_read_opt_bracket(tex, i)
+            let (ok, names, end) = cli_read_braced(tex, a)
+            if !ok { continue }
+            for name in pkg_split_names(names) {
+                if name == "hyperref" {
+                    settings.open = false
+                    settings.numbered = false
+                    settings.depth = depth
+                    navigation_options(mut settings, options, chapters)
+                }
+            }
+            i = end
+        } else if cmd == "hypersetup" {
+            let (ok, options, end) = cli_read_braced(tex, i)
+            if !ok { continue }
+            navigation_options(mut settings, options, chapters)
+            i = end
+        }
+    }
+    settings
+}
+
+// Remove formatting from a heading or metadata field without treating its
+// control words as printable text. A PDF-specific alternate gets precedence.
+pub fn pdf_plain_text(raw: str) -> str {
+    pdf_plain_text_at(raw, 0)
+}
+
+priv fn pdf_plain_text_at(raw: str, depth: u64) -> str {
+    if depth >= 16 { return "" }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let space = false
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '{' || b == '}' || b == '$' { i += 1; continue }
+        if uni_is_ascii_ws(b) || b == '~' { space = out.len() > 0; i += 1; continue }
+        if b == '\\' && i + 1 < raw.len() {
+            let start = i
+            i += 1
+            if !cli_is_cmd_char(raw.byte(i)) {
+                let escaped = raw.byte(i)
+                i += 1
+                if escaped == '\\' || escaped == ' ' || escaped == ',' {
+                    space = out.len() > 0
+                    continue
+                }
+                if space { out.push_byte(' '); space = false }
+                out.push_byte(escaped)
+                continue
+            }
+            while i < raw.len() && cli_is_cmd_char(raw.byte(i)) { i += 1 }
+            let cmd = raw[start + 1..i]
+            if cmd == "thanks" || cmd == "label" || cmd == "footnote" {
+                let (ok, _, end) = cli_read_braced(raw, i)
+                if ok { i = end }
+                continue
+            }
+            if cmd == "and" {
+                out.push_byte(',')
+                space = true
+                continue
+            }
+            let text = ""
+            if cmd == "texorpdfstring" || cmd == "bloodref" || cmd == "href" {
+                let (_, _, a) = cli_read_braced(raw, i)
+                let (ok, pdf, end) = cli_read_braced(raw, a)
+                if ok {
+                    text = pdf_plain_text_at(pdf, depth + 1)
+                    i = end
+                }
+            } else if cmd == "TeX" || cmd == "LaTeX" || cmd == "LaTeXe" {
+                text = if cmd == "LaTeXe" { "LaTeX2ε" } else { cmd.clone() }
+            } else { text = uni_resolve_text_symbol(raw[start..i]) }
+            if !text.is_empty() {
+                if space { out.push_byte(' '); space = false }
+                out.push_str(text)
+            }
+            continue
+        }
+        if space { out.push_byte(' '); space = false }
+        if b == 0xEE && i + 2 < raw.len() && raw.byte(i + 1) == 0x80 {
+            let c = raw.byte(i + 2)
+            let marker = uni_literal_marker(c)
+            if marker != 0 {
+                out.push_byte(marker)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+pub fn navigation_outlines(divisions: Divisions, settings: PdfSettings) -> Vec<PdfOutline> {
+    let outlines: Vec<PdfOutline> = []
+    if !settings.bookmarks { return outlines }
+    for entry in divisions.entries {
+        if entry.starred || division_depth(entry.rank, divisions.chapters) > settings.depth { continue }
+        let text = pdf_plain_text(entry.short_title)
+        if text.is_empty() { continue }
+        let title = if settings.numbered && !entry.number.is_empty() {
+            let number = entry.number
+            "$number $text"
+        } else { text }
+        outlines.push(PdfOutline { title, rank: entry.rank, page: entry.page, y: entry.y })
+    }
+    outlines
+}
+
+// Outline indices are relative to the root object, which occupies slot 0.
+// A stack of ancestors supports skipped heading levels and multiple roots.
+@derive(Copy)
+pub struct BookmarkNode {
+    pub parent: u64 = 0,
+    pub previous: u64 = 0,
+    pub next: u64 = 0,
+    pub first: u64 = 0,
+    pub last: u64 = 0,
+    pub descendants: u64 = 0,
+    pub children: u64 = 0,
+}
+
+pub fn bookmark_tree(entries: Vec<PdfOutline>) -> Vec<BookmarkNode> {
+    let nodes = Vec.with_capacity<BookmarkNode>(entries.len() + 1)
+    let stack: Vec<u64> = []
+    nodes.push(BookmarkNode {})
+    for i in 0..entries.len() {
+        let index = i + 1
+        while !stack.is_empty() && entries[stack[stack.len() - 1] - 1].rank >= entries[i].rank {
+            stack.truncate(stack.len() - 1)
+        }
+        let parent = if stack.is_empty() { 0 } else { stack[stack.len() - 1] }
+        let previous = nodes[parent].last
+        nodes.push(BookmarkNode { parent, previous })
+        if previous != 0 { nodes[previous].next = index } else { nodes[parent].first = index }
+        nodes[parent].last = index
+        nodes[parent].children += 1
+        for ancestor in stack { nodes[ancestor].descendants += 1 }
+        nodes[0].descendants += 1
+        stack.push(index)
+    }
+    nodes
+}
+
+test "PDF outline tree attaches skipped levels to nearest real ancestors" {
+    let tex = r"\documentclass{article}\usepackage{hyperref}\begin{document}\section[First]{Long}\subsubsection{N}\subsection{Second}\subsubsection{Leaf}\section{Last}\end{document}"
+    let d = scan_divisions(tex, env_match(tex)?)
+    let items = navigation_outlines(d, pdf_settings(tex, false, d.toc_depth))
+    let tree = bookmark_tree(items)
+    assert items.len() == 5 && items[0].title == "First"
+    assert tree.len() == 6 && tree[0].children == 2 && tree[0].first == 1 && tree[0].last == 5
+    assert tree[1].first == 2 && tree[1].last == 3 && tree[1].descendants == 3
+    assert tree[1].next == 5 && tree[5].previous == 1
+    assert tree[2].parent == 1 && tree[2].next == 3 && tree[4].parent == 3
+}
+
+test "PDF settings respect package options, setup and alternate text" {
+    let tex = r"\documentclass{article}\usepackage[bookmarksopen,bookmarksnumbered]{hyperref}\hypersetup{pdftitle={\textit{Ein} \texorpdfstring{$x$}{Ex}},pdfkeywords={one, two},bookmarksdepth=section}\begin{document}"
+    let options = pdf_settings(tex, false, 3)
+    assert options.title == "Ein Ex" && options.keywords == "one, two"
+    assert options.open && options.numbered && options.depth == 1
+    assert pdf_plain_text(r"Ann\thanks{ignore} \and Tim \& Sue") == "Ann, Tim & Sue"
+}
+
+
+test "hyperref package options and hypersetup choose contents hit areas" {
+    let both = pdf_settings(r"\usepackage[linktoc=page]{hyperref}\hypersetup{linktoc=all}", false, 3)
+    let page = pdf_settings(r"\usepackage[linktocpage]{hyperref}", false, 3)
+    let title = pdf_settings(r"\usepackage[linktoc=all]{hyperref}\hypersetup{linktocpage=false}", false, 3)
+    let neither = pdf_settings(r"\usepackage[linktoc=none]{hyperref}", false, 3)
+    assert both.link_titles && both.link_numbers
+    assert !page.link_titles && page.link_numbers
+    assert title.link_titles && !title.link_numbers
+    assert !neither.link_titles && !neither.link_numbers
+}

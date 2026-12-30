@@ -1,0 +1,127 @@
+namespace bloodtex
+
+pub struct PlotStroke {
+    pub cap: u64 = 0,
+    pub join: u64 = 0,
+    pub pattern: Vec<i64> = [],
+    pub phase: i64 = 0,
+}
+
+priv fn tikz_length_sp(raw: str) -> (bool, i64) {
+    let s = cli_trim_reference(raw)
+    let d = tex_read_number(TexStore {}, s, 0, true, 0)
+    if d.error != 0 || d.next != s.len() { return (false, 0) }
+    (true, d.value * 65292 / 65536)
+}
+
+// Only parsed lengths reach the PDF dash array. Reject an empty or
+// all-zero cycle and leave the path solid if any term is invalid.
+priv fn tikz_dash_pattern(raw: str) -> Vec<i64> {
+    let pattern: Vec<i64> = []
+    let p = cli_skip_ws_comments(raw, 0)
+    let ink = false
+    while p < raw.len() {
+        let op = if pattern.len() % 2 == 0 { "on" } else { "off" }
+        if !tex_keyword(raw, p, op) || pattern.len() >= 256 { return [] }
+        p = cli_skip_ws_comments(raw, p + op.len())
+        let d = tex_read_number(TexStore {}, raw, p, true, 0)
+        if d.error != 0 || d.value < 0 || d.next <= p { return [] }
+        let amount = d.value * 65292 / 65536
+        if amount != 0 { ink = true }
+        pattern.push(amount)
+        p = cli_skip_ws_comments(raw, d.next)
+    }
+    if !ink { return [] }
+    pattern
+}
+
+priv fn tikz_stroke_width(name: str, item: str) -> (u64, i64) {
+    if name == "ultra thin" { return (10, 0) }
+    if name == "very thin" { return (20, 0) }
+    if name == "thin" { return (40, 0) }
+    if name == "semithick" { return (60, 0) }
+    if name == "thick" { return (80, 0) }
+    if name == "very thick" { return (120, 0) }
+    if name == "ultra thick" { return (160, 0) }
+    if name == "line width" {
+        let (ok, sp) = layout_tikz_explicit_width_sp(item)
+        if ok && sp > 0 { return (((sp * 100 + 32646) / 65292).to_u64(), sp) }
+    }
+    (0, 0)
+}
+
+priv fn tikz_line_widths(opts: str) -> (u64, i64) {
+    if opts.contains("thick") || opts.contains("thin") || opts.contains("line width") {
+        let items = plot_split(opts, ',')
+        let i = items.len()
+        while i > 0 {
+            i -= 1
+            let (key, _) = plot_key(items[i])
+            let (width, sp) = tikz_stroke_width(key, items[i])
+            if width > 0 || sp > 0 { return (width, sp) }
+        }
+    }
+    (40, 0)
+}
+
+priv fn tikz_stroke(opts: str, final_sp: i64, final_width: u64) -> PlotStroke {
+    let style = PlotStroke {}
+    if !opts.contains("dash") && !opts.contains("dot") && !opts.contains("line cap") && !opts.contains("line join") {
+        return style
+    }
+    // The dotted presets use the final pen width. Dash-dot presets
+    // capture the width in effect at the point of selection.
+    let dot: i64 = 40 * 65292 / 100
+    for opt in plot_split(opts, ',') {
+        let (name, val) = plot_key(opt)
+        let (width, line_sp) = tikz_stroke_width(name, opt)
+        if width > 0 || line_sp > 0 {
+            dot = if line_sp > 0 { line_sp } else { width.to_i64() * 65292 / 100 }
+        } else if name == "line cap" {
+            style.cap = if val == "round" { 1 } else if val == "rect" { 2 } else { 0 }
+        } else if name == "line join" {
+            style.join = if val == "round" { 1 } else if val == "bevel" { 2 } else { 0 }
+        } else if name == "dash phase" {
+            let (ok, n) = tikz_length_sp(val)
+            if ok { style.phase = n }
+        } else if name == "dash pattern" {
+            style.pattern = tikz_dash_pattern(val)
+        } else if name == "solid" {
+            style.pattern = []
+        } else if name.ends_with("dashed") || name.ends_with("dotted") || name.ends_with("dash dot") || name.ends_with("dash dot dot") {
+            let loose = name.starts_with("loosely ")
+            let dense = name.starts_with("densely ")
+            let gap: i64 = if name.ends_with("dashed") {
+                if loose { 6 } else if dense { 2 } else { 3 }
+            } else if loose { 4 } else if dense { 1 } else { 2 }
+            let off = gap * 65292
+            let dash: i64 = 3 * 65292
+            if name.ends_with("dotted") {
+                let size = if final_sp > 0 { final_sp } else { final_width.to_i64() * 65292 / 100 }
+                style.pattern = [size, off]
+            }
+            else if name.ends_with("dash dot dot") { style.pattern = [dash, off, dot, off, dot, off] }
+            else if name.ends_with("dash dot") { style.pattern = [dash, off, dot, off] }
+            else { style.pattern = [dash, off] }
+        }
+    }
+    style
+}
+
+test "TikZ dotted and dash dot styles capture different pen widths" {
+    let a = tikz_stroke("dotted,thick", 0, 80)
+    let b = tikz_stroke("dash dot,thick", 0, 80)
+    let c = tikz_stroke("thick,dash dot", 0, 80)
+    assert a.pattern.len() == 2 && b.pattern.len() == 4 && c.pattern.len() == 4
+    assert a.pattern[0] == c.pattern[2] && b.pattern[2] < c.pattern[2]
+    let (width, _) = tikz_line_widths("very thick,line width=2pt,thin")
+    assert width == 40
+}
+
+test "TikZ dash lengths reject invalid cycles and preserve phase" {
+    assert tikz_dash_pattern("on 0pt off 0pt").is_empty()
+    assert tikz_dash_pattern("on 2pt off -3pt").is_empty()
+    assert tikz_dash_pattern("on 2pt bad 3pt").is_empty()
+    let line = tikz_stroke("dash pattern=on 2pt off 1pt,dash phase=-1pt,line join=bevel", 0, 40)
+    assert line.pattern.len() == 2 && line.pattern[0] == 130584 && line.phase == -65292 && line.join == 2
+}

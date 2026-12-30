@@ -1,0 +1,117 @@
+namespace bloodtex
+
+// Editable source ranges in the text produced by \input and \include.
+// All offsets are byte offsets in BOM-free, LF-normalized UTF-8.
+pub struct SourceFile {
+    pub path: str,
+    pub text: str,
+}
+
+@derive(Copy)
+pub struct SourceRange {
+    pub output: u64,
+    pub length: u64,
+    pub file: u64,
+    pub offset: u64,
+}
+
+pub struct SourceTrace {
+    pub files: Vec<SourceFile> = [],
+    pub ranges: Vec<SourceRange> = [],
+}
+
+pub fn source_register(mut trace: SourceTrace, path: str, text: str) -> u64 {
+    for i in 0..trace.files.len() {
+        if trace.files[i].path == path { return i }
+    }
+    let id = trace.files.len()
+    trace.files.push(SourceFile { path: path.clone(), text: text.clone() })
+    id
+}
+
+pub fn source_copy(
+    mut trace: SourceTrace, mut out: std.bytes.Bytes, file: u64, src: str, begin: u64, end: u64,
+) {
+    if end <= begin { return }
+    trace.ranges.push(SourceRange { output: out.len(), length: end - begin, file, offset: begin })
+    out.push_str(src[begin..end])
+}
+
+// Binary search is also used for the many individual locations in a
+// SyncTeX file. Synthetic page breaks belong to the nearest input boundary.
+pub fn source_position(trace: SourceTrace, at: u64) -> (u64, u64) {
+    if trace.ranges.is_empty() { return (0, at) }
+    let lo: u64 = 0
+    let hi = trace.ranges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if trace.ranges[mid].output > at { hi = mid } else { lo = mid + 1 }
+    }
+    if lo == 0 { return (0, 0) }
+    let range = trace.ranges[lo - 1]
+    let delta = at - range.output
+    (range.file, range.offset + if delta < range.length { delta } else { range.length })
+}
+
+// Expansions can replace arbitrary regions of a line. Preserve the exact
+// prefix and suffix first. For a location between edits use the strongest
+// matching local context and break ties by proximity. Generated contents
+// with no matching token are attributed to the invoking expression.
+pub fn source_before_expansion(before: str, after: str, offset: u64) -> u64 {
+    let a = std.bytes.of_str(before)
+    let b = std.bytes.of_str(after)
+    let at = if offset < b.len() { offset } else { b.len() }
+    let lo: u64 = 0
+    while lo < a.len() && lo < b.len() && a[lo] == b[lo] { lo += 1 }
+    if at < lo || lo == b.len() { return at }
+    let ax = a.len()
+    let bx = b.len()
+    while ax > lo && bx > lo && a[ax - 1] == b[bx - 1] { ax -= 1; bx -= 1 }
+    if at >= bx { return ax + at - bx }
+    let best = lo
+    let score: u64 = 0
+    let distance = a.len()
+    let expected = lo + (at - lo) * (ax - lo) / (bx - lo)
+    for i in lo..ax {
+        if a[i] != b[at] { continue }
+        let right: u64 = 1
+        while right < 128 && i + right < a.len() && at + right < b.len() && a[i + right] == b[at + right] {
+            right += 1
+        }
+        let left: u64 = 0
+        while left < 96 && left < i && left < at && a[i - 1 - left] == b[at - 1 - left] {
+            left += 1
+        }
+        let points = left + right
+        let diff = if i > expected { i - expected } else { expected - i }
+        if points > score || (points == score && diff < distance) {
+            score = points
+            distance = diff
+            best = i
+        }
+    }
+    if score < 2 { return uni_floor_char_boundary(before, lo) }
+    uni_floor_char_boundary(before, best)
+}
+
+test "source locations cross include boundaries and fall back to the enclosing source at EOF" {
+    let trace = SourceTrace {}
+    let main = source_register(mut trace, "doc.tex", "abc\\input{part}xyz")
+    let part = source_register(mut trace, "part.tex", "DEF")
+    let out = std.bytes.Bytes.new()
+    source_copy(mut trace, mut out, main, "abc\\input{part}xyz", 0, 3)
+    source_copy(mut trace, mut out, part, "DEF", 0, 3)
+    source_copy(mut trace, mut out, main, "abc\\input{part}xyz", 15, 18)
+    assert out.into_str_lossy() == "abcDEFxyz"
+    let (f, pos) = source_position(trace, 4)
+    assert f == part && pos == 1
+    let (r, end) = source_position(trace, 9)
+    assert r == main && end == 18
+}
+
+test "source projection survives replacements on both sides of the reported command" {
+    assert source_before_expansion("a \\X \\oops \\Y", "a first \\oops second", 8) == 5
+    assert source_before_expansion("a \\cmd end", "a longer text end", 14) == 7
+    assert source_before_expansion("xyz", "xy", 2) == 2
+}
+

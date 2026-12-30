@@ -1,0 +1,116 @@
+namespace bloodtex
+
+priv fn color_channel(raw: str, maximum: f64) -> u64 {
+    let value = std.num.parse_f64(layout_trim_str(raw)) ?? 0.0
+    if !std.f64.is_finite(value) || value <= 0.0 { return 0 }
+    if value >= maximum { return 255 }
+    std.f64.round(value * 255.0 / maximum).to_u64()
+}
+
+priv fn color_ink(component: u64, black: u64) -> u64 {
+    if component + black >= 255 { 0 } else { 255 - component - black }
+}
+
+priv fn color_rgb(info: NamedColorInfo) -> ColorRgb {
+    if info.model != 1 { return info.color }
+    ColorRgb { r: color_ink(info.c, info.k), g: color_ink(info.m, info.k), b: color_ink(info.y, info.k) }
+}
+
+priv fn color_to_cmyk(info: NamedColorInfo) -> NamedColorInfo {
+    if info.model == 1 { return info }
+    let rgb = info.color
+    let k = 255 - rgb.r
+    if 255 - rgb.g < k { k = 255 - rgb.g }
+    if 255 - rgb.b < k { k = 255 - rgb.b }
+    NamedColorInfo { model: 1, color: rgb, c: 255 - rgb.r - k, m: 255 - rgb.g - k, y: 255 - rgb.b - k, k }
+}
+
+priv fn color_blend(a: u64, b: u64, weight: u64) -> u64 {
+    (a * weight + b * (10000 - weight) + 5000) / 10000
+}
+
+// xcolor evaluates a chain from left to right. For each mix the
+// second color converts to the current model, unless the first is gray.
+priv fn color_mix(left: NamedColorInfo, right: NamedColorInfo, weight: u64) -> NamedColorInfo {
+    let model = if left.model == 2 { right.model } else { left.model }
+    if model == 1 {
+        let a = color_to_cmyk(left)
+        let b = color_to_cmyk(right)
+        let result = NamedColorInfo { model, color: a.color,
+            c: color_blend(a.c, b.c, weight), m: color_blend(a.m, b.m, weight),
+            y: color_blend(a.y, b.y, weight), k: color_blend(a.k, b.k, weight) }
+        result.color = color_rgb(result)
+        return result
+    }
+    let a = color_rgb(left)
+    let b = color_rgb(right)
+    let color = ColorRgb { r: color_blend(a.r, b.r, weight), g: color_blend(a.g, b.g, weight), b: color_blend(a.b, b.b, weight) }
+    NamedColorInfo { model, color, c: 0, m: 0, y: 0, k: 0 }
+}
+
+priv fn color_info(colors: Vec<NamedColor>, spec: str) -> NamedColorInfo {
+    if !spec.contains("!") {
+        let (_, info) = layout_lookup_named_color(colors, spec)
+        return info
+    }
+    let terms = plot_split(spec, '!')
+    if terms.is_empty() {
+        let (_, black) = layout_lookup_named_color(colors, "black")
+        return black
+    }
+    let (_, value) = layout_lookup_named_color(colors, terms[0])
+    let i: u64 = 1
+    while i < terms.len() {
+        let n = std.num.parse_f64(terms[i]) ?? 0.0
+        if !std.f64.is_finite(n) { break }
+        let weight = std.f64.round(std.f64.max(0.0, std.f64.min(100.0, n)) * 100.0).to_u64()
+        let (_, other) = layout_lookup_named_color(colors, if i + 1 < terms.len() { terms[i + 1] } else { "white" })
+        value = color_mix(value, other, weight)
+        i += 2
+    }
+    value
+}
+
+priv fn color_register_let(mut colors: Vec<NamedColor>, name: str, spec: str) {
+    let item = color_info(colors, spec)
+    colors.push(NamedColor { name: layout_trim_str(name), color: item.color, model: item.model,
+        c: item.c, m: item.m, y: item.y, k: item.k })
+}
+
+priv fn color_read_definition(mut colors: Vec<NamedColor>, tex: str, cmd: str, start: u64, limit: u64) -> u64 {
+    let (ok, name, a) = tab_read_delimited(tex, start, limit, '{', '}')
+    if !ok { return start }
+    let (found, model, b) = tab_read_delimited(tex, a, limit, '{', '}')
+    if !found { return start }
+    if cmd == "colorlet" {
+        color_register_let(mut colors, name, model)
+        return b
+    }
+    let (valid, value, end) = tab_read_delimited(tex, b, limit, '{', '}')
+    if !valid { return start }
+    if cmd == "providecolor" {
+        let (exists, _) = layout_lookup_named_color(colors, name)
+        if exists { return end }
+    }
+    layout_register_definecolor(mut colors, name, model, value)
+    end
+}
+
+priv fn color_paint(colors: Vec<NamedColor>, spec: str) -> (ColorRgb, u64, u64) {
+    let info = color_info(colors, spec)
+    if info.model == 1 { return (ColorRgb { r: info.c, g: info.m, b: info.y }, 1, info.k) }
+    if info.model == 2 { return (ColorRgb { r: info.color.r, g: 0, b: 0 }, 2, 0) }
+    (info.color, 0, 0)
+}
+
+test "xcolor chains retain intermediate colors and native CMYK channels" {
+    let colors = layout_default_colors()
+    color_register_let(mut colors, "blend", "red!20!blue!50!green")
+    let a = color_info(colors, "blend")
+    assert a.model == 0 && a.color.r == 26 && a.color.g == 128 && a.color.b == 102
+    layout_register_definecolor(mut colors, "ink", "cmyk", "0.5,0,0,0.25")
+    let b = color_info(colors, "ink!50!yellow")
+    assert b.model == 1 && b.c == 64 && b.m == 0 && b.y == 128 && b.k == 32
+    let c = color_info(colors, "black!25!red")
+    assert c.model == 0 && c.color.r == 191 && c.color.g == 0
+}

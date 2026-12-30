@@ -6,55 +6,64 @@
 
 **LaTeX documents, compiled to PDF in Blood.**
 
-[Build](#build) · [Compile](#compile-a-document) · [Examples](#examples) · [Status](GOAL.md) · [Docs](docs/)
+[0.0.8 release notes](docs/releases/v0.0.8.md) · [Build](#build) · [Compile](#compile-a-document) · [Refract](docs/REFRACT.md) · [Tests](docs/VERIFY.md)
 
 </p>
 
-> [!WARNING]
-> **BloodTex is experimental and does not yet claim full LaTeX2e/TeX Live parity.**
-> It targets Windows x86-64 and pins Blood `0.0.23`. Current verification results and remaining gaps are tracked in [GOAL.md](GOAL.md).
+BloodTex compiles UTF-8 LaTeX to PDF using a native Blood lexer, parser, layout engine and PDF writer. The Windows portable builds include Computer Modern font programs and can run without an installed TeX distribution.
 
-BloodTex reads UTF-8 `.tex` documents and writes PDF output using a Blood implementation of the lexer, parser, layout engine, and PDF writer.
-
-- **Documents and layout.** Classes, metadata, title pages, sectioning, tables of contents, footnotes, page geometry, and headers and footers.
-- **Typography.** Text styles, font sizes, colors, rules, paragraph breaking, and inline flow.
-- **Mathematics.** Inline and display math, fractions, matrices, alignment environments, and equation tags.
-- **Environments.** Lists, tables, floats, minipages, verbatim text, theorems, and local style files.
-- **References.** Labels, cross-references, citations, bibliographies, and clickable PDF links.
-- **Unicode.** UTF-8 input, CID fonts, multilingual scripts, and right-to-left visual ordering.
-- **Vector graphics.** Drawing primitives for TikZ-style lines, connectors, arrowheads, circles, and ellipses.
-
-## Build
-
-From the repository root, with Blood `0.0.23` available on `PATH`:
-
-```powershell
-blood check
-blood lint
-blood test
-blood build
-```
-
-[package.blood](package.blood) selects `bloodtex.main` and declares the filesystem, environment, and stdio capabilities required by the CLI. The build produces `bloodtex.exe`.
+> [!NOTE]
+> BloodTex is experimental. Read the [compatibility notes](docs/SPEC.md) for supported features and limitations. Important documents should be checked against the intended reference engine.
 
 ## Compile a document
 
+[Build from source](#build) or extract a Windows portable archive if you have one. Use `bloodtex.exe` for the command line or `refract\bloodtex.exe` for an editor that should generate a compressed SyncTeX map by default. Run from the project directory.
+
 ```powershell
+.\bloodtex.exe --version
+.\bloodtex.exe main.tex
+.\bloodtex.exe -synctex=1 -recorder chapters\paper.tex -o preview.pdf
 .\bloodtex.exe --help
-.\bloodtex.exe -o out/minimal_article.pdf tests/parity/01_document_commands/minimal_article.tex
 ```
 
-The CLI contract is:
+By default, outputs use the input stem beside the source file. `-o` selects an explicit PDF path. `-jobname` and `-output-directory` select a different stem and an existing output directory. `-draftmode` runs layout without writing a PDF. `-synctex=1`, `-synctex=-1` and `-synctex=0` select gzip, plain or disabled source maps. Shell escape is disabled.
 
-```text
-bloodtex [options] <input.tex>
+Successful jobs exit with status 0. Compilation failures exit with status 1 and invalid invocations exit with status 2. Source-aware diagnostics include a path, line and column. The [editor integration guide](docs/REFRACT.md) describes supported launch options, output files, and native preview tests.
 
-Options:
-  -o, --output <path>  Write PDF output to <path>
-  -h, --help           Show this help message
+### Font and graphics example
+
+This example needs an installed Times New Roman family. To try the Times-style fallback, replace the two `fontspec` lines with `\usepackage{mathptmx}`.
+
+```tex
+\documentclass{article}
+\usepackage{fontspec}
+\setmainfont{Times New Roman}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
+\begin{document}
+A labelled vector diagram.
+\begin{tikzpicture}
+  \draw[blue,thick,-{Stealth[length=3mm]}] (0,0) -- (3,0);
+  \node[above] at (1.5,0) {Flow};
+\end{tikzpicture}
+\end{document}
 ```
 
-Without `-o` or `--output`, BloodTex replaces the input's `.tex` suffix with `.pdf` and writes beside the source file. Parse and I/O failures exit with status `1`; usage errors exit with status `2`. Diagnostics include the source path, line, and column whenever available.
+`graphicx` supports PNG, JPEG and static PDF figures. Common TikZ overlays, image annotations, arrow tips, and image scaling and clipping are covered by [reference tests](docs/PARITY.md). The portable build includes the AMS font license. Run `bloodtex --font-license` to view it. Windows fonts are resolved locally.
+
+## Build
+
+The target is Windows x86-64 with [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). From the checkout root with the pinned compiler on `PATH`, run the following commands.
+
+```powershell
+blood check --all-errors
+blood lint
+blood test
+blood build --release -o .\bloodtex.exe
+.\bloodtex.exe tests/parity/01_document_commands/minimal_article.tex -o minimal.pdf
+```
+
+The [toolchain guide](docs/TOOLCHAIN.md) covers building without changing `PATH`. To ship a single executable, see [portable packaging](docs/REFRACT.md#packaging-the-compiler).
 
 ## Examples
 
@@ -85,10 +94,10 @@ The PowerShell runners in [tests/parity/](tests/parity/) execute the corpus, cap
 | [`docs/`](docs/) | Specification and verification notes |
 | [GOAL.md](GOAL.md) | Objective, checkpoints, and current project status |
 
-## Status and roadmap
+## Verification and benchmarks
 
-The documented gaps to full traditional LaTeX2e/TeX Live parity include embedded TrueType font subsetting, Liang-based automatic hyphenation, complete catcode and register support, and advanced TikZ/`pgfplots` features. See [GOAL.md](GOAL.md) for the current verification gates and progress log rather than treating the included corpus as a complete compatibility claim.
+[Verification instructions](docs/VERIFY.md) cover the unit and integration suites, the 42-case corpus, comparisons with pdfLaTeX and XeLaTeX, and end-to-end performance measurements. [GOAL.md](GOAL.md) records compiler milestones. Passing the corpus establishes compatibility with those fixtures only.
 
 ## License
 
-BloodTex is released under the [MIT License](LICENSE). External tools and fonts remain subject to their own licenses.
+BloodTex is released under the [MIT License](LICENSE). The [English hyphenation patterns](englishpatterns.blood) retain their original redistribution terms. Third-party tools and fonts remain under their own licenses.

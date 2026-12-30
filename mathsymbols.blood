@@ -1,0 +1,384 @@
+namespace bloodtex
+
+// A shared table keeps validation, math spacing and accessible text in sync.
+pub const M_ORD: u64 = 0
+pub const M_OP: u64 = 1
+pub const M_BIN: u64 = 2
+pub const M_REL: u64 = 3
+pub const M_OPEN: u64 = 4
+pub const M_CLOSE: u64 = 5
+pub const M_PUNCT: u64 = 6
+pub const M_INNER: u64 = 7
+
+pub fn math_symbol(name: str) -> (str, u64) {
+    if name.is_empty() { return ("", M_ORD) }
+    let first = name.byte(0)
+    if first == 'B' {
+        if name == "Box" { return ("□", M_ORD) }
+    }
+    if first == 'D' {
+        if name == "Delta" { return ("Δ", M_ORD) }
+        if name == "Diamond" { return ("◇", M_ORD) }
+        if name == "Downarrow" { return ("⇓", M_REL) }
+    }
+    if first == 'G' {
+        if name == "Gamma" { return ("Γ", M_ORD) }
+    }
+    if first == 'I' {
+        if name == "Im" { return ("ℑ", M_ORD) }
+    }
+    if first == 'L' {
+        if name == "Lambda" { return ("Λ", M_ORD) }
+        if name == "Leftarrow" { return ("⇐", M_REL) }
+        if name == "Leftrightarrow" { return ("⇔", M_REL) }
+    }
+    if first == 'O' {
+        if name == "Omega" { return ("Ω", M_ORD) }
+    }
+    if first == 'P' {
+        if name == "Phi" { return ("Φ", M_ORD) }
+        if name == "Pi" { return ("Π", M_ORD) }
+        if name == "Pr" { return ("Pr", M_OP) }
+        if name == "Psi" { return ("Ψ", M_ORD) }
+    }
+    if first == 'R' {
+        if name == "Re" { return ("ℜ", M_ORD) }
+        if name == "Rightarrow" { return ("⇒", M_REL) }
+    }
+    if first == 'S' {
+        if name == "Sigma" { return ("Σ", M_ORD) }
+    }
+    if first == 'T' {
+        if name == "Theta" { return ("Θ", M_ORD) }
+    }
+    if first == 'U' {
+        if name == "Uparrow" { return ("⇑", M_REL) }
+        if name == "Updownarrow" { return ("⇕", M_REL) }
+        if name == "Upsilon" { return ("Υ", M_ORD) }
+    }
+    if first == 'V' {
+        if name == "Vdash" { return ("⊩", M_REL) }
+        if name == "Vert" { return ("‖", M_ORD) }
+        if name == "Vvdash" { return ("⊪", M_REL) }
+    }
+    if first == 'X' {
+        if name == "Xi" { return ("Ξ", M_ORD) }
+    }
+    if first == 'a' {
+        if name == "aleph" { return ("ℵ", M_ORD) }
+        if name == "alpha" { return ("α", M_ORD) }
+        if name == "angle" { return ("∠", M_ORD) }
+        if name == "approx" { return ("≈", M_REL) }
+        if name == "arccos" { return ("arccos", M_OP) }
+        if name == "arcsin" { return ("arcsin", M_OP) }
+        if name == "arctan" { return ("arctan", M_OP) }
+        if name == "arg" { return ("arg", M_OP) }
+        if name == "ast" { return ("∗", M_BIN) }
+        if name == "asymp" { return ("≍", M_REL) }
+    }
+    if first == 'b' {
+        if name == "backslash" { return ("∖", M_ORD) }
+        if name == "because" { return ("∵", M_REL) }
+        if name == "beta" { return ("β", M_ORD) }
+        if name == "bigcap" { return ("⋂", M_OP) }
+        if name == "bigcirc" { return ("◯", M_BIN) }
+        if name == "bigcup" { return ("⋃", M_OP) }
+        if name == "bigodot" { return ("⨀", M_OP) }
+        if name == "bigoplus" { return ("⨁", M_OP) }
+        if name == "bigotimes" { return ("⨂", M_OP) }
+        if name == "bigsqcup" { return ("⨆", M_OP) }
+        if name == "bigstar" { return ("★", M_ORD) }
+        if name == "bigtriangledown" { return ("▽", M_BIN) }
+        if name == "bigtriangleup" { return ("△", M_BIN) }
+        if name == "biguplus" { return ("⨄", M_OP) }
+        if name == "bigvee" { return ("⋁", M_OP) }
+        if name == "bigwedge" { return ("⋀", M_OP) }
+        if name == "blacklozenge" { return ("◆", M_ORD) }
+        if name == "blacksquare" { return ("■", M_ORD) }
+        if name == "blacktriangle" { return ("▲", M_ORD) }
+        if name == "blacktriangledown" { return ("▼", M_ORD) }
+        if name == "blacktriangleleft" { return ("◀", M_ORD) }
+        if name == "blacktriangleright" { return ("▶", M_ORD) }
+        if name == "bot" { return ("⊥", M_ORD) }
+        if name == "boxdot" { return ("⊡", M_BIN) }
+        if name == "boxminus" { return ("⊟", M_BIN) }
+        if name == "boxplus" { return ("⊞", M_BIN) }
+        if name == "boxtimes" { return ("⊠", M_BIN) }
+        if name == "bullet" { return ("∙", M_BIN) }
+    }
+    if first == 'c' {
+        if name == "cap" { return ("∩", M_BIN) }
+        if name == "cdot" { return ("·", M_BIN) }
+        if name == "cdots" { return ("⋯", M_INNER) }
+        if name == "checkmark" { return ("✓", M_ORD) }
+        if name == "chi" { return ("χ", M_ORD) }
+        if name == "circ" { return ("∘", M_BIN) }
+        if name == "circeq" { return ("≗", M_REL) }
+        if name == "clubsuit" { return ("♣", M_ORD) }
+        if name == "colon" { return (":", M_PUNCT) }
+        if name == "complement" { return ("∁", M_ORD) }
+        if name == "cong" { return ("≅", M_REL) }
+        if name == "coprod" { return ("∐", M_OP) }
+        if name == "cos" { return ("cos", M_OP) }
+        if name == "cosh" { return ("cosh", M_OP) }
+        if name == "cot" { return ("cot", M_OP) }
+        if name == "coth" { return ("coth", M_OP) }
+        if name == "csc" { return ("csc", M_OP) }
+        if name == "cup" { return ("∪", M_BIN) }
+    }
+    if first == 'd' {
+        if name == "dagger" { return ("†", M_BIN) }
+        if name == "dashv" { return ("⊣", M_REL) }
+        if name == "ddagger" { return ("‡", M_BIN) }
+        if name == "ddots" { return ("⋱", M_INNER) }
+        if name == "deg" { return ("deg", M_OP) }
+        if name == "delta" { return ("δ", M_ORD) }
+        if name == "det" { return ("det", M_OP) }
+        if name == "diamond" { return ("⋄", M_BIN) }
+        if name == "diamondsuit" { return ("♢", M_ORD) }
+        if name == "dim" { return ("dim", M_OP) }
+        if name == "div" { return ("÷", M_BIN) }
+        if name == "dots" { return ("…", M_INNER) }
+        if name == "downarrow" { return ("↓", M_REL) }
+        if name == "downdownarrows" { return ("⇊", M_REL) }
+    }
+    if first == 'e' {
+        if name == "ell" { return ("ℓ", M_ORD) }
+        if name == "emptyset" { return ("∅", M_ORD) }
+        if name == "epsilon" { return ("ϵ", M_ORD) }
+        if name == "equiv" { return ("≡", M_REL) }
+        if name == "eta" { return ("η", M_ORD) }
+        if name == "exists" { return ("∃", M_ORD) }
+        if name == "exp" { return ("exp", M_OP) }
+    }
+    if first == 'f' {
+        if name == "forall" { return ("∀", M_ORD) }
+    }
+    if first == 'g' {
+        if name == "gamma" { return ("γ", M_ORD) }
+        if name == "gcd" { return ("gcd", M_OP) }
+        if name == "ge" { return ("≥", M_REL) }
+        if name == "geq" { return ("≥", M_REL) }
+        if name == "geqq" { return ("≧", M_REL) }
+        if name == "geqslant" { return ("⩾", M_REL) }
+        if name == "gets" { return ("←", M_REL) }
+        if name == "gg" { return ("≫", M_REL) }
+        if name == "gtrless" { return ("≷", M_REL) }
+        if name == "gtrsim" { return ("≳", M_REL) }
+    }
+    if first == 'h' {
+        if name == "hbar" { return ("ℏ", M_ORD) }
+        if name == "heartsuit" { return ("♡", M_ORD) }
+        if name == "hom" { return ("hom", M_OP) }
+        if name == "hslash" { return ("ℏ", M_ORD) }
+    }
+    if first == 'i' {
+        if name == "iff" { return ("⇔", M_REL) }
+        if name == "iiint" { return ("∭", M_OP) }
+        if name == "iint" { return ("∬", M_OP) }
+        if name == "imath" { return ("ı", M_ORD) }
+        if name == "implies" { return ("⇒", M_REL) }
+        if name == "in" { return ("∈", M_REL) }
+        if name == "inf" { return ("inf", M_OP) }
+        if name == "infty" { return ("∞", M_ORD) }
+        if name == "injlim" { return ("inj lim", M_OP) }
+        if name == "int" { return ("∫", M_OP) }
+        if name == "iota" { return ("ι", M_ORD) }
+    }
+    if first == 'j' {
+        if name == "jmath" { return ("ȷ", M_ORD) }
+    }
+    if first == 'k' {
+        if name == "kappa" { return ("κ", M_ORD) }
+        if name == "ker" { return ("ker", M_OP) }
+    }
+    if first == 'l' {
+        if name == "lVert" { return ("‖", M_OPEN) }
+        if name == "lambda" { return ("λ", M_ORD) }
+        if name == "land" { return ("∧", M_BIN) }
+        if name == "langle" { return ("⟨", M_OPEN) }
+        if name == "lbrace" { return ("{", M_OPEN) }
+        if name == "lceil" { return ("⌈", M_OPEN) }
+        if name == "ldots" { return ("…", M_INNER) }
+        if name == "le" { return ("≤", M_REL) }
+        if name == "leadsto" { return ("⇝", M_REL) }
+        if name == "leftarrow" { return ("←", M_REL) }
+        if name == "leftarrowtail" { return ("↢", M_REL) }
+        if name == "leftharpoondown" { return ("↽", M_REL) }
+        if name == "leftharpoonup" { return ("↼", M_REL) }
+        if name == "leftleftarrows" { return ("⇇", M_REL) }
+        if name == "leftrightarrow" { return ("↔", M_REL) }
+        if name == "leftrightarrows" { return ("⇆", M_REL) }
+        if name == "leftrightharpoons" { return ("⇋", M_REL) }
+        if name == "leq" { return ("≤", M_REL) }
+        if name == "leqq" { return ("≦", M_REL) }
+        if name == "leqslant" { return ("⩽", M_REL) }
+        if name == "lessgtr" { return ("≶", M_REL) }
+        if name == "lesssim" { return ("≲", M_REL) }
+        if name == "lfloor" { return ("⌊", M_OPEN) }
+        if name == "lg" { return ("lg", M_OP) }
+        if name == "lim" { return ("lim", M_OP) }
+        if name == "liminf" { return ("lim inf", M_OP) }
+        if name == "limsup" { return ("lim sup", M_OP) }
+        if name == "ll" { return ("≪", M_REL) }
+        if name == "ln" { return ("ln", M_OP) }
+        if name == "lnot" { return ("¬", M_ORD) }
+        if name == "log" { return ("log", M_OP) }
+        if name == "lor" { return ("∨", M_BIN) }
+        if name == "lozenge" { return ("◇", M_ORD) }
+        if name == "lvert" { return ("|", M_OPEN) }
+    }
+    if first == 'm' {
+        if name == "mapsto" { return ("↦", M_REL) }
+        if name == "max" { return ("max", M_OP) }
+        if name == "measuredangle" { return ("∡", M_ORD) }
+        if name == "mid" { return ("|", M_REL) }
+        if name == "min" { return ("min", M_OP) }
+        if name == "models" { return ("⊨", M_REL) }
+        if name == "mp" { return ("∓", M_BIN) }
+        if name == "mu" { return ("μ", M_ORD) }
+    }
+    if first == 'n' {
+        if name == "nabla" { return ("∇", M_ORD) }
+        if name == "ne" { return ("≠", M_REL) }
+        if name == "nearrow" { return ("↗", M_REL) }
+        if name == "neg" { return ("¬", M_ORD) }
+        if name == "neq" { return ("≠", M_REL) }
+        if name == "nexists" { return ("∄", M_ORD) }
+        if name == "ni" { return ("∋", M_REL) }
+        if name == "notin" { return ("∉", M_REL) }
+        if name == "nu" { return ("ν", M_ORD) }
+        if name == "nwarrow" { return ("↖", M_REL) }
+    }
+    if first == 'o' {
+        if name == "odot" { return ("⊙", M_BIN) }
+        if name == "oint" { return ("∮", M_OP) }
+        if name == "omega" { return ("ω", M_ORD) }
+        if name == "ominus" { return ("⊖", M_BIN) }
+        if name == "oplus" { return ("⊕", M_BIN) }
+        if name == "oslash" { return ("⊘", M_BIN) }
+        if name == "otimes" { return ("⊗", M_BIN) }
+        if name == "owns" { return ("∋", M_REL) }
+    }
+    if first == 'p' {
+        if name == "parallel" { return ("∥", M_REL) }
+        if name == "partial" { return ("∂", M_ORD) }
+        if name == "perp" { return ("⊥", M_REL) }
+        if name == "phi" { return ("ϕ", M_ORD) }
+        if name == "pi" { return ("π", M_ORD) }
+        if name == "pm" { return ("±", M_BIN) }
+        if name == "prec" { return ("≺", M_REL) }
+        if name == "preceq" { return ("≼", M_REL) }
+        if name == "precsim" { return ("≾", M_REL) }
+        if name == "prime" { return ("′", M_ORD) }
+        if name == "prod" { return ("∏", M_OP) }
+        if name == "projlim" { return ("proj lim", M_OP) }
+        if name == "propto" { return ("∝", M_REL) }
+        if name == "psi" { return ("ψ", M_ORD) }
+    }
+    if first == 'r' {
+        if name == "rVert" { return ("‖", M_CLOSE) }
+        if name == "rangle" { return ("⟩", M_CLOSE) }
+        if name == "rbrace" { return ("}", M_CLOSE) }
+        if name == "rceil" { return ("⌉", M_CLOSE) }
+        if name == "rfloor" { return ("⌋", M_CLOSE) }
+        if name == "rho" { return ("ρ", M_ORD) }
+        if name == "rightarrow" { return ("→", M_REL) }
+        if name == "rightarrowtail" { return ("↣", M_REL) }
+        if name == "rightharpoondown" { return ("⇁", M_REL) }
+        if name == "rightharpoonup" { return ("⇀", M_REL) }
+        if name == "rightleftarrows" { return ("⇄", M_REL) }
+        if name == "rightleftharpoons" { return ("⇌", M_REL) }
+        if name == "rightrightarrows" { return ("⇉", M_REL) }
+        if name == "rightsquigarrow" { return ("⇝", M_REL) }
+        if name == "rvert" { return ("|", M_CLOSE) }
+    }
+    if first == 's' {
+        if name == "searrow" { return ("↘", M_REL) }
+        if name == "sec" { return ("sec", M_OP) }
+        if name == "setminus" { return ("∖", M_BIN) }
+        if name == "sigma" { return ("σ", M_ORD) }
+        if name == "sim" { return ("∼", M_REL) }
+        if name == "simeq" { return ("≃", M_REL) }
+        if name == "sin" { return ("sin", M_OP) }
+        if name == "sinh" { return ("sinh", M_OP) }
+        if name == "smallsetminus" { return ("∖", M_BIN) }
+        if name == "spadesuit" { return ("♠", M_ORD) }
+        if name == "sphericalangle" { return ("∢", M_ORD) }
+        if name == "sqcap" { return ("⊓", M_BIN) }
+        if name == "sqcup" { return ("⊔", M_BIN) }
+        if name == "sqsubset" { return ("⊏", M_REL) }
+        if name == "sqsubseteq" { return ("⊑", M_REL) }
+        if name == "sqsupset" { return ("⊐", M_REL) }
+        if name == "sqsupseteq" { return ("⊒", M_REL) }
+        if name == "square" { return ("□", M_ORD) }
+        if name == "star" { return ("⋆", M_BIN) }
+        if name == "subset" { return ("⊂", M_REL) }
+        if name == "subseteq" { return ("⊆", M_REL) }
+        if name == "succ" { return ("≻", M_REL) }
+        if name == "succeq" { return ("≽", M_REL) }
+        if name == "succsim" { return ("≿", M_REL) }
+        if name == "sum" { return ("∑", M_OP) }
+        if name == "sup" { return ("sup", M_OP) }
+        if name == "supset" { return ("⊃", M_REL) }
+        if name == "supseteq" { return ("⊇", M_REL) }
+        if name == "swarrow" { return ("↙", M_REL) }
+    }
+    if first == 't' {
+        if name == "tan" { return ("tan", M_OP) }
+        if name == "tanh" { return ("tanh", M_OP) }
+        if name == "tau" { return ("τ", M_ORD) }
+        if name == "therefore" { return ("∴", M_REL) }
+        if name == "theta" { return ("θ", M_ORD) }
+        if name == "times" { return ("×", M_BIN) }
+        if name == "to" { return ("→", M_REL) }
+        if name == "top" { return ("⊤", M_ORD) }
+        if name == "triangle" { return ("△", M_ORD) }
+        if name == "triangleleft" { return ("◁", M_BIN) }
+        if name == "triangleq" { return ("≜", M_REL) }
+        if name == "triangleright" { return ("▷", M_BIN) }
+        if name == "twoheadleftarrow" { return ("↞", M_REL) }
+        if name == "twoheadrightarrow" { return ("↠", M_REL) }
+    }
+    if first == 'u' {
+        if name == "uparrow" { return ("↑", M_REL) }
+        if name == "updownarrow" { return ("↕", M_REL) }
+        if name == "uplus" { return ("⊎", M_BIN) }
+        if name == "upsilon" { return ("υ", M_ORD) }
+        if name == "upuparrows" { return ("⇈", M_REL) }
+    }
+    if first == 'v' {
+        if name == "vDash" { return ("⊨", M_REL) }
+        if name == "varepsilon" { return ("ε", M_ORD) }
+        if name == "varnothing" { return ("∅", M_ORD) }
+        if name == "varphi" { return ("φ", M_ORD) }
+        if name == "varpi" { return ("ϖ", M_ORD) }
+        if name == "varrho" { return ("ϱ", M_ORD) }
+        if name == "varsigma" { return ("ς", M_ORD) }
+        if name == "vartheta" { return ("ϑ", M_ORD) }
+        if name == "vdash" { return ("⊢", M_REL) }
+        if name == "vdots" { return ("⋮", M_ORD) }
+        if name == "vee" { return ("∨", M_BIN) }
+        if name == "vert" { return ("|", M_ORD) }
+    }
+    if first == 'w' {
+        if name == "wedge" { return ("∧", M_BIN) }
+        if name == "wp" { return ("℘", M_ORD) }
+        if name == "wr" { return ("≀", M_BIN) }
+    }
+    if first == 'x' {
+        if name == "xi" { return ("ξ", M_ORD) }
+    }
+    if first == 'y' {
+        if name == "yen" { return ("¥", M_ORD) }
+    }
+    if first == 'z' {
+        if name == "zeta" { return ("ζ", M_ORD) }
+    }
+    ("", M_ORD)
+}
+
+pub fn math_known_symbol(name: str) -> bool {
+    let (glyph, _) = math_symbol(name)
+    !glyph.is_empty()
+}

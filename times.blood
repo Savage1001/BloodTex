@@ -1,0 +1,96 @@
+namespace bloodtex
+
+// Printable ASCII advances (1/1000 em) measured from the four Times New Roman
+// faces. The PDF writer uses the font's actual hmtx table for each subset.
+
+priv const TIMES_ROMAN_ADVANCES: [u16; 95] = [
+    250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564,
+    250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667,
+    722, 611, 556, 722, 722, 333, 389, 722, 611, 889, 722, 722,
+    556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333,
+    278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500,
+    500, 278, 278, 500, 278, 778, 500, 500, 500, 500, 333, 389,
+    278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541,
+]
+
+priv const TIMES_BOLD_ADVANCES: [u16; 95] = [
+    250, 333, 555, 500, 500, 1000, 833, 278, 333, 333, 500, 570,
+    250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 500, 333, 333, 570, 570, 570, 500, 930, 722, 667, 722,
+    722, 667, 611, 778, 778, 389, 500, 778, 667, 944, 722, 778,
+    611, 778, 722, 556, 667, 722, 722, 1000, 722, 722, 667, 333,
+    278, 333, 581, 500, 333, 500, 556, 444, 556, 444, 333, 500,
+    556, 278, 333, 556, 278, 833, 556, 500, 556, 556, 444, 389,
+    333, 556, 500, 722, 500, 500, 444, 394, 220, 394, 520,
+]
+
+priv const TIMES_ITALIC_ADVANCES: [u16; 95] = [
+    250, 333, 420, 500, 500, 833, 778, 214, 333, 333, 500, 675,
+    250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 500, 333, 333, 675, 675, 675, 500, 920, 611, 611, 667,
+    722, 611, 611, 722, 722, 333, 444, 667, 556, 833, 667, 722,
+    611, 722, 611, 500, 556, 722, 611, 833, 611, 556, 556, 389,
+    278, 389, 422, 500, 333, 500, 500, 444, 500, 444, 278, 500,
+    500, 278, 278, 444, 278, 722, 500, 500, 500, 500, 389, 389,
+    278, 500, 444, 667, 444, 444, 389, 400, 275, 400, 541,
+]
+
+priv const TIMES_BOLDITALIC_ADVANCES: [u16; 95] = [
+    250, 389, 555, 500, 500, 833, 778, 278, 333, 333, 500, 570,
+    250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 500, 333, 333, 570, 570, 570, 500, 832, 667, 667, 667,
+    722, 667, 667, 722, 778, 389, 500, 667, 611, 889, 722, 722,
+    611, 722, 667, 556, 611, 722, 667, 889, 667, 611, 611, 333,
+    278, 333, 570, 500, 333, 500, 500, 444, 500, 444, 333, 500,
+    556, 278, 278, 500, 278, 778, 556, 500, 500, 500, 389, 389,
+    278, 556, 444, 667, 500, 444, 389, 348, 220, 348, 570,
+]
+
+pub fn times_advance(face: u64, cp: u64) -> u64 {
+    if cp < 32 || cp > 126 { return 500 }
+    let i = cp - 32
+    if face == FONT_TIMES + FONT_BOLD { TIMES_BOLD_ADVANCES[i].to_u64() }
+    else if face == FONT_TIMES + FONT_ITALIC { TIMES_ITALIC_ADVANCES[i].to_u64() }
+    else if face == FONT_TIMES + FONT_BOLD_ITALIC { TIMES_BOLDITALIC_ADVANCES[i].to_u64() }
+    else { TIMES_ROMAN_ADVANCES[i].to_u64() }
+}
+
+pub fn times_text_style(style: u64) -> u64 {
+    if style <= FONT_BOLD_ITALIC { FONT_TIMES + style }
+    else if style == FONT_SCRIPT || style == FONT_SMALLCAPS { FONT_TIMES }
+    else if style == FONT_SLANTED { FONT_TIMES + FONT_ITALIC }
+    else { style }
+}
+
+// Standard LaTeX size steps are measured in TeX points. Convert to
+// hundredths of a PDF point when choosing the PDF font and its advances.
+pub fn text_size_x100(size: u64) -> u64 {
+    text_scaled_size_x100(size, FONT_SCALE_ONE)
+}
+
+// Keep font factors at millionth precision through the TeX point to bp
+// conversion. Round only once for both layout and the PDF Tf operand.
+pub const FONT_SCALE_ONE: u64 = 1000000
+
+priv fn text_optical_size_x100(size: u64) -> u64 {
+    if size == 11 { 1095 } else if size == 14 { 1440 }
+        else if size == 17 { 1728 } else if size == 21 { 2074 }
+        else if size == 25 { 2488 } else { size * 100 }
+}
+
+// Preserve TeX point sizes for embedded text through the PDF Tf operand.
+// Splitting the product keeps the intermediate below 64 bits at large scales.
+priv fn text_scaled_size_x10000(size: u64, scale: u64) -> u64 {
+    let tex = text_optical_size_x100(size)
+    let den = 7227 * FONT_SCALE_ONE
+    let value = tex * 720000
+    (value / den) * scale + ((value % den) * scale + den / 2) / den
+}
+
+pub fn text_scaled_size_x100(size: u64, scale: u64) -> u64 {
+    let tex = text_optical_size_x100(size)
+    if scale == FONT_SCALE_ONE { return (tex * 7200 + 3613) / 7227 }
+    let den = 7227 * FONT_SCALE_ONE
+    (tex * 7200 * scale + den / 2) / den
+}

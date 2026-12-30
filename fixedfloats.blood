@@ -1,0 +1,182 @@
+namespace bloodtex
+
+// A [H] float is a vertical box inserted directly at the source position.
+// Preserve its depth and the glue on either side to hundredths of a PDF
+// point, even though the main cursor currently moves by whole points.
+@derive(Copy)
+priv struct FixedFloat {
+    row_depth: u64 = 0,
+    forced: bool = false,
+    enabled: bool = false,
+    after_heading: bool = false,
+    top: u64 = 0,
+    bottom: u64 = 0,
+    row_bottom: u64 = 0,
+    end_y: u64 = 0,
+}
+
+// Default in-text separation is 12 TeX pt, or 14 in the 12pt classes.
+priv fn fixed_intextsep(base: u64) -> u64 {
+    if base == 12 { 1395 } else { 1196 }
+}
+
+// Computer Modern's common Roman and bold text descenders have depth
+// 7/36 em. For selected TrueType faces use each glyph's outline instead.
+priv fn fixed_text_extent(fonts: FontMetrics, line: PositionedLine, above: bool) -> u64 {
+    let slot = font_slot(line.font_id)
+    let source = if slot < fonts.runs.len() { fonts.runs[slot].source } else { slot }
+    let custom = source < fonts.faces.len() && !fonts.faces[source].ink.is_empty()
+    let scale = if !custom { FONT_SCALE_ONE } else if slot < fonts.runs.len() { fonts.runs[slot].scale }
+        else { fonts.faces[source].scale }
+    let size = text_scaled_size_x100(line.font_size, scale)
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < line.text.len() {
+        let d = uni_decode_at(line.text, i)
+        if d.byte_len == 0 { break }
+        let cp = d.codepoint
+        let amount: u64 = 0
+        if custom {
+            let pos = font_code_index(fonts.faces[source], cp)
+            if pos < fonts.faces[source].ink.len() {
+                let ink = fonts.faces[source].ink[pos]
+                amount = if above { ink.ascent } else { ink.descent }
+            }
+        } else if above {
+            amount = if cp >= 'A' && cp <= 'Z' { 683333 } else if cp == 'b' || cp == 'd'
+                || cp == 'f' || cp == 'h' || cp == 'k' || cp == 'l' { 694444 } else { 430556 }
+        } else if cp == '(' || cp == ')' || cp == '/' || cp == '[' || cp == ']' {
+            amount = 250000
+        } else if cp == 'g' || cp == 'j' || cp == 'p' || cp == 'q' || cp == 'y' || cp == 'Q'
+            || cp == ',' || cp == ';' || cp == '#' || cp == '<' || cp == '>' {
+            amount = 194444
+        } else if cp == '$' || cp == '%' { amount = 55556 }
+        if amount > depth { depth = amount }
+        i += d.byte_len
+    }
+    (depth * size + FONT_SCALE_ONE / 2) / FONT_SCALE_ONE
+}
+
+priv fn fixed_line_bottom(fonts: FontMetrics, lines: Vec<PositionedLine>, start: u64) -> u64 {
+    if start >= lines.len() { return 0 }
+    let last = lines[lines.len() - 1]
+    let top = last.y * 100 + last.y_fraction
+    let bottom = top
+    let i = lines.len()
+    while i > start {
+        i -= 1
+        if lines[i].page != last.page || lines[i].y > last.y + 1 { break }
+        let y = lines[i].y * 100 + lines[i].y_fraction
+        let edge = stretch_subtract(y, fixed_text_extent(fonts, lines[i], false))
+        if edge < bottom { bottom = edge }
+    }
+    bottom
+}
+
+priv fn fixed_before(c: Cursor, lines: Vec<PositionedLine>, heading_lines: u64, rank: u64) -> FixedFloat {
+    let item = FixedFloat { enabled: true }
+    if c.y >= c.top_y { item.top = c.top_y * 100; return item }
+    let gap = fixed_intextsep(c.frame.base_size)
+    let bottom = c.y * 100
+    if c.fixed_bottom != 0 && c.float_end_y == c.y {
+        bottom = c.fixed_bottom
+        item.after_heading = c.fixed_after_heading
+    } else if !lines.is_empty() && c.last_line_end == lines.len()
+        && lines[lines.len() - 1].page == c.page && lines[lines.len() - 1].y < c.top_y
+        && (heading_lines == lines.len() || c.last_position == c.y || c.last_position == c.y + c.parskip) {
+        bottom = fixed_line_bottom(c.fonts, lines, 0)
+        if heading_lines == lines.len() && rank >= 2 && rank <= 4 {
+            bottom = stretch_subtract(bottom, layout_heading_space(c, rank, true))
+            item.after_heading = true
+        }
+    } else {
+        item.top = stretch_subtract(bottom, gap)
+        return item
+    }
+    // A tall box gets lineskip between the previous depth and its top.
+    item.top = stretch_subtract(bottom, gap + 100)
+    item
+}
+
+// Rebase ordinary captions on the measured row. Complex formulas and
+// changes of type size keep the inline builder's own line heights.
+priv fn fixed_caption(
+    mut item: FixedFloat, c: Cursor, mark: BoxMark, prior_y: u64,
+    mut lines: Vec<PositionedLine>, mut rules: Vec<PageRule>, mut links: Vec<PdfLink>,
+) {
+    let first = mark.line
+    if !item.enabled || first >= lines.len() || item.row_bottom == 0 || prior_y != item.end_y { return }
+    let height = c.frame.baseline_x100
+    let lead = height
+    if item.row_depth > 0 {
+        let ascent: u64 = 0
+        for n in first..lines.len() {
+            if lines[n].y != lines[first].y { break }
+            ascent = std.num.max(ascent, fixed_text_extent(c.fonts, lines[n], true))
+        }
+        lead = if height >= item.row_depth + ascent { height - item.row_depth } else { 100 + ascent }
+    }
+    // Standard classes have 10 TeX pt of abovecaptionskip.
+    let origin = stretch_subtract(item.row_bottom, 996 + lead)
+    let old = lines[first].y
+    let baseline = origin
+    let previous = old
+    for n in first..lines.len() {
+        let y = lines[n].y
+        if lines[n].math_atom || lines[n].font_size != c.frame.base_size { return }
+        if y != previous && (y >= previous || previous - y < 6) { return }
+        previous = y
+    }
+    let rule = mark.rule
+    let link = mark.link
+    previous = 0
+    for n in first..lines.len() {
+        if lines[n].y != previous {
+            if n > first { baseline = stretch_subtract(baseline, height) }
+            previous = lines[n].y
+            // Inline rules and annotations start two PDF points below
+            // the text and are appended in the same order as the lines.
+            let y = stretch_subtract(previous * 100, 200)
+            while rule < rules.len() && rules[rule].y_x100 == y {
+                rules[rule].y_x100 = stretch_subtract(baseline, 200)
+                rule += 1
+            }
+            while link < links.len() && links[link].y_x100 == y {
+                links[link].y_x100 = stretch_subtract(baseline, 200)
+                link += 1
+            }
+        }
+        lines[n].y = baseline / 100
+        lines[n].y_fraction = baseline % 100
+    }
+    item.bottom = fixed_line_bottom(c.fonts, lines, first)
+    item.row_bottom = 0
+    item.end_y = c.y
+}
+
+priv fn fixed_row(mut item: FixedFloat, y: u64, bottom: u64, depth: u64, forced: bool) {
+    if !item.enabled { return }
+    item.forced = forced
+    item.row_depth = depth
+    item.row_bottom = bottom
+    item.bottom = bottom
+    item.end_y = y
+}
+
+priv fn fixed_row_top(f: FixedFloat, y: u64) -> u64 {
+    if !f.enabled || f.row_bottom == 0 || f.end_y < y { return y * 100 }
+    let distance = (f.end_y - y) * 100 + if f.forced { 0 } else { 100 }
+    stretch_subtract(f.row_bottom, distance)
+}
+
+test "fixed figure rows use their exact bottom and a single lineskip" {
+    let f = FixedFloat { enabled: true }
+    fixed_row(mut f, 110, 11042, 0, false)
+    assert fixed_row_top(f, 110) == 10942
+    assert fixed_row_top(f, 104) == 10342
+    // The forced break already includes lineskip and its optional length.
+    fixed_row(mut f, 95, 9531, 0, true)
+    assert fixed_row_top(f, 95) == 9531
+    assert fixed_row_top(FixedFloat {}, 72) == 7200
+    assert fixed_intextsep(11) == 1196 && fixed_intextsep(12) == 1395
+}

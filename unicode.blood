@@ -251,8 +251,9 @@ pub fn uni_strip_bom_offset(src: [u8]) -> u64 {
 
 /// Return `s` without a leading UTF-8 BOM if present.
 pub fn uni_strip_bom(s: str) -> str {
-    if s.len() >= 3 && s.byte(0) == 0xEF && s.byte(1) == 0xBB && s.byte(2) == 0xBF {
-        s[3..s.len()].clone()
+    let off = uni_strip_bom_offset(std.bytes.of_str(s).view_of())
+    if off > 0 {
+        s[off..s.len()].clone()
     } else {
         s.clone()
     }
@@ -324,7 +325,7 @@ pub fn uni_scalar_count_range(s: str, start: u64, end: u64) -> u64 {
             }
             count += i - run_start
         } else {
-            let step = utf8_char_len_bytes(src, i, n)
+            let step = uni_utf8_len_bytes(src, i)
             if step == 0 { break }
             if i + step > hi {
                 count += 1
@@ -942,7 +943,448 @@ pub fn uni_resolve_accent(accent_cmd: str, base_cp: u64) -> u64 {
         if base_cp == 0x55 { return 0x0170 }
         return 0
     }
+    if accent_cmd == "\\d" {
+        if base_cp == 0x61 { return 0x1EA1 }
+        if base_cp == 0x41 { return 0x1EA0 }
+        if base_cp == 0x62 { return 0x1E05 }
+        if base_cp == 0x42 { return 0x1E04 }
+        if base_cp == 0x64 { return 0x1E0D }
+        if base_cp == 0x44 { return 0x1E0C }
+        if base_cp == 0x65 { return 0x1EB9 }
+        if base_cp == 0x45 { return 0x1EB8 }
+        if base_cp == 0x68 { return 0x1E25 }
+        if base_cp == 0x48 { return 0x1E24 }
+        if base_cp == 0x69 || base_cp == 0x0131 { return 0x1ECB }
+        if base_cp == 0x49 { return 0x1ECA }
+        if base_cp == 0x6B { return 0x1E33 }
+        if base_cp == 0x4B { return 0x1E32 }
+        if base_cp == 0x6C { return 0x1E37 }
+        if base_cp == 0x4C { return 0x1E36 }
+        if base_cp == 0x6D { return 0x1E43 }
+        if base_cp == 0x4D { return 0x1E42 }
+        if base_cp == 0x6E { return 0x1E47 }
+        if base_cp == 0x4E { return 0x1E46 }
+        if base_cp == 0x6F { return 0x1ECD }
+        if base_cp == 0x4F { return 0x1ECC }
+        if base_cp == 0x72 { return 0x1E5B }
+        if base_cp == 0x52 { return 0x1E5A }
+        if base_cp == 0x73 { return 0x1E63 }
+        if base_cp == 0x53 { return 0x1E62 }
+        if base_cp == 0x74 { return 0x1E6D }
+        if base_cp == 0x54 { return 0x1E6C }
+        if base_cp == 0x75 { return 0x1EE5 }
+        if base_cp == 0x55 { return 0x1EE4 }
+        if base_cp == 0x76 { return 0x1E7F }
+        if base_cp == 0x56 { return 0x1E7E }
+        if base_cp == 0x77 { return 0x1E89 }
+        if base_cp == 0x57 { return 0x1E88 }
+        if base_cp == 0x79 { return 0x1EF5 }
+        if base_cp == 0x59 { return 0x1EF4 }
+        if base_cp == 0x7A { return 0x1E93 }
+        if base_cp == 0x5A { return 0x1E92 }
+        return 0
+    }
+    if accent_cmd == "\\b" {
+        if base_cp == 0x62 { return 0x1E07 }
+        if base_cp == 0x42 { return 0x1E06 }
+        if base_cp == 0x64 { return 0x1E0F }
+        if base_cp == 0x44 { return 0x1E0E }
+        if base_cp == 0x6B { return 0x1E35 }
+        if base_cp == 0x4B { return 0x1E34 }
+        if base_cp == 0x6C { return 0x1E3B }
+        if base_cp == 0x4C { return 0x1E3A }
+        if base_cp == 0x6E { return 0x1E49 }
+        if base_cp == 0x4E { return 0x1E48 }
+        if base_cp == 0x72 { return 0x1E5F }
+        if base_cp == 0x52 { return 0x1E5E }
+        if base_cp == 0x74 { return 0x1E6F }
+        if base_cp == 0x54 { return 0x1E6E }
+        if base_cp == 0x7A { return 0x1E95 }
+        if base_cp == 0x5A { return 0x1E94 }
+        return 0
+    }
     0
+}
+
+/// Return the combining diacritical mark code point for a classic LaTeX accent macro (or 0 if unknown).
+/// Useful as a fallback for `\t` (tie-after) or base letters without a precomposed Unicode scalar.
+pub fn uni_accent_combining(accent_cmd: str) -> u64 {
+    if accent_cmd == "\\'" { return 0x0301 }
+    if accent_cmd == "\\`" { return 0x0300 }
+    if accent_cmd == "\\^" { return 0x0302 }
+    if accent_cmd == "\\\"" { return 0x0308 }
+    if accent_cmd == "\\~" { return 0x0303 }
+    if accent_cmd == "\\=" { return 0x0304 }
+    if accent_cmd == "\\." { return 0x0307 }
+    if accent_cmd == "\\u" { return 0x0306 }
+    if accent_cmd == "\\v" { return 0x030C }
+    if accent_cmd == "\\H" { return 0x030B }
+    if accent_cmd == "\\c" { return 0x0327 }
+    if accent_cmd == "\\d" { return 0x0323 }
+    if accent_cmd == "\\b" { return 0x0331 }
+    if accent_cmd == "\\r" { return 0x030A }
+    if accent_cmd == "\\t" { return 0x0361 }
+    0
+}
+
+/// Return true when `cp` is an Arabic transparent combining mark (harakat/tashkeel/quranic annotation).
+priv fn uni_arabic_is_transparent(cp: u64) -> bool {
+    (cp >= 0x0610 && cp <= 0x061A)
+        || (cp >= 0x064B && cp <= 0x065F)
+        || cp == 0x0670
+        || (cp >= 0x06D6 && cp <= 0x06DC)
+        || (cp >= 0x06DF && cp <= 0x06E4)
+        || cp == 0x06E7
+        || cp == 0x06E8
+        || (cp >= 0x06EA && cp <= 0x06ED)
+}
+
+/// Arabic joining class: 0 = non-joining, 1 = right-joining only, 2 = dual-joining.
+/// Includes extended Persian/Urdu letters (0x0671..0x06D3) for context joining even though
+/// Arabic Presentation Forms-A are absent from the project font subset.
+priv fn uni_arabic_join_class(cp: u64) -> u64 {
+    if cp == 0x0621 || cp == 0x0674 { return 0 } // hamza / high hamza
+    if cp == 0x200C { return 0 } // ZWNJ breaks joining
+    if cp == 0x200D { return 2 } // ZWJ forces joining
+    // Standard Arabic right-joining letters.
+    if cp == 0x0622 || cp == 0x0623 || cp == 0x0624 || cp == 0x0625 || cp == 0x0627
+        || cp == 0x0629 || cp == 0x062F || cp == 0x0630 || cp == 0x0631 || cp == 0x0632
+        || cp == 0x0648 || cp == 0x0649 {
+        return 1
+    }
+    // Standard Arabic dual-joining letters + tatweel (0x0640).
+    if (cp >= 0x0626 && cp <= 0x062E) || (cp >= 0x0633 && cp <= 0x063A)
+        || (cp >= 0x0640 && cp <= 0x0647) || cp == 0x064A {
+        return 2
+    }
+    // Extended Arabic / Persian / Urdu right-joining letters (0x0671..0x06D3).
+    if (cp >= 0x0671 && cp <= 0x0673) || (cp >= 0x0675 && cp <= 0x0677)
+        || (cp >= 0x0688 && cp <= 0x0699) || cp == 0x06C0
+        || (cp >= 0x06C3 && cp <= 0x06CB) || cp == 0x06CD || cp == 0x06CF
+        || cp == 0x06D2 || cp == 0x06D3 {
+        return 1
+    }
+    // Extended Arabic / Persian / Urdu dual-joining letters (0x0678..0x06D1).
+    if (cp >= 0x0678 && cp <= 0x0687) || (cp >= 0x069A && cp <= 0x06BF)
+        || cp == 0x06C1 || cp == 0x06C2 || cp == 0x06CC || cp == 0x06CE
+        || cp == 0x06D0 || cp == 0x06D1 {
+        return 2
+    }
+    0
+}
+
+priv fn uni_arabic_prev_jc(cps: Vec<u64>, idx: u64) -> u64 {
+    let k = idx
+    while k > 0 {
+        k -= 1
+        let c = cps[k]
+        if uni_arabic_is_transparent(c) {
+            continue
+        }
+        return uni_arabic_join_class(c)
+    }
+    0
+}
+
+priv fn uni_arabic_next_jc(cps: Vec<u64>, idx: u64) -> u64 {
+    let n = cps.len()
+    let k = idx + 1
+    while k < n {
+        let c = cps[k]
+        if uni_arabic_is_transparent(c) {
+            k += 1
+            continue
+        }
+        return uni_arabic_join_class(c)
+    }
+    0
+}
+
+/// Return (isolated, final, initial, medial) Arabic Presentation Form code points (0 if absent).
+priv fn uni_arabic_forms(cp: u64) -> (u64, u64, u64, u64) {
+    if cp == 0x0621 { (0xFE80, 0, 0, 0) }
+    else if cp == 0x0622 { (0xFE81, 0xFE82, 0, 0) }
+    else if cp == 0x0623 { (0xFE83, 0xFE84, 0, 0) }
+    else if cp == 0x0624 { (0xFE85, 0xFE86, 0, 0) }
+    else if cp == 0x0625 { (0xFE87, 0xFE88, 0, 0) }
+    else if cp == 0x0626 { (0xFE89, 0xFE8A, 0xFE8B, 0xFE8C) }
+    else if cp == 0x0627 { (0xFE8D, 0xFE8E, 0, 0) }
+    else if cp == 0x0628 { (0xFE8F, 0xFE90, 0xFE91, 0xFE92) }
+    else if cp == 0x0629 { (0xFE93, 0xFE94, 0, 0) }
+    else if cp == 0x062A { (0xFE95, 0xFE96, 0xFE97, 0xFE98) }
+    else if cp == 0x062B { (0xFE99, 0xFE9A, 0xFE9B, 0xFE9C) }
+    else if cp == 0x062C { (0xFE9D, 0xFE9E, 0xFE9F, 0xFEA0) }
+    else if cp == 0x062D { (0xFEA1, 0xFEA2, 0xFEA3, 0xFEA4) }
+    else if cp == 0x062E { (0xFEA5, 0xFEA6, 0xFEA7, 0xFEA8) }
+    else if cp == 0x062F { (0xFEA9, 0xFEAA, 0, 0) }
+    else if cp == 0x0630 { (0xFEAB, 0xFEAC, 0, 0) }
+    else if cp == 0x0631 { (0xFEAD, 0xFEAE, 0, 0) }
+    else if cp == 0x0632 { (0xFEAF, 0xFEB0, 0, 0) }
+    else if cp == 0x0633 { (0xFEB1, 0xFEB2, 0xFEB3, 0xFEB4) }
+    else if cp == 0x0634 { (0xFEB5, 0xFEB6, 0xFEB7, 0xFEB8) }
+    else if cp == 0x0635 { (0xFEB9, 0xFEBA, 0xFEBB, 0xFEBC) }
+    else if cp == 0x0636 { (0xFEBD, 0xFEBE, 0xFEBF, 0xFEC0) }
+    else if cp == 0x0637 { (0xFEC1, 0xFEC2, 0xFEC3, 0xFEC4) }
+    else if cp == 0x0638 { (0xFEC5, 0xFEC6, 0xFEC7, 0xFEC8) }
+    else if cp == 0x0639 { (0xFEC9, 0xFECA, 0xFECB, 0xFECC) }
+    else if cp == 0x063A { (0xFECD, 0xFECE, 0xFECF, 0xFED0) }
+    else if cp == 0x0641 { (0xFED1, 0xFED2, 0xFED3, 0xFED4) }
+    else if cp == 0x0642 { (0xFED5, 0xFED6, 0xFED7, 0xFED8) }
+    else if cp == 0x0643 { (0xFED9, 0xFEDA, 0xFEDB, 0xFEDC) }
+    else if cp == 0x0644 { (0xFEDD, 0xFEDE, 0xFEDF, 0xFEE0) }
+    else if cp == 0x0645 { (0xFEE1, 0xFEE2, 0xFEE3, 0xFEE4) }
+    else if cp == 0x0646 { (0xFEE5, 0xFEE6, 0xFEE7, 0xFEE8) }
+    else if cp == 0x0647 { (0xFEE9, 0xFEEA, 0xFEEB, 0xFEEC) }
+    else if cp == 0x0648 { (0xFEED, 0xFEEE, 0, 0) }
+    else if cp == 0x0649 { (0xFEEF, 0xFEF0, 0, 0) }
+    else if cp == 0x064A { (0xFEF1, 0xFEF2, 0xFEF3, 0xFEF4) }
+    else { (0, 0, 0, 0) }
+}
+
+/// Shape Arabic code points into contextual Unicode Presentation Forms-B (0xFE80..0xFEFC,
+/// all present in the project font subset) including mandatory lam-alef ligatures.
+/// Transparent harakat/tashkeel do not break joining; ZWJ (U+200D) and ZWNJ (U+200C) control
+/// joining and are stripped when adjacent to Arabic so missing format glyphs are never emitted.
+/// Extended Persian/Urdu letters (0x0671..0x06D3) participate in joining context but stay as
+/// their base code points because Presentation Forms-A are absent from the project font subset.
+/// Non-Arabic code points pass through unchanged.
+pub fn uni_shape_arabic(cps: Vec<u64>) -> Vec<u64> {
+    let n = cps.len()
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        let cp = cps[i]
+        if cp == 0x200C || cp == 0x200D {
+            let prev_is_ar = i > 0 && uni_script_of(cps[i - 1]) == UNI_SCRIPT_ARABIC
+            let next_is_ar = i + 1 < n && uni_script_of(cps[i + 1]) == UNI_SCRIPT_ARABIC
+            if prev_is_ar || next_is_ar {
+                i += 1
+                continue
+            }
+            out.push(cp)
+            i += 1
+            continue
+        }
+        let (iso, fin, ini, med) = uni_arabic_forms(cp)
+        if iso == 0 {
+            out.push(cp)
+            i += 1
+            continue
+        }
+        let prev_joins = uni_arabic_prev_jc(cps, i) == 2
+        // Check mandatory lam-alef ligatures (looking past transparent harakat, blocked by ZWNJ).
+        if cp == 0x0644 {
+            let k = i + 1
+            while k < n && uni_arabic_is_transparent(cps[k]) {
+                k += 1
+            }
+            if k < n {
+                let nxt = cps[k]
+                let lig: u64 = 0
+                if nxt == 0x0622 { lig = if prev_joins { 0xFEF6 } else { 0xFEF5 } }
+                else if nxt == 0x0623 { lig = if prev_joins { 0xFEF8 } else { 0xFEF7 } }
+                else if nxt == 0x0625 { lig = if prev_joins { 0xFEFA } else { 0xFEF9 } }
+                else if nxt == 0x0627 { lig = if prev_joins { 0xFEFC } else { 0xFEFB } }
+                if lig != 0 {
+                    out.push(lig)
+                    // Preserve any intervening harakat after the ligature without dropping marks.
+                    let m = i + 1
+                    while m < k {
+                        out.push(cps[m])
+                        m += 1
+                    }
+                    i = k + 1
+                    continue
+                }
+            }
+        }
+        let jc = uni_arabic_join_class(cp)
+        let next_joins = uni_arabic_next_jc(cps, i) >= 1
+        if prev_joins && next_joins && jc == 2 && med != 0 {
+            out.push(med)
+        } else if prev_joins && fin != 0 {
+            out.push(fin)
+        } else if next_joins && jc == 2 && ini != 0 {
+            out.push(ini)
+        } else {
+            out.push(iso)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn uni_is_deva_consonant(cp: u64) -> bool {
+    (cp >= 0x0915 && cp <= 0x0939) || (cp >= 0x0958 && cp <= 0x095F)
+}
+
+/// Shape Devanagari code points using pure Unicode visual reordering supported by the project
+/// font subset (no unmapped PUA/conjunct code points are emitted).
+/// Specifically, reorders the pre-base short-i vowel sign `ि` (U+093F) before its base consonant
+/// or halant-joined consonant cluster (`C + ् + C + ...`), while preserving all virama/nukta/matra
+/// marks intact. Non-Devanagari code points pass through unchanged.
+pub fn uni_shape_devanagari(cps: Vec<u64>) -> Vec<u64> {
+    let n = cps.len()
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        let cp = cps[i]
+        if uni_is_deva_consonant(cp) {
+            let start = i
+            let end = i + 1
+            // Include optional nukta (U+093C).
+            if end < n && cps[end] == 0x093C {
+                end += 1
+            }
+            // Extend through any halant-joined consonant cluster (C + U+094D [+ ZWJ/ZWNJ] + C [+ nukta]).
+            while end + 1 < n && cps[end] == 0x094D {
+                let next_c = end + 1
+                if next_c < n && (cps[next_c] == 0x200C || cps[next_c] == 0x200D) {
+                    if next_c + 1 < n && uni_is_deva_consonant(cps[next_c + 1]) {
+                        end = next_c + 2
+                        if end < n && cps[end] == 0x093C {
+                            end += 1
+                        }
+                        continue
+                    }
+                    break
+                }
+                if uni_is_deva_consonant(cps[next_c]) {
+                    end = next_c + 1
+                    if end < n && cps[end] == 0x093C {
+                        end += 1
+                    }
+                } else {
+                    break
+                }
+            }
+            // Reorder pre-base short-i matra (U+093F) before the consonant/cluster.
+            if end < n && cps[end] == 0x093F {
+                out.push(0x093F)
+                let k = start
+                while k < end {
+                    out.push(cps[k])
+                    k += 1
+                }
+                i = end + 1
+            } else {
+                let k = start
+                while k < end {
+                    out.push(cps[k])
+                    k += 1
+                }
+                i = end
+            }
+        } else {
+            out.push(cp)
+            i += 1
+        }
+    }
+    out
+}
+
+/// Apply all supported complex-script shaping passes (Arabic Presentation Forms-B and
+/// Devanagari pre-base `ि` reordering) in order.
+pub fn uni_shape_text(cps: Vec<u64>) -> Vec<u64> {
+    uni_shape_devanagari(uni_shape_arabic(cps))
+}
+
+/// Return the bidi-mirrored counterpart for paired ASCII/guillemet brackets, or `cp` unchanged.
+pub fn uni_bidi_mirror(cp: u64) -> u64 {
+    if cp == 0x0028 { return 0x0029 } // ( -> )
+    if cp == 0x0029 { return 0x0028 } // ) -> (
+    if cp == 0x005B { return 0x005D } // [ -> ]
+    if cp == 0x005D { return 0x005B } // ] -> [
+    if cp == 0x007B { return 0x007D } // { -> }
+    if cp == 0x007D { return 0x007B } // } -> {
+    if cp == 0x003C { return 0x003E } // < -> >
+    if cp == 0x003E { return 0x003C } // > -> <
+    if cp == 0x00AB { return 0x00BB } // « -> »
+    if cp == 0x00BB { return 0x00AB } // » -> «
+    if cp == 0x2039 { return 0x203A } // ‹ -> ›
+    if cp == 0x203A { return 0x2039 } // › -> ‹
+    cp
+}
+
+/// Return true when `cps[idx]` should remain inside an active RTL run.
+/// Strong RTL code points always continue the run. Neutral/common code points (such as spaces
+/// and punctuation) continue the run ONLY when another strong RTL character follows before any
+/// strong LTR character or end-of-line, preventing trailing spaces from being pulled ahead of
+/// adjacent LTR text (e.g., `مرحبا بالعالم Devanagari:`).
+pub fn uni_bidi_is_rtl_run_continue(cps: Vec<u64>, idx: u64) -> bool {
+    let n = cps.len()
+    if idx >= n {
+        return false
+    }
+    let dir = uni_bidi_dir(cps[idx])
+    if dir == UNI_DIR_RTL {
+        return true
+    }
+    if dir == UNI_DIR_LTR {
+        return false
+    }
+    let k = idx + 1
+    while k < n {
+        let d = uni_bidi_dir(cps[k])
+        if d == UNI_DIR_RTL {
+            return true
+        }
+        if d == UNI_DIR_LTR {
+            return false
+        }
+        k += 1
+    }
+    false
+}
+
+/// Map an Arabic Presentation Form code point back to its logical code point(s).
+/// Returns `(logical_cp, 0)` for single-letter forms, `(0x0644, alef_cp)` for lam-alef ligatures,
+/// or `(cp, 0)` for all other code points.
+pub fn uni_arabic_unshape(cp: u64) -> (u64, u64) {
+    if cp < 0xFE80 || cp > 0xFEFC {
+        return (cp, 0)
+    }
+    if cp == 0xFE80 { (0x0621, 0) }
+    else if cp == 0xFE81 || cp == 0xFE82 { (0x0622, 0) }
+    else if cp == 0xFE83 || cp == 0xFE84 { (0x0623, 0) }
+    else if cp == 0xFE85 || cp == 0xFE86 { (0x0624, 0) }
+    else if cp == 0xFE87 || cp == 0xFE88 { (0x0625, 0) }
+    else if cp >= 0xFE89 && cp <= 0xFE8C { (0x0626, 0) }
+    else if cp == 0xFE8D || cp == 0xFE8E { (0x0627, 0) }
+    else if cp >= 0xFE8F && cp <= 0xFE92 { (0x0628, 0) }
+    else if cp == 0xFE93 || cp == 0xFE94 { (0x0629, 0) }
+    else if cp >= 0xFE95 && cp <= 0xFE98 { (0x062A, 0) }
+    else if cp >= 0xFE99 && cp <= 0xFE9C { (0x062B, 0) }
+    else if cp >= 0xFE9D && cp <= 0xFEA0 { (0x062C, 0) }
+    else if cp >= 0xFEA1 && cp <= 0xFEA4 { (0x062D, 0) }
+    else if cp >= 0xFEA5 && cp <= 0xFEA8 { (0x062E, 0) }
+    else if cp == 0xFEA9 || cp == 0xFEAA { (0x062F, 0) }
+    else if cp == 0xFEAB || cp == 0xFEAC { (0x0630, 0) }
+    else if cp == 0xFEAD || cp == 0xFEAE { (0x0631, 0) }
+    else if cp == 0xFEAF || cp == 0xFEB0 { (0x0632, 0) }
+    else if cp >= 0xFEB1 && cp <= 0xFEB4 { (0x0633, 0) }
+    else if cp >= 0xFEB5 && cp <= 0xFEB8 { (0x0634, 0) }
+    else if cp >= 0xFEB9 && cp <= 0xFEBC { (0x0635, 0) }
+    else if cp >= 0xFEBD && cp <= 0xFEC0 { (0x0636, 0) }
+    else if cp >= 0xFEC1 && cp <= 0xFEC4 { (0x0637, 0) }
+    else if cp >= 0xFEC5 && cp <= 0xFEC8 { (0x0638, 0) }
+    else if cp >= 0xFEC9 && cp <= 0xFECC { (0x0639, 0) }
+    else if cp >= 0xFECD && cp <= 0xFED0 { (0x063A, 0) }
+    else if cp >= 0xFED1 && cp <= 0xFED4 { (0x0641, 0) }
+    else if cp >= 0xFED5 && cp <= 0xFED8 { (0x0642, 0) }
+    else if cp >= 0xFED9 && cp <= 0xFEDC { (0x0643, 0) }
+    else if cp >= 0xFEDD && cp <= 0xFEE0 { (0x0644, 0) }
+    else if cp >= 0xFEE1 && cp <= 0xFEE4 { (0x0645, 0) }
+    else if cp >= 0xFEE5 && cp <= 0xFEE8 { (0x0646, 0) }
+    else if cp >= 0xFEE9 && cp <= 0xFEEC { (0x0647, 0) }
+    else if cp == 0xFEED || cp == 0xFEEE { (0x0648, 0) }
+    else if cp == 0xFEEF || cp == 0xFEF0 { (0x0649, 0) }
+    else if cp >= 0xFEF1 && cp <= 0xFEF4 { (0x064A, 0) }
+    else if cp == 0xFEF5 || cp == 0xFEF6 { (0x0644, 0x0622) }
+    else if cp == 0xFEF7 || cp == 0xFEF8 { (0x0644, 0x0623) }
+    else if cp == 0xFEF9 || cp == 0xFEFA { (0x0644, 0x0625) }
+    else if cp == 0xFEFB || cp == 0xFEFC { (0x0644, 0x0627) }
+    else { (cp, 0) }
 }
 
 /// Resolve a classic LaTeX text symbol command (such as `\ss` or `\AA`) to UTF-8, or empty if unknown.
@@ -988,6 +1430,11 @@ pub fn uni_resolve_text_symbol(cmd: str) -> str {
         if cmd == "\\textellipsis" { return "…" }
         if cmd == "\\textendash" { return "–" }
         if cmd == "\\textemdash" { return "—" }
+        if cmd == "\\textquotesingle" { return "'" }
+        if cmd == "\\textasciigrave" { return "`" }
+        if cmd == "\\textquotedbl" { return "\"" }
+        if cmd == "\\textless" { return "<" }
+        if cmd == "\\textgreater" { return ">" }
         if cmd == "\\textquotedblleft" { return "“" }
         if cmd == "\\textquotedblright" { return "”" }
         if cmd == "\\textquoteleft" { return "‘" }
@@ -1143,4 +1590,127 @@ test "uni strip bom safe slice and line text return owned str" {
     assert kept[2] == ""
     assert kept[3] == "ok"
     assert kept[4] == "plain"
+}
+
+test "uni shapes and unshapes arabic including lam alef ligatures" {
+    let cps: Vec<u64> = [0x0645, 0x0631, 0x062D, 0x0628, 0x0627]
+    let shaped = uni_shape_arabic(cps)
+    assert shaped.len() == 5
+    // م initial, ر final, ح initial, ب medial, ا final
+    assert shaped[0] == 0xFEE3
+    assert shaped[1] == 0xFEAE
+    assert shaped[2] == 0xFEA3
+    assert shaped[3] == 0xFE92
+    assert shaped[4] == 0xFE8E
+    let (u0, v0) = uni_arabic_unshape(shaped[0])
+    assert u0 == 0x0645 && v0 == 0
+    let (u4, v4) = uni_arabic_unshape(shaped[4])
+    assert u4 == 0x0627 && v4 == 0
+
+    // Lam-alef ligature (isolated لا -> 0xFEFB -> (0x0644, 0x0627))
+    let la: Vec<u64> = [0x0644, 0x0627]
+    let shaped_la = uni_shape_arabic(la)
+    assert shaped_la.len() == 1 && shaped_la[0] == 0xFEFB
+    let (l1, l2) = uni_arabic_unshape(0xFEFB)
+    assert l1 == 0x0644 && l2 == 0x0627
+
+    // Harakat transparency: م + fatha + ر + ح + shadda + ب + ا keeps joining intact.
+    let har: Vec<u64> = [0x0645, 0x064E, 0x0631, 0x062D, 0x0651, 0x0628, 0x0627]
+    let shaped_har = uni_shape_arabic(har)
+    assert shaped_har.len() == 7
+    assert shaped_har[0] == 0xFEE3 && shaped_har[1] == 0x064E
+    assert shaped_har[2] == 0xFEAE && shaped_har[3] == 0xFEA3
+    assert shaped_har[4] == 0x0651 && shaped_har[5] == 0xFE92 && shaped_har[6] == 0xFE8E
+
+    // Lam + fatha + alef still forms ligature with fatha preserved after it.
+    let lfa: Vec<u64> = [0x0644, 0x064E, 0x0627]
+    let shaped_lfa = uni_shape_arabic(lfa)
+    assert shaped_lfa.len() == 2 && shaped_lfa[0] == 0xFEFB && shaped_lfa[1] == 0x064E
+
+    // ZWNJ breaks joining and is stripped; ZWJ forces joining and is stripped.
+    let zwnj: Vec<u64> = [0x0645, 0x200C, 0x062D]
+    let shaped_zwnj = uni_shape_arabic(zwnj)
+    assert shaped_zwnj.len() == 2 && shaped_zwnj[0] == 0xFEE1 && shaped_zwnj[1] == 0xFEA1
+
+    let zwj: Vec<u64> = [0x0645, 0x200D]
+    let shaped_zwj = uni_shape_arabic(zwj)
+    assert shaped_zwj.len() == 1 && shaped_zwj[0] == 0xFEE3
+}
+
+test "uni shapes devanagari pre-base short-i and provides bidi and accent helpers" {
+    // दुनिया: द + ु + न + ि + य + ा -> द + ु + ि + न + य + ा
+    let duniya: Vec<u64> = [0x0926, 0x0941, 0x0928, 0x093F, 0x092F, 0x093E]
+    let shaped = uni_shape_devanagari(duniya)
+    assert shaped.len() == 6
+    assert shaped[0] == 0x0926 && shaped[1] == 0x0941
+    assert shaped[2] == 0x093F && shaped[3] == 0x0928
+    assert shaped[4] == 0x092F && shaped[5] == 0x093E
+
+    // Cluster with halant before short-i: स + ् + थ + ि -> ि + स + ् + थ
+    let sthi: Vec<u64> = [0x0938, 0x094D, 0x0925, 0x093F]
+    let shaped_sthi = uni_shape_devanagari(sthi)
+    assert shaped_sthi.len() == 4
+    assert shaped_sthi[0] == 0x093F && shaped_sthi[1] == 0x0938
+    assert shaped_sthi[2] == 0x094D && shaped_sthi[3] == 0x0925
+
+    // नमस्ते keeps valid codepoints without dropping anything.
+    let namaste: Vec<u64> = [0x0928, 0x092E, 0x0938, 0x094D, 0x0924, 0x0947]
+    let shaped_nam = uni_shape_text(namaste)
+    assert shaped_nam.len() == 6
+    assert shaped_nam[0] == 0x0928 && shaped_nam[2] == 0x0938 && shaped_nam[3] == 0x094D
+
+    // Bidi mirror and RTL boundary detection.
+    assert uni_bidi_mirror(0x0028) == 0x0029
+    assert uni_bidi_mirror(0x005D) == 0x005B
+    assert uni_bidi_mirror(0x007B) == 0x007D
+    assert uni_bidi_mirror(0x003E) == 0x003C
+    assert uni_bidi_mirror(0x0041) == 0x0041
+
+    // Space between two Arabic words stays in RTL run; space before LTR 'D' ends it.
+    let mixed: Vec<u64> = [0x0645, 0x0020, 0x0628, 0x0020, 0x0044]
+    assert uni_bidi_is_rtl_run_continue(mixed, 1)
+    assert !uni_bidi_is_rtl_run_continue(mixed, 3)
+
+    // Extended accents \d, \b and combining fallback including \t.
+    assert uni_resolve_accent("\\~", 0x6E) == 0x00F1
+    assert uni_resolve_accent("\\~", 0x4E) == 0x00D1
+    assert uni_resolve_accent("\\d", 0x73) == 0x1E63
+    assert uni_resolve_accent("\\b", 0x7A) == 0x1E95
+    assert uni_accent_combining("\\t") == 0x0361
+    assert uni_accent_combining("\\d") == 0x0323
+}
+
+// Last byte in an EE 80 xx escape for a literal character in the text
+// stream. Keep the rendering, plain-text and bookmark paths identical.
+pub fn uni_literal_marker(last: u8) -> u8 {
+    if last == 0x80 { '%' } else if last == 0x81 { '$' }
+    else if last == 0x82 { '{' } else if last == 0x83 { '}' }
+    else if last == 0x84 { '\\' } else if last == 0x85 { '&' }
+    else if last == 0x86 { ' ' } else if last == 0x87 { '~' }
+    else if last == 0x88 { '#' } else if last == 0x89 { '-' }
+    else if last == 0x8A { 96 } else if last == 0x8B { 39 }
+    else { 0 }
+}
+
+// TeX punctuation in running text. With a named face XeTeX's tex-text
+// mapping also converts single quotes, double commas and guillemets.
+// The font pair collector calls the same mapping as the inline builder.
+priv fn uni_text_mapping(b: u8, next: u8, third: u8, named: bool) -> (u64, u64) {
+    if b == '-' && next == '-' {
+        if third == '-' { return (0x2014, 3) }
+        return (0x2013, 2)
+    }
+    if b == 96 && next == 96 { return (0x201c, 2) }
+    if b == 39 && next == 39 { return (0x201d, 2) }
+    if named {
+        if b == 96 { return (0x2018, 1) }
+        if b == 39 { return (0x2019, 1) }
+        if b == '"' { return (0x201d, 1) }
+        if b == '<' && next == '<' { return (0xab, 2) }
+        if b == '>' && next == '>' { return (0xbb, 2) }
+        if b == ',' && next == ',' { return (0x201e, 2) }
+        if b == '!' && next == 96 { return (0xa1, 2) }
+        if b == '?' && next == 96 { return (0xbf, 2) }
+    }
+    (0, 0)
 }

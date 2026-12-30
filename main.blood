@@ -1,5 +1,5 @@
 namespace bloodtex
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    run_cli(std.os.args())
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    provide { std.tasks.PoolTasks } { run_cli(std.os.args()) }
 }

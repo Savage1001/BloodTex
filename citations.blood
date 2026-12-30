@@ -1,0 +1,156 @@
+namespace bloodtex
+
+// Explicit \bibitem labels don't step the numerical bibliography counter.
+// Keep keys and their displayed labels together for both cites and .aux.
+pub struct CitationItem {
+    pub key: str,
+    pub label: str,
+}
+
+pub struct Citations {
+    pub items: Vec<CitationItem>,
+    pub cited: Vec<str>,
+    pub records: str,
+}
+
+pub fn citation_keys(raw: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let i: u64 = 0
+    let from: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw.byte(i) == ',' {
+            let key = cli_trim_reference(raw[from..i])
+            if !key.is_empty() { result.push(key) }
+            from = i + 1
+        }
+        i += 1
+    }
+    result
+}
+
+pub fn citation_lookup(items: Vec<CitationItem>, key: str) -> str {
+    let idx = citation_index(items, key)
+    if idx < items.len() { items[idx].label.clone() } else { "" }
+}
+
+priv fn citation_index(items: Vec<CitationItem>, key: str) -> u64 {
+    for i in 0..items.len() {
+        if items[i].key == key { return i }
+    }
+    items.len()
+}
+
+pub fn scan_citations(tex: str, envs: Vec<EnvMatch>) -> Citations {
+    let items: Vec<CitationItem> = []
+    let cited: Vec<str> = []
+    let out = std.bytes.Bytes.new()
+    if !tex.contains("\\cite") && !tex.contains("\\nocite") && !tex.contains("\\bibitem") {
+        return Citations { items, cited, records: "" }
+    }
+    let count: u64 = 0
+    let i: u64 = 0
+    let raw_index: u64 = 0
+    while i < tex.len() {
+        if tex.byte(i) == '%' {
+            while i < tex.len() && tex.byte(i) != '\n' && tex.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if tex.byte(i) != '\\' || i + 1 >= tex.len() {
+            i += 1
+            continue
+        }
+        if !cli_is_cmd_char(tex.byte(i + 1)) || (env_skip_raw(envs, mut raw_index, i) > i) {
+            i += 2
+            continue
+        }
+        i += 1
+        let from = i
+        while i < tex.len() && cli_is_cmd_char(tex.byte(i)) { i += 1 }
+        let cmd = tex[from..i]
+        if cmd == "verb" {
+            let (ok, _, end) = cli_read_verb(tex, i)
+            if ok { i = end }
+            continue
+        }
+        if cmd != "bibitem" && cmd != "cite" && cmd != "nocite" { continue }
+        let (has_opt, opt, a) = cli_read_opt_bracket(tex, i)
+        let (ok, raw, end) = cli_read_braced(tex, if has_opt { a } else { i })
+        if !ok { continue }
+        i = end
+        if cmd == "bibitem" {
+            let key = cli_trim_reference(raw)
+            if key.is_empty() { continue }
+            if !has_opt { count += 1 }
+            let label = if has_opt { cli_trim_reference(opt) } else { "$count" }
+            out.push_str("\\bibcite{")
+            out.push_str(key)
+            out.push_str("}{")
+            out.push_str(label)
+            out.push_str("}\n")
+            items.push(CitationItem { key, label })
+        } else {
+            let parts = citation_keys(raw)
+            for key in parts {
+                out.push_str("\\citation{")
+                out.push_str(key)
+                out.push_str("}\n")
+                cited.push(key.clone())
+            }
+        }
+    }
+    Citations { items, cited, records: out.into_str_lossy() }
+}
+
+pub fn citation_text(items: Vec<CitationItem>, raw_keys: str, note: str, linked: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let keys = citation_keys(raw_keys)
+    if keys.is_empty() { out.push_byte('?') }
+    for i in 0..keys.len() {
+        if i > 0 { out.push_str(", ") }
+        let idx = citation_index(items, keys[i])
+        if idx >= items.len() || items[idx].label.is_empty() {
+            out.push_byte('?')
+        } else if linked {
+            // Keep the punctuation and postnote outside the annotation.
+            out.push_str("\\bloodref{cite:")
+            out.push_u64(idx)
+            out.push_str("}{")
+            out.push_str(items[idx].label)
+            out.push_byte('}')
+        } else { out.push_str(items[idx].label) }
+    }
+    let trimmed = cli_trim_reference(note)
+    if !trimmed.is_empty() {
+        out.push_str(", ")
+        let i: u64 = 0
+        while i < trimmed.len() {
+            if trimmed.byte(i) == '\\' && i + 1 < trimmed.len() && trimmed.byte(i + 1) == '~' {
+                out.push_str("\\~")
+                i += 2
+                continue
+            }
+            out.push_byte(if trimmed.byte(i) == '~' { ' ' } else { trimmed.byte(i) })
+            i += 1
+        }
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+test "mixed bibliography labels only advance the counter for numbered items" {
+    let tex = r"\cite[pg.~7]{alpha,beta} \nocite{gamma} \bibitem[Kn86]{alpha} A \bibitem{beta} B \bibitem{gamma} C"
+    let data = scan_citations(tex, [])
+    assert data.items.len() == 3 && data.cited.len() == 3
+    assert data.records == "\\citation{alpha}\n\\citation{beta}\n\\citation{gamma}\n\\bibcite{alpha}{Kn86}\n\\bibcite{beta}{1}\n\\bibcite{gamma}{2}\n"
+    assert citation_text(data.items, "alpha, beta", "pg.~7", false) == "[Kn86, 1, pg. 7]"
+    assert citation_text(data.items, "beta,alpha,missing", "pg.~7", true) == r"[\bloodref{cite:1}{1}, \bloodref{cite:0}{Kn86}, ?, pg. 7]"
+    assert citation_text(data.items, "none, gamma", "", false) == "[?, 2]"
+}
+
+test "citation collection ignores comments and literal examples" {
+    let tex = "\\verb|\\cite{skip}| %\\cite{other}\n\\begin{verbatim}\n\\cite{ignore}\n\\end{verbatim}\n\\nocite{*}"
+    let data = scan_citations(tex, env_match(tex)?)
+    assert data.records == "\\citation{*}\n"
+}
+
