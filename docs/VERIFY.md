@@ -88,25 +88,21 @@ The runner records outcomes for the selected executable and test sources. Keep t
 
 ## LaTeX2e upstream-test harness
 
-[tests/verify_latex2e.py](../tests/verify_latex2e.py) discovers `.lvt` files in a complete `latex3/latex2e` checkout without modifying that checkout. Each case is staged in separate reference and BloodTex workspaces. A custom compatibility shim replaces `regression-test.tex` in the staged workspaces and is identified as a BloodTex modification. Disabled/broken/unused directories, non-standalone files and legacy `test2e` inputs are reported as skipped with explicit reasons.
+[tests/verify_latex2e.py](../tests/verify_latex2e.py) discovers `.lvt` files in a trusted, complete latex3/latex2e checkout. Each eligible case has two isolated workspaces. The reference engine uses the checkout's regression-test.tex and configuration. BloodTex uses [its compatibility shim](../tests/latex2e_shim.py) for the regression macros. The runner records source changes made to place the closing log marker. It leaves prior workspaces intact and records the workspace used by each run in results.json.
 
 ```powershell
 python tests/verify_latex2e.py --self-test
-python tests/verify_latex2e.py --upstream <path\to\latex2e> --bloodtex .\bloodtex.exe --reference pdflatex --output .\out\latex2e --jobs 8
+python tests/verify_latex2e.py --upstream <path\to\latex2e> --bloodtex .\bloodtex.exe --output .\out\latex2e --jobs 8
+python tests/verify_latex2e.py --upstream <path\to\latex2e> --upstream-format --format-cache .\out\format-cache --bloodtex .\bloodtex.exe --output .\out\matched --jobs 8
 ```
 
-The runner requires PyMuPDF and the selected reference engine. Use `--list` or `--dry-run` to inspect selection, `--case` / `--category` / `--limit` to filter, and `--passes` to override the automatic pass counts. Automatic counts follow the upstream defaults and config overrides: base 2, `latex-lab` 4 with per-directory overrides, and tools 3. It writes `results.json` and `results.md` under the output directory. Per-pass output goes directly to log files; timeouts terminate the whole process tree so a Windows TeX child process cannot leave the harness blocked on a pipe.
+Provide PyMuPDF and a local TeX distribution in the test environment. By default, the runner selects pdfLaTeX, LuaLaTeX or XeLaTeX according to category and availability. Use `--reference` for a specific installed engine. On systems with an older LaTeX kernel, `--upstream-format` unpacks the kernel and required bundles in a dedicated directory and builds matching reference formats from the checkout. This mode needs pdfTeX for unpacking and the raw engines for the selected cases. The format cache lives under the output directory unless `--format-cache` is supplied. Both modes disable shell escape and automatic MiKTeX package installation. Use a trusted checkout and cache. These controls do not sandbox arbitrary TeX code.
 
-Engine-specific directories can be rerun with the appropriate reference engine:
+Use `--list` or `--dry-run` to inspect selection, `--case`, `--category` and `--limit` to filter, and `--passes` to override automatic upstream pass counts. Output includes results.json, results.md, per-pass terminal logs and workspaces. Timeouts terminate the process tree. Disabled, broken, unused, non-standalone and legacy test2e cases have explicit skip reasons.
 
-```powershell
-python tests/verify_latex2e.py --upstream <path\to\latex2e> --reference lualatex --category testfiles-math-luatex --category testfiles-table-luatex --category testfiles-OR-luatex --output .\out\latex2e-luatex
-python tests/verify_latex2e.py --upstream <path\to\latex2e> --reference xelatex --category testfiles-TU --output .\out\latex2e-xelatex
-```
+A pass requires both engines to complete and the marked BloodTex log to match the engine-specific upstream `.tlg`, falling back to the generic expectation. Comparison normalizes paths, line numbers, wrapping and whitespace and respects omitted regions. Missing expectations or markers leave a case unscored. A reference process exiting with status 1 for an expected diagnostic such as `\show` is reported separately and accepted only with a matching complete transcript and no additional errors outside the markers. Whenever the reference writes a PDF, its page count and normalized text must also match. A reference job without a PDF is a log-only comparison.
 
-Each pass must exit successfully. When the reference produces a PDF, the harness compares page counts and normalized extracted text. When the reference produces no PDF, it compares BloodTex's marked test log with the upstream `.tlg` after removing the l3build header and honoring explicit `\OMIT` and `\TIMO` sections. Missing expectations or markers leave the case unscored. The custom shim implements a subset of the regression macros, so this runner measures compatibility with staged inputs.
-
-`bloodtex_compile_rate` and `full_parity_rate` use executed cases. `comparable_parity_rate` covers readable PDF pairs with non-empty text. Skips are reported separately. Failed, reference-failed, and unscored cases give the runner a nonzero exit status.
+`bloodtex_compile_rate` and `full_parity_rate` use executed cases. Skips, failed comparisons, reference failures and unscored cases are reported separately. Any failure or unscored case gives the runner a nonzero exit status. The shim implements only part of the regression harness and the PDF checks do not establish visual equivalence.
 
 ## Historical LaTeX2e baseline before log comparison
 
