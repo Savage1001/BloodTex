@@ -1,0 +1,375 @@
+namespace bloodtex
+
+// Registrations are token lists, separate from their printable, unexpanded
+// representation. Preserve insertion order both across labels and within one.
+pub struct TexHookChunk {
+    pub name: str,
+    pub label: str,
+    pub body: str,
+    pub display: str,
+    pub once: bool = false,
+}
+
+priv struct TexHookRule {
+    name: str,
+    left: str,
+    right: str,
+    relation: str,
+}
+
+pub struct TexHooks {
+    pub chunks: Vec<TexHookChunk> = [],
+    pub declared: Vec<str> = [],
+    pub reversed: Vec<str> = [],
+    pub disabled: Vec<str> = [],
+    pub consumed: Vec<str> = [],
+    pub defaults: Vec<str> = [],
+    pub label: str = "top-level",
+    pub debug: bool = false,
+    rules: Vec<TexHookRule> = [],
+}
+
+pub struct TexHookPlan {
+    pub labels: Vec<str> = [],
+    pub order: Vec<str> = [],
+    pub suppressed: Vec<str> = [],
+    pub rules: str = "",
+    pub error: str = "",
+    pub reversed: bool = false,
+    pub declared: bool = false,
+    pub disabled: bool = false,
+}
+
+pub fn tex_hook_generic(name: str) -> bool {
+    if name.starts_with("env/") {
+        return name.ends_with("/before") || name.ends_with("/begin")
+            || name.ends_with("/end") || name.ends_with("/after")
+    }
+    if name.starts_with("include/") && name.len() > 8 && name[8..name.len()].contains("/") {
+        return name.ends_with("/before") || name.ends_with("/after")
+            || name.ends_with("/end") || name.ends_with("/excluded")
+    }
+    if name.starts_with("cmd/") || name.starts_with("file/") || name.starts_with("class/")
+            || name.starts_with("package/") {
+        if name == "file/before" || name == "file/after" || name == "class/before"
+                || name == "class/after" || name == "package/before" || name == "package/after" { return false }
+        return name.ends_with("/before") || name.ends_with("/after")
+    }
+    false
+}
+
+priv fn tex_hook_builtin(name: str) -> bool {
+    let life = " begindocument/before begindocument begindocument/end enddocument enddocument/afterlastpage enddocument/afteraux enddocument/info enddocument/end "
+    let files = " file/before file/after include/before include/end include/after include/excluded package/before package/after class/before class/after "
+    let page = " shipout/before shipout/background shipout/foreground shipout/after shipout/firstpage shipout/lastpage para/before para/begin para/end para/after "
+    let misc = " selectfont rmfamily sffamily ttfamily normalfont expand@font@defaults env/document/begin env/document/end "
+    let token = " $name "
+    !name.is_empty() && !name.contains(" ") && (life.contains(token) || files.contains(token) || page.contains(token) || misc.contains(token))
+}
+
+pub fn tex_hook_usable(hooks: TexHooks, name: str) -> bool {
+    !hooks.disabled.contains(name) && (hooks.declared.contains(name) || tex_hook_builtin(name))
+}
+
+pub fn tex_hook_empty(hooks: TexHooks, name: str) -> bool {
+    for chunk in hooks.chunks {
+        if chunk.name == name && (!chunk.body.is_empty() || (!chunk.once && chunk.label != "top-level")) { return false }
+    }
+    true
+}
+
+pub fn tex_hook_declare(mut hooks: TexHooks, name: str, reverse: bool) {
+    if hooks.declared.contains(name) { return }
+    hooks.declared.push(name.clone())
+    if reverse { hooks.reversed.push(name.clone()) }
+}
+
+pub fn tex_hook_add(mut hooks: TexHooks, name: str, label: str, body: str, display: str, once: bool) {
+    if tex_hook_generic(name) && !hooks.declared.contains(name) {
+        tex_hook_declare(mut hooks, name, (name.starts_with("include/") && name.ends_with("/end"))
+            || name.ends_with("/after"))
+    }
+    for i in 0..hooks.chunks.len() {
+        let chunk = hooks.chunks[i]
+        if chunk.name != name || chunk.once != once || (!once && chunk.label != label) { continue }
+        // A control word at the end of one list cannot swallow the following list.
+        if chunk.display.ends_with(" ") && !chunk.body.ends_with(" ") { hooks.chunks[i].body.push(" ") }
+        hooks.chunks[i].body.push(body)
+        hooks.chunks[i].display.push(display)
+        return
+    }
+    hooks.chunks.push(TexHookChunk { name: name.clone(), label: label.clone(),
+        body: body.clone(), display: display.clone(), once })
+}
+
+pub fn tex_hook_remove(mut hooks: TexHooks, name: str, label: str, once: bool) -> bool {
+    let n: u64 = 0
+    let found = false
+    for i in 0..hooks.chunks.len() {
+        let chunk = hooks.chunks[i]
+        if chunk.name == name && chunk.once == once && (once || label == "*" || label == chunk.label) {
+            found = true
+            continue
+        }
+        if n != i {
+            let saved = TexHookChunk { name: chunk.name.clone(), label: chunk.label.clone(),
+                body: chunk.body.clone(), display: chunk.display.clone(), once: chunk.once }
+            hooks.chunks[n] = move saved
+        }
+        n += 1
+    }
+    hooks.chunks.truncate(n)
+    found
+}
+
+// Canonical label keys put the lexicographically greater label first. The
+// relation is oriented relative to that key, including asymmetric voids.
+priv fn tex_label_greater(a: str, b: str) -> bool {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() {
+        if a.byte(i) != b.byte(i) { return a.byte(i) > b.byte(i) }
+        i += 1
+    }
+    a.len() > b.len()
+}
+
+pub fn tex_hook_rule(mut hooks: TexHooks, name: str, a: str, kind: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() || a == b { return false }
+    let left_first = tex_label_greater(a, b)
+    let left = if left_first { a } else { b }
+    let right = if left_first { b } else { a }
+    let relation = if kind == "before" || kind == "<" { if left_first { "<" } else { ">" } }
+        else if kind == "after" || kind == ">" { if left_first { ">" } else { "<" } }
+        else if kind == "voids" { if left_first { "->" } else { "<-" } }
+        else if kind == "incompatible-warning" { "xW" }
+        else if kind == "incompatible-error" { "xE" }
+        else if kind == "unrelated" { "" } else { return false }
+    for i in 0..hooks.rules.len() {
+        let rule = hooks.rules[i]
+        if rule.name == name && rule.left == left && rule.right == right {
+            hooks.rules[i].relation = relation.clone()
+            return true
+        }
+    }
+    if !relation.is_empty() {
+        hooks.rules.push(TexHookRule { name: name.clone(), left: left.clone(), right: right.clone(), relation })
+    }
+    true
+}
+
+priv fn tex_rule_index(hooks: TexHooks, name: str, a: str, b: str) -> u64 {
+    let fallback = hooks.rules.len()
+    for i in 0..hooks.rules.len() {
+        let rule = hooks.rules[i]
+        if rule.relation.is_empty() { continue }
+        if (rule.left == a && rule.right == b) || (rule.left == b && rule.right == a) {
+            if rule.name == name { return i }
+            if rule.name == "??" { fallback = i }
+        }
+    }
+    fallback
+}
+
+priv fn tex_hook_list(labels: Vec<str>, prose: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..labels.len() {
+        if i > 0 {
+            if prose && i + 1 == labels.len() { out.push_str(" and ") }
+            else { out.push_str(", ") }
+        }
+        out.push_str(labels[i])
+    }
+    out.into_str_lossy()
+}
+
+priv struct TexHookNode {
+    incoming: u64 = 0,
+    outgoing: Vec<u64> = [],
+}
+
+pub fn tex_hook_reversed(hooks: TexHooks, name: str) -> bool {
+    hooks.reversed.contains(name) || name == "include/end" || name == "include/after"
+        || name == "file/after" || name == "class/after" || name == "package/after"
+        || name == "para/end" || name == "para/after"
+}
+
+pub fn tex_hook_plan(hooks: TexHooks, name: str, mut transcript: TexTranscript, update: bool, line: u64) -> TexHookPlan {
+    let reverse = tex_hook_reversed(hooks, name)
+    let plan = TexHookPlan { reversed: reverse, declared: tex_hook_usable(hooks, name), disabled: hooks.disabled.contains(name) }
+    let nodes: Vec<TexHookNode> = []
+    for chunk in hooks.chunks {
+        if chunk.name == name && !chunk.once && chunk.label != "top-level" {
+            plan.labels.push(chunk.label.clone())
+            nodes.push(TexHookNode {})
+        }
+    }
+    let debug = hooks.debug && update && plan.declared
+    if debug {
+        tex_log_line(mut transcript, "[lthooks] Update code for hook '$name' on input line $line:", true)
+    }
+    let n = plan.labels.len()
+    if !hooks.rules.is_empty() {
+        for i in 0..n {
+            for j in i + 1..n {
+                let k = tex_rule_index(hooks, name, plan.labels[i], plan.labels[j])
+                if k == hooks.rules.len() { continue }
+                let rule = hooks.rules[k]
+                let left = rule.left
+                let right = rule.right
+                let rel = rule.relation
+                let general = rule.name == "??"
+                let extra = if general { "default " } else { "" }
+                plan.rules.push(">     $left|$right with ${extra}relation $rel\n")
+                if rel == "xW" || rel == "xE" {
+                    let message = "Labels '$left' and '$right' are incompatible in hook '$name'."
+                    if update && plan.declared {
+                        if rel == "xW" {
+                            tex_log_line(mut transcript, "LaTeX hooks Warning: $message You may see errors later.", true)
+                        } else {
+                            plan.error = message.clone()
+                        }
+                    }
+                    if rel == "xE" { plan.suppressed.push(left.clone()); plan.suppressed.push(right.clone()) }
+                } else if rel == "->" || rel == "<-" {
+                    plan.suppressed.push(if rel == "->" { right.clone() } else { left.clone() })
+                } else {
+                    // A local rule states the final order. Default rules
+                    // follow the hook's reversal along with the code.
+                    let normal = (rel == "<") != (reverse && !general)
+                    let i_first = (left == plan.labels[i]) == normal
+                    let from = if i_first { i } else { j }
+                    let to = if i_first { j } else { i }
+                    nodes[from].outgoing.push(to)
+                    nodes[to].incoming += 1
+                }
+            }
+        }
+    }
+    if debug && n > 0 {
+        let names = tex_hook_list(plan.labels, true)
+        tex_log_line(mut transcript, "Code labels for sorting:\n $names\nData structure for label rules:", true)
+        for i in 0..n {
+            let dest = ""
+            for k in nodes[i].outgoing { dest.push(" ${plan.labels[k]}") }
+            tex_log_line(mut transcript, " ${plan.labels[i]} = ${nodes[i].incoming} -> $dest", true)
+        }
+    }
+    // FIFO topological sort. Newly unblocked labels go to the back of the
+    // queue so previously ready labels retain their original priority.
+    let queue: Vec<u64> = []
+    for i in 0..n { if nodes[i].incoming == 0 { queue.push(i) } }
+    let head: u64 = 0
+    while head < queue.len() {
+        let k = queue[head]
+        head += 1
+        if debug { tex_log_line(mut transcript, "[lthooks] Handled code for ${plan.labels[k]}", true) }
+        for j in nodes[k].outgoing {
+            nodes[j].incoming -= 1
+            if nodes[j].incoming == 0 { queue.push(j) }
+        }
+    }
+    if queue.len() != n && plan.declared { plan.error = "Cyclic ordering rules for hook '$name'" }
+    for i in 0..queue.len() {
+        let index = if reverse { queue.len() - 1 - i } else { i }
+        plan.order.push(plan.labels[queue[index]].clone())
+    }
+    plan
+}
+
+pub fn tex_hook_log(hooks: TexHooks, name: str, plan: TexHookPlan, mut transcript: TexTranscript, show: bool) {
+    let generic = if tex_hook_generic(name) { "generic " } else { "" }
+    tex_log_line(mut transcript, "-> The ${generic}hook '$name':", show)
+    if !plan.declared { tex_log_line(mut transcript, "> The hook is not declared.", show) }
+    if plan.disabled { tex_log_line(mut transcript, "> The hook is disabled.", show) }
+    if tex_hook_empty(hooks, name) {
+        tex_log_line(mut transcript, "> The hook is empty.", show)
+        return
+    }
+    tex_log_line(mut transcript, "> Code chunks:", show)
+    let top = "---"
+    let extra = "---"
+    if plan.labels.is_empty() { tex_log_line(mut transcript, ">     ---", show) }
+    for chunk in hooks.chunks {
+        if chunk.name != name { continue }
+        if chunk.once { extra = "-> ${chunk.display}" }
+        else if chunk.label == "top-level" { top = "-> ${chunk.display}" }
+        else { tex_log_line(mut transcript, ">     ${chunk.label} -> ${chunk.display}", show) }
+    }
+    let position = if !plan.declared { "" } else if plan.reversed { " (executed first)" } else { " (executed last)" }
+    tex_log_line(mut transcript, "> Document-level (top-level) code$position:\n>     $top", show)
+    tex_log_line(mut transcript, "> Extra code for next invocation:\n>     $extra", show)
+    tex_log_line(mut transcript, "> Rules:", show)
+    let rules = !plan.rules.is_empty()
+    if rules { tex_log_line(mut transcript, plan.rules[0..plan.rules.len() - 1], show) }
+    else { tex_log_line(mut transcript, ">     ---", show) }
+    if !plan.declared {
+        let state = if plan.disabled { "disabled" } else { "undeclared" }
+        tex_log_line(mut transcript, "> Execution order:\n>     Not set because the hook is $state.", show)
+        return
+    }
+    let note = if plan.reversed && rules { " (after reversal and applying rules)" }
+        else if plan.reversed { " (after reversal)" } else if rules { " (after applying rules)" } else { "" }
+    let labels = if plan.order.is_empty() { "---" } else { tex_hook_list(plan.order, false) }
+    tex_log_line(mut transcript, "> Execution order$note:\n>     $labels.", show)
+}
+
+priv fn tex_hook_write_chunk(hooks: TexHooks, name: str, label: str, once: bool, mut out: std.bytes.Bytes) {
+    for chunk in hooks.chunks {
+        if chunk.name == name && once == chunk.once && (once || chunk.label == label) {
+            out.push_str(chunk.body)
+            if chunk.display.ends_with(" ") && !chunk.body.ends_with(" ") { out.push_byte(' ') }
+        }
+    }
+}
+
+pub fn tex_hook_code(mut hooks: TexHooks, name: str, plan: TexHookPlan, consume: bool) -> str {
+    if !plan.declared || hooks.consumed.contains(name) { return "" }
+    let out = std.bytes.Bytes.new()
+    if plan.reversed { tex_hook_write_chunk(hooks, name, "top-level", false, mut out) }
+    for label in plan.order {
+        if !plan.suppressed.contains(label) { tex_hook_write_chunk(hooks, name, label, false, mut out) }
+    }
+    if !plan.reversed { tex_hook_write_chunk(hooks, name, "top-level", false, mut out) }
+    tex_hook_write_chunk(hooks, name, "", true, mut out)
+    // Clear one-shot code *before* evaluation. It may schedule more work for
+    // the next call, or reenter the hook from inside its own code.
+    let _ = tex_hook_remove(mut hooks, name, "", true)
+    if consume {
+        let _ = tex_hook_remove(mut hooks, name, "*", false)
+        hooks.consumed.push(name.clone())
+    }
+    out.into_str_lossy()
+}
+
+test "hook ordering uses a queue and local rules take precedence" {
+    let h = TexHooks {}
+    let tr = TexTranscript {}
+    tex_hook_declare(mut h, "demo", false)
+    tex_hook_add(mut h, "demo", "a", "A", "A", false)
+    tex_hook_add(mut h, "demo", "b", "B", "B", false)
+    tex_hook_add(mut h, "demo", "c", "C", "C", false)
+    tex_hook_add(mut h, "demo", "b", "2", "2", false)
+    tex_hook_add(mut h, "demo", "top-level", "T", "T", false)
+    tex_hook_add(mut h, "demo", "", "N", "N", true)
+    assert tex_hook_rule(mut h, "??", "b", "after", "a")
+    let first = tex_hook_plan(h, "demo", mut tr, true, 1)
+    assert tex_hook_code(mut h, "demo", first, false) == "ACB2TN"
+    assert tex_hook_rule(mut h, "demo", "a", "after", "b")
+    let second = tex_hook_plan(h, "demo", mut tr, true, 2)
+    assert tex_hook_code(mut h, "demo", second, false) == "B2CAT"
+}
+
+test "reversed hooks keep document code first and voided code in listings" {
+    let h = TexHooks {}
+    let tr = TexTranscript {}
+    tex_hook_add(mut h, "file/after", "a", "A", "A", false)
+    tex_hook_add(mut h, "file/after", "b", "B", "B", false)
+    tex_hook_add(mut h, "file/after", "top-level", "T", "T", false)
+    assert tex_hook_rule(mut h, "file/after", "a", "voids", "b")
+    let plan = tex_hook_plan(h, "file/after", mut tr, true, 5)
+    tex_hook_log(h, "file/after", plan, mut tr, false)
+    assert tr.log.contains("b|a with relation <-")
+    assert tr.log.contains("b, a.")
+    assert tr.terminal.is_empty()
+    assert tex_hook_code(mut h, "file/after", plan, false) == "TA"
+}

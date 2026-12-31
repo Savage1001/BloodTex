@@ -354,7 +354,7 @@ pub fn pkg_is_builtin(name: str) -> bool {
     if c0 == 'a' { return n == "amsmath" || n == "amssymb" || n == "amsthm" || n == "array" }
     if c0 == 'b' { return n == "booktabs" || n == "babel" || n == "bm" }
     if c0 == 'c' { return n == "color" || n == "caption" || n == "calc" || n == "cite" }
-    if c0 == 'e' { return n == "enumitem" || n == "etoolbox" }
+    if c0 == 'e' { return n == "enumitem" || n == "etoolbox" || n == "expl3" }
     if c0 == 'f' { return n == "fancyhdr" || n == "fontenc" || n == "float" || n == "fontspec" }
     if c0 == 'g' { return n == "geometry" || n == "graphicx" || n == "graphics" }
     if c0 == 'h' { return n == "hyperref" }
@@ -367,7 +367,7 @@ pub fn pkg_is_builtin(name: str) -> bool {
     if c0 == 't' { return n == "tabularx" || n == "textcomp" || n == "tikz" || n == "times" || n == "titlesec" }
     if c0 == 'u' { return n == "url" }
     if c0 == 'v' { return n == "verbatim" }
-    if c0 == 'x' { return n == "xcolor" || n == "xspace" }
+    if c0 == 'x' { return n == "xcolor" || n == "xspace" || n == "xparse" }
     false
 }
 

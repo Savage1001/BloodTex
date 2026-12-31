@@ -58,6 +58,7 @@ priv struct DiagBraceFrame {
 priv struct CompileResult {
     sync_bytes: Vec<u8> = [],
     typeset_log: str = "",
+    transcript: TexTranscript = TexTranscript {},
     pdf: Vec<u8>,
     token_count: u64,
     block_count: u64,
@@ -580,6 +581,8 @@ priv fn cli_reference_source(tex: str) -> CliReferenceSource {
 
 priv struct CliPkgState {
     graphic_searches: Vec<CliGraphicSearch> = [],
+    transcript: TexTranscript = TexTranscript {},
+    metadata: TexDocumentMetadata = TexDocumentMetadata {},
     reference_source: CliReferenceSource,
     reg: PkgRegistry,
     tex: str,
@@ -1418,13 +1421,13 @@ priv fn cli_merge_aux_labels(tex_labels: Vec<CliLabelValue>, aux_labels: Vec<Cli
     merged
 }
 
-priv fn cli_expand_checked(input_path: str, tex: str) -> str fails { CliError } {
-    let result = tex_expand_source(tex)
+priv fn cli_expand_checked(input_path: str, tex: str, aux: TexAuxInput) -> TexExpansion fails { CliError } {
+    let result = tex_expand_job(tex, aux)
     if !result.message.is_empty() {
         let diag = make_diagnostic_at_offset(input_path, tex, result.offset, result.message)
         fail cli_diagnostic_error(CLI_ERR_PARSE, tex, diag)
     }
-    result.text.clone()
+    result
 }
 
 priv fn cli_expand_references(tex: str) -> str {
@@ -2277,21 +2280,151 @@ priv struct CliInputSearch {
     only_list: Vec<str>,
     stack: Vec<str>,
     job: str,
-    include_hooks: Vec<CliIncludeHook> = [],
+    hooks: Vec<str> = [],
 }
 
-priv struct CliIncludeHook {
-    name: str,
-    body: str,
+priv fn cli_is_file_or_include_hook(name: str) -> bool {
+    name.starts_with("include/") || name.starts_with("file/")
 }
 
-priv fn cli_include_hook(mut out: std.bytes.Bytes, search: CliInputSearch, name: str) {
-    for hook in search.include_hooks {
-        if hook.name == name {
-            out.push_str(hook.body)
-            if cli_control_tail(out.view_of(), false) { out.push_byte(' ') }
+priv fn cli_escape_tex_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = name.len()
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if b == '\\' || b == '{' || b == '}' || b == '%' || b == '#' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn cli_has_hook(search: CliInputSearch, name: str) -> bool {
+    for hook in search.hooks {
+        if hook == name { return true }
+    }
+    false
+}
+
+priv fn cli_emit_hook(
+    mut out: std.bytes.Bytes, search: CliInputSearch,
+    key: str, esc_key: str, one_time: bool,
+) -> bool {
+    if !cli_has_hook(search, key) && (esc_key == key || !cli_has_hook(search, esc_key)) {
+        return false
+    }
+    if one_time { out.push_str("\\UseOneTimeHook{$esc_key}") }
+    else { out.push_str("\\UseHook{$esc_key}") }
+    true
+}
+
+priv fn cli_record_hooks_in_body(text: str, job: str, mut hooks: Vec<str>, depth: u64) {
+    if depth > 16 || !text.contains("\\AddToHook") { return }
+    let envs: Vec<EnvMatch> = if text.contains("verbatim") || text.contains("Verbatim")
+            || text.contains("lstlisting") || text.contains("minted")
+            || text.contains("comment") || text.contains("filecontents") {
+        try { env_match(text)? } catch { EnvError { .. } => [], }
+    } else { [] }
+    let n = text.len()
+    let i: u64 = 0
+    let raw_index: u64 = 0
+    while i < n {
+        let raw_end = env_skip_raw(envs, mut raw_index, i)
+        if raw_end > i { i = raw_end; continue }
+        let b = text.byte(i)
+        if b == '%' {
+            while i < n && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if b != '\\' || i + 1 >= n { i += 1; continue }
+        let cmd_off = i
+        i += 1
+        if !cli_is_cmd_char(text.byte(i)) { i += 1; continue }
+        while i < n && cli_is_cmd_char(text.byte(i)) { i += 1 }
+        let cmd = text[cmd_off + 1..i]
+        if cmd == "verb" {
+            let (ok, _, after) = cli_read_verb(text, i)
+            if ok { i = after }
+            else { while i < n && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 } }
+            continue
+        }
+        if cmd == "AddToHook" {
+            let (named, raw_hook, after_name) = cli_read_braced(text, i)
+            if named {
+                let hook_name = cli_trim_reference(cli_input_jobname(raw_hook, job))
+                if cli_is_file_or_include_hook(hook_name) {
+                    let (_, _, start_body) = cli_read_opt_bracket(text, after_name)
+                    let (ok, body, after_body) = cli_read_braced(text, start_body)
+                    if ok {
+                        cli_record(mut hooks, hook_name)
+                        cli_record_hooks_in_body(body, job, mut hooks, depth + 1)
+                        i = after_body
+                        continue
+                    }
+                }
+            }
         }
     }
+}
+
+priv fn cli_has_self_after_hook(
+    text: str, envs: Vec<EnvMatch>, job: str, hook_file_name: str,
+) -> bool {
+    if !text.contains("\\AddToHook") { return false }
+    let target = "file/$hook_file_name/after"
+    let target_esc = "file/${cli_escape_tex_name(hook_file_name)}/after"
+    let n = text.len()
+    let i: u64 = 0
+    let raw_index: u64 = 0
+    while i < n {
+        let raw_end = env_skip_raw(envs, mut raw_index, i)
+        if raw_end > i { i = raw_end; continue }
+        let b = text.byte(i)
+        if b == '%' {
+            while i < n && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if b != '\\' || i + 1 >= n { i += 1; continue }
+        let cmd_off = i
+        i += 1
+        if !cli_is_cmd_char(text.byte(i)) { i += 1; continue }
+        while i < n && cli_is_cmd_char(text.byte(i)) { i += 1 }
+        let cmd = text[cmd_off + 1..i]
+        if cmd == "verb" {
+            let (ok, _, after) = cli_read_verb(text, i)
+            if ok { i = after }
+            else { while i < n && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 } }
+            continue
+        }
+        if cmd == "AddToHook" {
+            let (named, raw_hook, after_name) = cli_read_braced(text, i)
+            if named {
+                let hook_name = cli_trim_reference(cli_input_jobname(raw_hook, job))
+                if cli_is_file_or_include_hook(hook_name) {
+                    let (_, _, start_body) = cli_read_opt_bracket(text, after_name)
+                    let (ok, body, after_body) = cli_read_braced(text, start_body)
+                    if ok {
+                        if hook_name == "file/after" || hook_name == target || hook_name == target_esc {
+                            return true
+                        }
+                        let nested: Vec<str> = []
+                        cli_record_hooks_in_body(body, job, mut nested, 0)
+                        for name in nested {
+                            if name == "file/after" || name == target || name == target_esc {
+                                return true
+                            }
+                        }
+                        i = after_body
+                        continue
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 // Expand the job name in a file name without escaping characters for TeX
@@ -2319,17 +2452,34 @@ priv fn cli_append_input(
     mut files: Vec<str>, mut trace: SourceTrace, mut out: std.bytes.Bytes,
 ) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { CliError } {
     let ext = if has_tex_extension(name) { "" } else { ".tex" }
-    let display_name = "$name$ext"
+    let fallback_name = "$name$ext"
     let (status, resolved_path, text) = cli_read_project_text(base_dir, name, ext)
     if status == 2 {
-        fail cli_input_error(input_path, tex, cmd_off, "input file '$display_name' is not valid UTF-8")
+        fail cli_input_error(input_path, tex, cmd_off, "input file '$fallback_name' is not valid UTF-8")
     }
     if status != 0 {
         if include_page {
-            out.push_str("\\clearpage\\typeout{No file $display_name.}\\clearpage\n")
+            let esc_inc = cli_escape_tex_name(name)
+            let esc_display = cli_escape_tex_name(cli_normalize_path(fallback_name))
+            out.push_str("\\clearpage")
+            let _ = cli_emit_hook(mut out, search, "include/before", "include/before", false)
+            let _ = cli_emit_hook(mut out, search, "include/$name/before", "include/$esc_inc/before", true)
+            out.push_str("\\typeout{No file $esc_display.}")
+            let _ = cli_emit_hook(mut out, search, "include/$name/end", "include/$esc_inc/end", true)
+            let _ = cli_emit_hook(mut out, search, "include/end", "include/end", false)
+            out.push_str("\\clearpage")
+            let after_specific = cli_emit_hook(mut out, search, "include/$name/after", "include/$esc_inc/after", true)
+            let after_generic = cli_emit_hook(mut out, search, "include/after", "include/after", false)
+            if after_specific || after_generic { out.push_str("\\clearpage") }
+            out.push_byte('\n')
             return
         }
-        fail cli_input_error(input_path, tex, cmd_off, "input file '$display_name' not found")
+        fail cli_input_error(input_path, tex, cmd_off, "input file '$fallback_name' not found")
+    }
+    let display_name = if has_tex_extension(name) || !has_tex_extension(resolved_path) {
+        name.clone()
+    } else {
+        "$name.tex"
     }
     if cli_stack_contains(search.stack, resolved_path) {
         fail cli_input_error(input_path, tex, cmd_off, "cyclic input file '$display_name'")
@@ -2338,31 +2488,40 @@ priv fn cli_append_input(
     cli_record(mut files, resolved_path)
     search.stack.push(cli_normalize_path(resolved_path))
     let child_envs = try { env_match(raw_text)? } catch { EnvError { .. } => [], }
-    let log_file = false
-    if !include_page {
-        for hook in search.include_hooks {
-            if hook.name == "file/before" || hook.name == "file/after"
-                    || hook.name == "file/$display_name/before" || hook.name == "file/$display_name/after" {
-                log_file = true
-                break
-            }
-        }
-        cli_include_hook(mut out, search, "file/before")
-        cli_include_hook(mut out, search, "file/$display_name/before")
-        if log_file {
-            if raw_text.is_empty() { out.push_str("\\typeout{($display_name)}") }
-            else { out.push_str("\\typeout{($display_name}\n") }
-        }
+    let hook_file_name = cli_filename(resolved_path)
+    let esc_file = cli_escape_tex_name(hook_file_name)
+    let esc_inc = cli_escape_tex_name(name)
+    let esc_display = cli_escape_tex_name(cli_normalize_path(display_name))
+    let open_file = include_page || cli_has_hook(search, "file/before") || cli_has_hook(search, "file/after")
+        || cli_has_hook(search, "file/$hook_file_name/before") || cli_has_hook(search, "file/$hook_file_name/after")
+        || (esc_file != hook_file_name && (cli_has_hook(search, "file/$esc_file/before")
+            || cli_has_hook(search, "file/$esc_file/after")))
+        || raw_text.contains("\\CurrentFile")
+        || cli_has_self_after_hook(raw_text, child_envs, search.job, hook_file_name)
+    if open_file { out.push_str("\\bloodfileenter{$esc_display}") }
+    if include_page {
+        out.push_str("\\clearpage ")
+        let _ = cli_emit_hook(mut out, search, "include/before", "include/before", false)
+        let _ = cli_emit_hook(mut out, search, "include/$name/before", "include/$esc_inc/before", true)
     }
-    if include_page { out.push_str("\\clearpage\\typeout{($display_name}\n") }
+    let _ = cli_emit_hook(mut out, search, "file/before", "file/before", false)
+    let _ = cli_emit_hook(mut out, search, "file/$hook_file_name/before", "file/$esc_file/before", false)
+    if open_file { out.push_str("\\bloodfileopen{$esc_display}") }
     cli_expand_inputs_rec(resolved_path, base_dir, raw_text, child_envs,
         mut search, mut catalog, mut files, mut trace, mut out)?
-    if include_page { out.push_str("\n\\typeout{)}\\clearpage\n") }
-    if !include_page {
-        if log_file && !raw_text.is_empty() { out.push_str("\n\\typeout{)}") }
-        cli_include_hook(mut out, search, "file/$display_name/after")
-        cli_include_hook(mut out, search, "file/after")
+    if open_file { out.push_str("\\bloodfileclose{}") }
+    let _ = cli_emit_hook(mut out, search, "file/$hook_file_name/after", "file/$esc_file/after", false)
+    let _ = cli_emit_hook(mut out, search, "file/after", "file/after", false)
+    if include_page {
+        let _ = cli_emit_hook(mut out, search, "include/$name/end", "include/$esc_inc/end", true)
+        let _ = cli_emit_hook(mut out, search, "include/end", "include/end", false)
+        out.push_str("\\clearpage")
+        let after_specific = cli_emit_hook(mut out, search, "include/$name/after", "include/$esc_inc/after", true)
+        let after_generic = cli_emit_hook(mut out, search, "include/after", "include/after", false)
+        if after_specific || after_generic { out.push_str("\\clearpage") }
+        out.push_byte('\n')
     }
+    if open_file { out.push_str("\\bloodfileleave{}") }
     search.stack.truncate(search.stack.len() - 1)
 }
 
@@ -2446,21 +2605,21 @@ priv fn cli_expand_inputs_rec(
             continue
         }
         let cmd = tex[cmd_off + 1..i]
-        if cmd == "AddToHook" {
+        if src[cmd_off + 1] == 'A' && cmd == "AddToHook" {
             let (named, raw_hook, after_name) = cli_read_braced(tex, i)
-            if named && (raw_hook.starts_with("include/") || raw_hook.starts_with("file/")) {
-                let (_, _, start_body) = if raw_hook.starts_with("file/") {
-                    cli_read_opt_bracket(tex, after_name)
-                } else { (false, "", after_name) }
-                let (ok, body, after_body) = cli_read_braced(tex, start_body)
-                if ok {
-                    search.include_hooks.push(CliIncludeHook {
-                        name: cli_input_jobname(raw_hook, search.job), body,
-                    })
-                    cli_input_copy(mut trace, mut out, file, tex, begin, cmd_off)
-                    begin = after_body
-                    i = after_body
-                    continue
+            if named {
+                let hook_name = cli_trim_reference(cli_input_jobname(raw_hook, search.job))
+                if cli_is_file_or_include_hook(hook_name) {
+                    let (_, _, start_body) = cli_read_opt_bracket(tex, after_name)
+                    let (ok, body, after_body) = cli_read_braced(tex, start_body)
+                    if ok {
+                        cli_record(mut search.hooks, hook_name)
+                        cli_record_hooks_in_body(body, search.job, mut search.hooks, 0)
+                        cli_input_copy(mut trace, mut out, file, tex, begin, after_body)
+                        begin = after_body
+                        i = after_body
+                        continue
+                    }
                 }
             }
         }
@@ -2500,20 +2659,13 @@ priv fn cli_expand_inputs_rec(
         i = after
         if cmd == "includeonly" { continue }
         if cmd == "include" && !cli_include_allowed(search.has_only, search.only_list, name) {
-            cli_include_hook(mut out, search, "include/excluded")
-            cli_include_hook(mut out, search, "include/$name/excluded")
+            let esc_inc = cli_escape_tex_name(name)
+            let _ = cli_emit_hook(mut out, search, "include/excluded", "include/excluded", false)
+            let _ = cli_emit_hook(mut out, search, "include/$name/excluded", "include/$esc_inc/excluded", true)
             continue
-        }
-        if cmd == "include" {
-            cli_include_hook(mut out, search, "include/before")
-            cli_include_hook(mut out, search, "include/$name/before")
         }
         cli_append_input(input_path, base_dir, tex, cmd_off, name, cmd == "include",
             mut search, mut catalog, mut files, mut trace, mut out)?
-        if cmd == "include" {
-            cli_include_hook(mut out, search, "include/$name/after")
-            cli_include_hook(mut out, search, "include/after")
-        }
     }
     // A nonblank final input line contributes a space, even if saved
     // without a newline. Do not join its endline to the parent endline
@@ -2984,7 +3136,7 @@ priv fn process_packages_with_aux(
     base_dir: str,
     tex: str,
     envs: Vec<EnvMatch>,
-    aux_labels: Vec<CliLabelValue>, mut refs: SyncExpansion,
+    aux_labels: Vec<CliLabelValue>, aux: TexAuxInput, mut refs: SyncExpansion,
 ) -> CliPkgState needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let reg = pkg_registry_with_dir(base_dir)
     if cli_absolute_path(base_dir) {
@@ -3002,7 +3154,8 @@ priv fn process_packages_with_aux(
         }
         let input_envs = if inputs == tex { envs } else { try { env_match(inputs)? } catch { EnvError { .. } => [], } }
         let (invoked, _) = cli_expand_pkg_invocations(input_path, reg, inputs, input_envs)?
-        let expanded = cli_expand_checked(input_path, invoked)?
+        let expansion = cli_expand_checked(input_path, invoked, aux)?
+        let expanded = expansion.text
         let input_modified = expanded != tex
         let anchors: Vec<CliLabelValue> = []
         let reference_source = cli_reference_source(expanded)
@@ -3010,6 +3163,8 @@ priv fn process_packages_with_aux(
         let reference_modified = referenced != expanded
         return CliPkgState {
             reg,
+            transcript: expansion.transcript,
+            metadata: expansion.metadata,
             tex: referenced,
             before_references: expanded,
             reference_source,
@@ -3223,7 +3378,8 @@ priv fn process_packages_with_aux(
         eff_tex = tikz_expand_loops_tracked(eff_tex, mut refs)
         modified = true
     }
-    let tex_prim = cli_expand_checked(input_path, eff_tex)?
+    let expansion = cli_expand_checked(input_path, eff_tex, aux)?
+    let tex_prim = expansion.text
     if tex_prim != eff_tex {
         eff_tex = tex_prim
         modified = true
@@ -3246,6 +3402,8 @@ priv fn process_packages_with_aux(
     if referenced_tex != eff_tex { modified = true }
     CliPkgState {
         reg,
+        transcript: expansion.transcript,
+        metadata: expansion.metadata,
         graphic_searches,
         tex: referenced_tex,
         before_references: eff_tex,
@@ -3258,7 +3416,7 @@ priv fn process_packages_with_aux(
 
 priv fn process_packages(input_path: str, base_dir: str, tex: str, envs: Vec<EnvMatch>) -> CliPkgState needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let refs = SyncExpansion {}
-    process_packages_with_aux(input_path, base_dir, tex, envs, [], mut refs)?
+    process_packages_with_aux(input_path, base_dir, tex, envs, [], TexAuxInput {}, mut refs)?
 }
 
 priv fn mask_verbatim_bodies(tex: str, envs: Vec<EnvMatch>) -> str {
@@ -3780,6 +3938,7 @@ priv fn compile_source_with_dir_and_aux(
     tex: str,
     base_dir: str,
     prior_aux_labels: Vec<CliLabelValue>,
+    aux: TexAuxInput,
     draft: bool,
     mut inputs: Vec<str>,
     sync_mode: i64, trace: SourceTrace, combined: str, move catalog: FontCatalog,
@@ -3800,7 +3959,7 @@ priv fn compile_source_with_dir_and_aux(
 
     // Load packages, evaluate \ifFLAG conditionals, and expand package macros/environments.
     let refs = SyncExpansion { enabled: sync_mode != 0, input: if sync_mode != 0 { combined.clone() } else { "" } }
-    let pkg_state = process_packages_with_aux(input_path, base_dir, clean_tex, envs, prior_aux_labels, mut refs)?
+    let pkg_state = process_packages_with_aux(input_path, base_dir, clean_tex, envs, prior_aux_labels, aux, mut refs)?
     for pkg in pkg_state.reg.packages {
         if pkg.origin != PKG_ORIGIN_BUILTIN && !pkg.source_path.is_empty() {
             cli_record(mut inputs, pkg.source_path)
@@ -3985,7 +4144,15 @@ priv fn compile_source_with_dir_and_aux(
         }
     }
     if !draft && (times_text || !fonts.paths.is_empty()) { cli_finish_font_fallback(mut doc) }
+    doc.metadata = pkg_state.metadata
+    tex_finish_shipouts(mut pkg_state.transcript, doc, fonts.metrics)
     let pdf: Vec<u8> = if draft { [] } else { cli_write_pdf_with_optional_font(doc) }
+    if !doc.metadata.pdf_standards.is_empty() && pdf.len() >= 8 {
+        let actual = tex_metadata_validate_version(doc.metadata, pdf[5].to_u64() - 48, pdf[7].to_u64() - 48)
+        for issue in actual {
+            if !doc.metadata.warnings.contains(issue) { tex_log_line(mut pkg_state.transcript, issue, true) }
+        }
+    }
     if !draft && pdf.len() == 0 {
         fail CliError {
             kind: CLI_ERR_IO,
@@ -3997,6 +4164,7 @@ priv fn compile_source_with_dir_and_aux(
     } else { [] }
     CompileResult {
         sync_bytes,
+        transcript: pkg_state.transcript,
         typeset_log: doc.typeset_log,
         pdf,
         token_count,
@@ -4010,7 +4178,7 @@ priv fn compile_source_with_dir_and_aux(
 
 priv fn compile_source_with_dir(input_path: str, tex: str, base_dir: str) -> CompileResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let inputs: Vec<str> = []
-    compile_source_with_dir_and_aux(input_path, cli_protect_inline_verbs(tex), base_dir, [], false, mut inputs, 0, SourceTrace {}, "", FontCatalog {})?
+    compile_source_with_dir_and_aux(input_path, cli_protect_inline_verbs(tex), base_dir, [], TexAuxInput {}, false, mut inputs, 0, SourceTrace {}, "", FontCatalog {})?
 }
 
 /// Run the pure scan -> parse -> render compilation pipeline with source-aware parse diagnostics.
@@ -4507,6 +4675,7 @@ priv fn cli_write_aux_and_log(args: CliAuxWriteArgs) -> bool needs { std.sys.Fs 
     let log_path = cli_replace_pdf_ext(args.output_path, ".log")
     let log_buf = std.bytes.Bytes.new()
     log_buf.push_str(log_banner())
+    log_buf.push_str("Native BloodTex PDF writer. Standard LaTeX class and pdfTeX driver names identify built-in compatibility profiles.\n")
     log_buf.push_str("Input: ")
     log_buf.push_str(args.input_path)
     log_buf.push_str(if args.pdf_bytes == 0 { "\nDraft mode, no PDF written: " } else { "\nOutput: " })
@@ -4672,7 +4841,8 @@ priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std
         let _ = source_register(mut trace, input_path, tex)
     }
     let result = try {
-        compile_source_with_dir_and_aux(input_path, bib_tex, base_dir, prior_aux_labels, opts.draft,
+        let aux = TexAuxInput { name: cli_filename(aux_path), exists: aux_st == 0 }
+        compile_source_with_dir_and_aux(input_path, bib_tex, base_dir, prior_aux_labels, aux, opts.draft,
             mut inputs, sync_mode, trace, inc_tex, move catalog)?
     } catch {
         CliError { kind, message, source } => fail cli_remap_error(trace, input_path, inc_tex, kind, message, source),
@@ -4685,7 +4855,11 @@ priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std
             fail CliError { kind: CLI_ERR_IO, message: "$sync_path: error: unable to generate SyncTeX data" }
         }
     }
-    if !result.typeset_log.is_empty() { warnings.push(result.typeset_log) }
+    let log_text = result.transcript.log
+    log_text.push(warnings)
+    log_text.push(result.typeset_log)
+    warnings.push(result.transcript.terminal)
+    warnings.push(result.typeset_log)
     let pdf_bytes = result.pdf.len()
     let token_count = result.token_count
     let block_count = result.block_count
@@ -4694,7 +4868,7 @@ priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std
         write_output_pdf(output_path, result.pdf)?
     }
     let job = CliAuxWriteArgs {
-        input_path: input_path.clone(), output_path: output_path.clone(), warns: warnings.clone(),
+        input_path: input_path.clone(), output_path: output_path.clone(), warns: log_text,
         pdf_bytes, token_count, block_count,
         aux_unchanged: aux_st == 0 && aux_raw == result.aux_content,
         pdf_written: !opts.draft && !stream_pdf,

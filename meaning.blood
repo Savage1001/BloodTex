@@ -1,0 +1,604 @@
+namespace bloodtex
+
+// Native TeX \meaning, \show, \showthe, and expl3 cs_log/cs_show/tl_log/tl_show
+// diagnostic helpers backed by TexStore. Output matches TeX and LaTeX3 formatting
+// strictly from the state recorded in TexStore without fabricating flags or macros.
+pub struct TexDiagnosticStep {
+    pub next: u64 = 0,
+    pub text: str = "",
+    pub log: str = "",
+    pub echo: bool = false,
+    pub error: str = "",
+}
+
+priv const MEANING_FLAG_PROTECTED: i64 = 1
+priv const MEANING_FLAG_STR: i64 = 2
+
+priv fn meaning_err(msg: str) -> TexDiagnosticStep {
+    TexDiagnosticStep { error: msg.clone() }
+}
+
+priv fn meaning_number_error(code: u64, dim: bool) -> TexDiagnosticStep {
+    if code == 2 && dim { return meaning_err("Dimension too large") }
+    if code == 2 { return meaning_err("Arithmetic overflow") }
+    if code == 3 { return meaning_err("Illegal unit of measure (pt inserted)") }
+    if code == 4 { return meaning_err("Arithmetic overflow (division by zero)") }
+    if code == 5 { return meaning_err("Missing ) inserted for expression") }
+    if code == 6 { return meaning_err("TeX capacity exceeded while scanning a number") }
+    meaning_err("Missing number, treated as zero")
+}
+
+priv fn meaning_step_len(src: str, i: u64) -> u64 {
+    let step = uni_utf8_len(src, i)
+    if step == 0 { 1 } else { step }
+}
+
+priv fn meaning_is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn meaning_parse_reg_key(key: str) -> str {
+    if key.len() <= 6 { return "" }
+    let idx = key[6..key.len()].clone()
+    if !meaning_is_digits(idx) { return "" }
+    if key.starts_with("reg:1:") { return "\\count$idx" }
+    if key.starts_with("reg:2:") { return "\\dimen$idx" }
+    if key.starts_with("reg:3:") { return "\\toks$idx" }
+    if key.starts_with("reg:4:") { return "\\skip$idx" }
+    ""
+}
+
+priv fn meaning_is_primitive(name: str) -> bool {
+    if name.is_empty() || name.contains(" ") { return false }
+    let primitives = " relax def edef gdef xdef let expandafter csname endcsname string number the value if ifx ifcat ifnum ifdim iftrue iffalse ifodd ifcase ifdefined ifcsname else fi or numexpr dimexpr unexpanded detokenize noexpand begingroup endgroup bgroup egroup global count dimen toks skip countdef dimendef toksdef skipdef chardef newcount newskip newdimen newtoks catcode multiply advance divide meaning show showthe long protected outer romannumeral space typeout message cs_log:N cs_log:c cs_show:N cs_show:c tl_log:N tl_log:c tl_log:n tl_log:V tl_log:v tl_show:N tl_show:c tl_show:n tl_show:V tl_show:v "
+    primitives.contains(" $name ") || cli_is_known_control_word(name)
+}
+
+priv fn meaning_resolve_name(store: TexStore, name: str) -> (u64, str) {
+    let cur = name.clone()
+    let hops: u64 = 0
+    while hops < 32 {
+        let k = tex_binding(store, cur)
+        if k >= store.rows.len() { return (store.rows.len(), cur) }
+        if store.rows[k].kind != TEX_ALIAS { return (k, cur) }
+        cur = store.rows[k].body.clone()
+        hops += 1
+    }
+    (store.rows.len(), "")
+}
+
+priv fn meaning_push_hex_upper(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0 {
+        out.push_byte('0')
+        return
+    }
+    let digits = "0123456789ABCDEF"
+    let buf: Vec<u8> = []
+    let n = value
+    while n > 0 {
+        buf.push(digits.byte(n % 16))
+        n /= 16
+    }
+    let k = buf.len()
+    while k > 0 {
+        k -= 1
+        out.push_byte(buf[k])
+    }
+}
+
+priv fn meaning_format_macro(store: TexStore, reg: TexBinding, multiline: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if (reg.value & MEANING_FLAG_PROTECTED) != 0 {
+        out.push_str("\\protected ")
+    }
+    out.push_str("macro:")
+    if multiline { out.push_byte('\n') }
+    if !reg.signature.is_empty() {
+        out.push_str(tex_display_tokens(store, reg.signature))
+    } else if reg.arity > 0 {
+        let max_args = if reg.arity > 9 { 9 } else { reg.arity }
+        for k in 0..max_args {
+            out.push_byte('#')
+            out.push_u64(k + 1)
+        }
+    }
+    out.push_str("->")
+    if (reg.value & MEANING_FLAG_STR) != 0 {
+        out.push_str(reg.body)
+    } else {
+        out.push_str(tex_display_tokens(store, reg.body))
+    }
+    out.into_str_lossy()
+}
+
+priv fn meaning_of_cs(store: TexStore, name: str, multiline: bool) -> str {
+    if name.is_empty() { return "undefined" }
+    let (idx, target) = meaning_resolve_name(store, name)
+    if target.is_empty() { return "undefined" }
+    if idx >= store.rows.len() {
+        let reg_name = meaning_parse_reg_key(target)
+        if !reg_name.is_empty() { return reg_name }
+        if target == "bgroup" { return "begin-group character {" }
+        if target == "egroup" { return "end-group character }" }
+        if meaning_is_primitive(target) { return "\\$target" }
+        return "undefined"
+    }
+    let reg = store.rows[idx]
+    if reg.kind == TEX_MACRO {
+        return meaning_format_macro(store, reg, multiline)
+    }
+    if reg.kind == TEX_CHAR {
+        if reg.value < 0 { return "undefined" }
+        let out = std.bytes.Bytes.new()
+        out.push_str("\\char\"")
+        meaning_push_hex_upper(mut out, reg.value.to_u64())
+        return out.into_str_lossy()
+    }
+    if reg.kind == TEX_BOOL {
+        return if reg.value != 0 { "\\iftrue" } else { "\\iffalse" }
+    }
+    if reg.kind == TEX_COUNT || reg.kind == TEX_COUNTER {
+        let reg_name = meaning_parse_reg_key(reg.name)
+        return if !reg_name.is_empty() { reg_name } else { "\\count$idx" }
+    }
+    if reg.kind == TEX_DIMEN {
+        let reg_name = meaning_parse_reg_key(reg.name)
+        return if !reg_name.is_empty() { reg_name } else { "\\dimen$idx" }
+    }
+    if reg.kind == TEX_TOKS {
+        let reg_name = meaning_parse_reg_key(reg.name)
+        return if !reg_name.is_empty() { reg_name } else { "\\toks$idx" }
+    }
+    if reg.kind == TEX_GLUE {
+        let reg_name = meaning_parse_reg_key(reg.name)
+        return if !reg_name.is_empty() { reg_name } else { "\\skip$idx" }
+    }
+    if reg.kind == TEX_CATCODE {
+        return "\\catcode"
+    }
+    "undefined"
+}
+
+priv fn meaning_of_char(cat: u64, ch: str) -> str {
+    if cat == 1 { return "begin-group character $ch" }
+    if cat == 2 { return "end-group character $ch" }
+    if cat == 3 { return "math shift character $ch" }
+    if cat == 4 { return "alignment tab character $ch" }
+    if cat == 6 { return "macro parameter character $ch" }
+    if cat == 7 { return "superscript character $ch" }
+    if cat == 8 { return "subscript character $ch" }
+    if cat == 10 { return "blank space  " }
+    if cat == 11 { return "the letter $ch" }
+    "the character $ch"
+}
+
+priv fn meaning_read_group(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    if !store.special_codes { return cli_read_braced(src, start) }
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || tex_category(store, src.byte(p).to_u64()) != 1 { return (false, "", start) }
+    let i = p + 1
+    let depth: u64 = 1
+    while i < src.len() {
+        let cat = tex_category(store, src.byte(i).to_u64())
+        if cat == 0 { i = tex_command_end(store, src, i); continue }
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 1 { depth += 1 }
+        if cat == 2 {
+            depth -= 1
+            if depth == 0 { return (true, src[p + 1..i].clone(), i + 1) }
+        }
+        i += meaning_step_len(src, i)
+    }
+    (false, "", start)
+}
+
+priv fn meaning_read_arg(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 { return meaning_read_group(store, src, p) }
+    let end = if cat == 0 { tex_command_end(store, src, p) } else { p + meaning_step_len(src, p) }
+    (true, src[p..end].clone(), end)
+}
+
+priv fn meaning_read_n(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 13 {
+        let end = p + meaning_step_len(src, p)
+        let ch = src[p..end]
+        return (true, "active:$ch", end)
+    }
+    if cat != 0 { return (false, "", start) }
+    let end = tex_command_end(store, src, p)
+    (true, src[p + 1..end].clone(), end)
+}
+
+priv fn meaning_csname_into(store: TexStore, raw: str, mut out: std.bytes.Bytes, mut skip_space: bool, depth: u64) {
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 14 {
+            while i < raw.len() && raw.byte(i) != 10 && raw.byte(i) != 13 { i += 1 }
+            skip_space = true
+        } else if cat == 9 {
+            i += 1
+        } else if cat == 10 || b == 10 || b == 13 {
+            if !skip_space { out.push_byte(' ') }
+            skip_space = true
+            i += 1
+        } else if cat == 0 {
+            let end = tex_command_end(store, raw, i)
+            let name = raw[i + 1..end].clone()
+            let (idx, _) = meaning_resolve_name(store, name)
+            if depth < 16 && idx < store.rows.len() && store.rows[idx].kind == TEX_MACRO && store.rows[idx].arity == 0 {
+                meaning_csname_into(store, store.rows[idx].body, mut out, mut skip_space, depth + 1)
+            } else {
+                out.push_str(raw[i..end])
+                skip_space = i + 1 < end && tex_category(store, raw.byte(i + 1).to_u64()) == 11
+            }
+            i = end
+        } else {
+            let step = meaning_step_len(raw, i)
+            out.push_str(raw[i..i + step])
+            skip_space = false
+            i += step
+        }
+    }
+}
+
+priv fn meaning_read_c(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let (ok, raw, next) = meaning_read_arg(store, src, start)
+    if !ok { return (false, "", start) }
+    let out = std.bytes.Bytes.new()
+    let skip_space = false
+    meaning_csname_into(store, raw, mut out, mut skip_space, 0)
+    (true, out.into_str_lossy(), next)
+}
+
+priv fn meaning_read_cs_name(store: TexStore, is_c: bool, src: str, start: u64) -> (bool, str, u64) {
+    if is_c { meaning_read_c(store, src, start) } else { meaning_read_n(store, src, start) }
+}
+
+priv fn meaning_format_cs_label(name: str) -> str {
+    if name.starts_with("active:") && name.len() > 7 {
+        return name[7..name.len()].clone()
+    }
+    "\\$name"
+}
+
+priv fn meaning_var_value(store: TexStore, name: str) -> (bool, str, str) {
+    let (idx, target) = meaning_resolve_name(store, name)
+    if target.is_empty() || idx >= store.rows.len() {
+        return (false, "", "Variable '\\$name' is not defined")
+    }
+    let reg = store.rows[idx]
+    if reg.kind == TEX_MACRO {
+        if reg.arity != 0 || !reg.signature.is_empty() {
+            return (false, "", "Control sequence '\\$name' is not a token list variable")
+        }
+        let val = if (reg.value & MEANING_FLAG_STR) != 0 {
+            reg.body.clone()
+        } else {
+            tex_display_tokens(store, reg.body)
+        }
+        return (true, val, "")
+    }
+    if reg.kind == TEX_TOKS {
+        return (true, tex_display_tokens(store, reg.body), "")
+    }
+    if reg.kind == TEX_COUNT || reg.kind == TEX_COUNTER || reg.kind == TEX_DIMEN || reg.kind == TEX_GLUE {
+        return (true, tex_show_register(reg), "")
+    }
+    if reg.kind == TEX_CHAR {
+        if reg.value < 0 { return (false, "", "Variable '\\$name' is not a token list variable") }
+        return (true, uni_encode_codepoint(reg.value.to_u64()), "")
+    }
+    (false, "", "Control sequence '\\$name' is not a token list variable")
+}
+
+priv fn meaning_handle_token(store: TexStore, cmd: str, src: str, after: u64, is_show: bool) -> TexDiagnosticStep {
+    let p = tex_skip(store, src, after)
+    if p >= src.len() { return meaning_err("Missing token after \\$cmd") }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 0 {
+        let end = tex_command_end(store, src, p)
+        let name = src[p + 1..end].clone()
+        let desc = meaning_of_cs(store, name, is_show)
+        if is_show {
+            return TexDiagnosticStep { next: end, log: "> \\$name=$desc.", echo: true }
+        }
+        return TexDiagnosticStep { next: end, text: desc }
+    }
+    let end = p + meaning_step_len(src, p)
+    let ch = src[p..end].clone()
+    if cat == 13 {
+        let desc = meaning_of_cs(store, "active:$ch", is_show)
+        if is_show {
+            return TexDiagnosticStep { next: end, log: "> $ch=$desc.", echo: true }
+        }
+        return TexDiagnosticStep { next: end, text: desc }
+    }
+    let desc = meaning_of_char(cat, ch)
+    if is_show {
+        return TexDiagnosticStep { next: end, log: "> $desc.", echo: true }
+    }
+    TexDiagnosticStep { next: end, text: desc }
+}
+
+priv fn meaning_handle_showthe(store: TexStore, src: str, after: u64) -> TexDiagnosticStep {
+    let p = tex_skip(store, src, after)
+    if p >= src.len() { return meaning_err("Missing operand after \\showthe") }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat != 0 { return meaning_err("You can't use this token after \\showthe") }
+    let end = tex_command_end(store, src, p)
+    let cs = src[p + 1..end].clone()
+    let (resolved_idx, target) = meaning_resolve_name(store, cs)
+    if resolved_idx >= store.rows.len() && target == "catcode" {
+        let code = tex_read_number(store, src, end, false, 0)
+        if code.error != 0 { return meaning_number_error(code.error, false) }
+        if code.value < 0 || code.value > 1114111 { return meaning_err("Invalid character code") }
+        let val = tex_category(store, code.value.to_u64())
+        return TexDiagnosticStep { next: code.next, log: "> $val.", echo: true }
+    }
+    if resolved_idx >= store.rows.len() && (target == "dimexpr" || target == "numexpr") {
+        let is_dim = target == "dimexpr"
+        let n = tex_read_number(store, src, p, is_dim, 0)
+        if n.error != 0 { return meaning_number_error(n.error, is_dim) }
+        let val = if is_dim { tex_format_dimen(n.value) } else { tex_format_counter_val(n.value, "arabic") }
+        return TexDiagnosticStep { next: n.next, log: "> $val.", echo: true }
+    }
+    let (kind, key, next) = tex_operand(store, src, p)
+    if kind > 0 {
+        let reg = tex_value(store, kind, key)
+        let val = if kind == TEX_TOKS { tex_display_tokens(store, reg.body) } else { tex_show_register(reg) }
+        return TexDiagnosticStep { next, log: "> $val.", echo: true }
+    }
+    meaning_err("You can't use this command after \\showthe")
+}
+
+pub fn tex_diagnostic_primitive(store: TexStore, cmd: str, src: str, after: u64) -> TexDiagnosticStep {
+    if cmd == "meaning" { return meaning_handle_token(store, cmd, src, after, false) }
+    if cmd == "show" { return meaning_handle_token(store, cmd, src, after, true) }
+    if cmd == "showthe" { return meaning_handle_showthe(store, src, after) }
+
+    if cmd == "cs_log:N" || cmd == "cs_log:c" || cmd == "cs_show:N" || cmd == "cs_show:c" {
+        let is_c = cmd.ends_with(":c")
+        let echo = cmd.starts_with("cs_show:")
+        let (ok, name, next) = meaning_read_cs_name(store, is_c, src, after)
+        if !ok { return meaning_err("Expected a control sequence for $cmd") }
+        let desc = meaning_of_cs(store, name, false)
+        let label = meaning_format_cs_label(name)
+        return TexDiagnosticStep { next, log: "> $label=$desc.", echo }
+    }
+
+    if cmd == "tl_log:N" || cmd == "tl_log:c" || cmd == "tl_show:N" || cmd == "tl_show:c" {
+        let is_c = cmd.ends_with(":c")
+        let echo = cmd.starts_with("tl_show:")
+        let (ok, name, next) = meaning_read_cs_name(store, is_c, src, after)
+        if !ok { return meaning_err("Expected a variable name for $cmd") }
+        let (found, val, err) = meaning_var_value(store, name)
+        if !found { return meaning_err(err) }
+        let label = meaning_format_cs_label(name)
+        return TexDiagnosticStep { next, log: "> $label=$val.", echo }
+    }
+
+    if cmd == "tl_log:n" || cmd == "tl_show:n" {
+        let echo = cmd == "tl_show:n"
+        let (ok, raw, next) = meaning_read_arg(store, src, after)
+        if !ok { return meaning_err("Expected a token list argument for $cmd") }
+        let val = tex_display_tokens(store, raw)
+        return TexDiagnosticStep { next, log: "> $val.", echo }
+    }
+
+    if cmd == "tl_log:V" || cmd == "tl_log:v" || cmd == "tl_show:V" || cmd == "tl_show:v" {
+        let is_c = cmd.ends_with(":v")
+        let echo = cmd.starts_with("tl_show:")
+        let (ok, name, next) = meaning_read_cs_name(store, is_c, src, after)
+        if !ok { return meaning_err("Expected a variable name for $cmd") }
+        let (found, val, err) = meaning_var_value(store, name)
+        if !found { return meaning_err(err) }
+        return TexDiagnosticStep { next, log: "> $val.", echo }
+    }
+
+    TexDiagnosticStep {}
+}
+
+priv fn meaning_test_enable_syntax(mut store: TexStore) {
+    let chars: Vec<u64> = [9, 10, 13, 32, 34, 58, 94, 95, 124, 126]
+    let cats: Vec<i64> = [9, 9, 9, 9, 12, 11, 7, 11, 12, 10]
+    for i in 0..chars.len() {
+        let cp = chars[i]
+        tex_assign(mut store, TexBinding { name: "cat:$cp", kind: TEX_CATCODE, value: cats[i] }, true)
+    }
+    store.special_codes = true
+}
+
+priv fn meaning_test_run(store: TexStore, cmd: str, rest: str) -> TexDiagnosticStep {
+    let src = "\\$cmd$rest"
+    tex_diagnostic_primitive(store, cmd, src, 1 + cmd.len())
+}
+
+test "meaning and show display macros, parameters, prefixes, and undefined accurately" {
+    let store = TexStore {}
+    tex_assign(mut store, TexBinding {
+        name: "foo", kind: TEX_MACRO, arity: 2, signature: "#1#2", body: "FOO #1 #2",
+    }, true)
+    tex_assign(mut store, TexBinding {
+        name: "@curr@file", kind: TEX_MACRO, body: ".tex",
+    }, true)
+    tex_assign(mut store, TexBinding {
+        name: "prot", kind: TEX_MACRO, value: MEANING_FLAG_PROTECTED, arity: 1,
+        signature: "[#1]", body: "\\par",
+    }, true)
+    tex_assign(mut store, TexBinding {
+        name: "rawargs", kind: TEX_MACRO, arity: 2, signature: "", body: "#1:#2",
+    }, true)
+    tex_assign(mut store, TexBinding {
+        name: "strvar", kind: TEX_MACRO, value: MEANING_FLAG_STR, body: "\\a b",
+    }, true)
+
+    let m_foo = meaning_test_run(store, "meaning", "\\foo")
+    assert m_foo.error.is_empty() && m_foo.next == 12 && m_foo.log.is_empty() && !m_foo.echo
+    assert m_foo.text == "macro:#1#2->FOO #1 #2"
+
+    let s_foo = meaning_test_run(store, "show", "\\foo")
+    assert s_foo.error.is_empty() && s_foo.echo && s_foo.text.is_empty()
+    assert s_foo.log == "> \\foo=macro:\n#1#2->FOO #1 #2."
+
+    let s_curr = meaning_test_run(store, "show", "\\@curr@file")
+    assert s_curr.log == "> \\@curr@file=macro:\n->.tex." && s_curr.echo
+
+    let m_prot = meaning_test_run(store, "meaning", "\\prot")
+    assert m_prot.text == "\\protected macro:[#1]->\\par "
+
+    let m_raw = meaning_test_run(store, "meaning", "\\rawargs")
+    assert m_raw.text == "macro:#1#2->#1:#2"
+
+    let m_str = meaning_test_run(store, "meaning", "\\strvar")
+    assert m_str.text == "macro:->\\a b"
+
+    let s_undef = meaning_test_run(store, "show", "\\doesntexist")
+    assert s_undef.log == "> \\doesntexist=undefined." && s_undef.echo
+
+    let m_rel = meaning_test_run(store, "meaning", "\\relax")
+    assert m_rel.text == "\\relax"
+
+    let m_ch = meaning_test_run(store, "meaning", "a")
+    assert m_ch.text == "the letter a"
+
+    let s_grp = meaning_test_run(store, "show", "{")
+    assert s_grp.log == "> begin-group character {." && s_grp.echo
+
+    let m_unhandled = tex_diagnostic_primitive(store, "unknown", "\\unknown", 8)
+    assert m_unhandled.next == 0 && m_unhandled.error.is_empty() && m_unhandled.log.is_empty()
+}
+
+test "meaning resolves aliases, registers, chardef, and booleans truthfully" {
+    let store = TexStore {}
+    tex_assign(mut store, TexBinding { name: "reg:1:7", kind: TEX_COUNT, value: 42 }, true)
+    tex_assign(mut store, TexBinding { name: "mycnt", kind: TEX_ALIAS, body: "reg:1:7" }, true)
+    tex_assign(mut store, TexBinding { name: "myrelax", kind: TEX_ALIAS, body: "relax" }, true)
+    tex_assign(mut store, TexBinding { name: "myundef", kind: TEX_ALIAS, body: "nope" }, true)
+    tex_assign(mut store, TexBinding { name: "cycA", kind: TEX_ALIAS, body: "cycB" }, true)
+    tex_assign(mut store, TexBinding { name: "cycB", kind: TEX_ALIAS, body: "cycA" }, true)
+    tex_assign(mut store, TexBinding { name: "capA", kind: TEX_CHAR, value: 65 }, true)
+    tex_assign(mut store, TexBinding { name: "zeroC", kind: TEX_CHAR, value: 0 }, true)
+    tex_assign(mut store, TexBinding { name: "ifflag", kind: TEX_BOOL, value: 1 }, true)
+    tex_assign(mut store, TexBinding { name: "ifoff", kind: TEX_BOOL, value: 0 }, true)
+
+    assert meaning_test_run(store, "meaning", "\\mycnt").text == "\\count7"
+    assert meaning_test_run(store, "meaning", "\\myrelax").text == "\\relax"
+    assert meaning_test_run(store, "meaning", "\\myundef").text == "undefined"
+    assert meaning_test_run(store, "meaning", "\\cycA").text == "undefined"
+    assert meaning_test_run(store, "meaning", "\\capA").text == "\\char\"41"
+    assert meaning_test_run(store, "meaning", "\\zeroC").text == "\\char\"0"
+    assert meaning_test_run(store, "meaning", "\\ifflag").text == "\\iftrue"
+    assert meaning_test_run(store, "meaning", "\\ifoff").text == "\\iffalse"
+    assert meaning_test_run(store, "meaning", "\\bgroup").text == "begin-group character {"
+    assert meaning_test_run(store, "meaning", "\\egroup").text == "end-group character }"
+}
+
+test "showthe formats registers, glue, toks, catcode, and expressions" {
+    let store = TexStore {}
+    tex_assign(mut store, TexBinding { name: "reg:1:0", kind: TEX_COUNT, value: 42 }, true)
+    tex_assign(mut store, TexBinding { name: "reg:2:0", kind: TEX_DIMEN, value: 10 * 65536 }, true)
+    tex_assign(mut store, TexBinding {
+        name: "reg:4:0", kind: TEX_GLUE, value: 10 * 65536,
+        flex: TexFlex { plus: 98304, plus_order: 2, minus: 131072, minus_order: 0 },
+    }, true)
+    tex_assign(mut store, TexBinding { name: "reg:3:0", kind: TEX_TOKS, body: "\\typeout{ok}" }, true)
+    tex_assign(mut store, TexBinding { name: "foo", kind: TEX_MACRO, body: "123" }, true)
+
+    let sc = meaning_test_run(store, "showthe", "\\count0")
+    assert sc.error.is_empty() && sc.echo && sc.log == "> 42."
+
+    let sd = meaning_test_run(store, "showthe", "\\dimen0")
+    assert sd.error.is_empty() && sd.echo && sd.log == "> 10.0pt."
+
+    let sg = meaning_test_run(store, "showthe", "\\skip0")
+    assert sg.error.is_empty() && sg.echo && sg.log == "> 10.0pt plus 1.5fill minus 2.0pt."
+
+    let st = meaning_test_run(store, "showthe", "\\toks0")
+    assert st.error.is_empty() && st.echo && st.log == "> \\typeout {ok}."
+
+    let scc = meaning_test_run(store, "showthe", "\\catcode64")
+    assert scc.error.is_empty() && scc.echo && scc.log == "> 12."
+
+    let sn = meaning_test_run(store, "showthe", "\\numexpr 2+3\\relax")
+    assert sn.error.is_empty() && sn.echo && sn.log == "> 5."
+
+    let sde = meaning_test_run(store, "showthe", "\\dimexpr 1pt+2pt\\relax")
+    assert sde.error.is_empty() && sde.echo && sde.log == "> 3.0pt."
+
+    let bad = meaning_test_run(store, "showthe", "\\foo")
+    assert !bad.error.is_empty()
+}
+
+test "expl3 cs_log, cs_show, tl_log, and tl_show match upstream hook log shapes" {
+    let store = TexStore {}
+    meaning_test_enable_syntax(mut store)
+    // The kernel's private commands are read with \makeatletter in effect.
+    tex_assign(mut store, TexBinding { name: "cat:64", kind: TEX_CATCODE, value: 11 }, true)
+    tex_assign(mut store, TexBinding {
+        name: "__hook_toplevel xxx", kind: TEX_MACRO, body: "baz",
+    }, true)
+    tex_assign(mut store, TexBinding {
+        name: "__hook_toplevel enddocument", kind: TEX_MACRO,
+        body: "\\typeout{legacy}\\typeout{baz}",
+    }, true)
+    tex_assign(mut store, TexBinding {
+        name: "@enddocumenthook", kind: TEX_MACRO, body: "",
+    }, true)
+    tex_assign(mut store, TexBinding {
+        name: "g__hook_hook_curr_name_tl", kind: TEX_MACRO, body: "top-level",
+    }, true)
+    tex_assign(mut store, TexBinding {
+        name: "param:fn", kind: TEX_MACRO, arity: 1, signature: "#1", body: "#1",
+    }, true)
+
+    let c1 = meaning_test_run(store, "cs_log:c", "{ __hook_toplevel~xxx }")
+    assert c1.error.is_empty() && !c1.echo
+    assert c1.log == "> \\__hook_toplevel xxx=macro:->baz."
+
+    let c2 = meaning_test_run(store, "cs_log:c", "{ __hook_toplevel~enddocument }")
+    assert c2.error.is_empty() && !c2.echo
+    assert c2.log == "> \\__hook_toplevel enddocument=macro:->\\typeout {legacy}\\typeout {baz}."
+
+    let c3 = meaning_test_run(store, "cs_show:N", "\\__hook_toplevel")
+    assert c3.error.is_empty() && c3.echo && c3.log == "> \\__hook_toplevel=undefined."
+
+    let t1 = meaning_test_run(store, "tl_log:N", "\\@enddocumenthook")
+    assert t1.error.is_empty() && !t1.echo && t1.log == "> \\@enddocumenthook=."
+
+    let t2 = meaning_test_run(store, "tl_show:N", "\\g__hook_hook_curr_name_tl")
+    assert t2.error.is_empty() && t2.echo && t2.log == "> \\g__hook_hook_curr_name_tl=top-level."
+
+    let t3 = meaning_test_run(store, "tl_log:c", "{ g__hook_hook_curr_name_tl }")
+    assert t3.error.is_empty() && !t3.echo && t3.log == "> \\g__hook_hook_curr_name_tl=top-level."
+
+    let t4 = meaning_test_run(store, "tl_log:n", "{\\a~b}")
+    assert t4.error.is_empty() && !t4.echo && t4.log == "> \\a b."
+
+    let t5 = meaning_test_run(store, "tl_show:V", "\\g__hook_hook_curr_name_tl")
+    assert t5.error.is_empty() && t5.echo && t5.log == "> top-level."
+
+    let t6 = meaning_test_run(store, "tl_log:v", "{ g__hook_hook_curr_name_tl }")
+    assert t6.error.is_empty() && !t6.echo && t6.log == "> top-level."
+
+    let t_missing = meaning_test_run(store, "tl_log:N", "\\does_not_exist_tl")
+    assert !t_missing.error.is_empty()
+
+    let t_param = meaning_test_run(store, "tl_log:N", "\\param:fn")
+    assert !t_param.error.is_empty()
+}

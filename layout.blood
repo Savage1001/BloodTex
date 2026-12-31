@@ -153,6 +153,7 @@ pub struct DocumentLayout {
     pub page_records: Vec<PageRecord> = [],
     pub twoside: bool = false,
     pub pdf_options: PdfSettings = PdfSettings {},
+    pub metadata: TexDocumentMetadata = TexDocumentMetadata {},
     pub anchor_pages: Vec<u64> = [],
     pub anchor_y: Vec<u64> = [],
     pub contents: Vec<TocPlacement> = [],
@@ -8086,21 +8087,6 @@ pub fn layout_prepared(
     }
     let typeset_log = std.bytes.Bytes.new()
     typeset_log.push_str(cursor.languages.notices)
-    if preamble_limit > 0 && tex[0..preamble_limit].contains("\\typeout") {
-        let raw_index: u64 = 0
-        let consumed: u64 = 0
-        for tok in scan(tex) {
-            if tok.start >= preamble_limit { break }
-            if tok.start < consumed || env_skip_raw(envs, mut raw_index, tok.start) > tok.start { continue }
-            if tok.kind != TOK_COMMAND || tex[tok.start..tok.start + tok.len] != "\\typeout" { continue }
-            let (ok, message, after) = cli_read_braced(tex, tok.start + tok.len)
-            if ok && after <= preamble_limit {
-                typeset_log.push_str(message)
-                typeset_log.push_byte('\n')
-                consumed = after
-            }
-        }
-    }
     let style_stack: Vec<StyleState> = []
     let correction_depths: Vec<u64> = []
     let inline_pieces: Vec<InlinePiece> = []
@@ -9314,14 +9300,6 @@ pub fn layout_prepared(
                         }
                     }
                     prev_gap_pos = skip_until
-                }
-            } else if cmd == "\\typeout" {
-                let (ok, message, after) = cli_read_braced(tex, end)
-                if ok {
-                    typeset_log.push_str(message)
-                    typeset_log.push_byte('\n')
-                    skip_until = after
-                    prev_gap_pos = after
                 }
             } else if cmd == "\\showhyphens" || cmd == "\\hyphenation" || cmd == "\\babelhyphenation" {
                 let (explicit, lang, next) = cli_read_opt_bracket(tex, end)

@@ -171,9 +171,14 @@ def verify(exe, root):
         r"\begin{document}\LogHook{demo}\UseHook{demo}Text.\end{document}",
         encoding="utf-8",
     )
-    run(named_hooks.name)
+    console = run(named_hooks.name)
     hook_log = named_hooks.with_suffix(".log").read_text(encoding="utf-8")
-    assert "Hook 'demo' execution order: first, second\nfirst\nsecond\nsecond again" in hook_log
+    assert "-> The hook 'demo':" in hook_log and "Code chunks:" not in console
+    assert r">     second -> \typeout {second}\typeout {second again}" in hook_log
+    assert ">     second|first with relation >" in hook_log
+    assert ("> Execution order (after applying rules):\n"
+            ">     first, second.\nfirst\nsecond\nsecond again") in hook_log, hook_log
+    assert hook_log.splitlines().count("second") == 1
     named_hooks.write_text(
         r"\documentclass{article}\NewHook{demo}"
         r"\AddToHook{demo}[a]{A}\AddToHook{demo}[b]{B}\AddToHook{demo}[c]{C}"

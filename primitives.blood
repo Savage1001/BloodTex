@@ -40,20 +40,16 @@ priv fn tex_layout_counter(name: str, declared: Vec<str>) -> bool {
 
 // One store per document. Arguments are expanded on demand in source order.
 // Numeric scans are bounded independently from replacement text expansion.
-priv struct TexHookEntry {
-    name: str,
-    label: str = "top-level",
-    body: str,
-}
-
-priv struct TexHookRule {
-    name: str,
-    before: str,
-    after: str,
-}
-
 priv struct TexMachine {
     store: TexStore = TexStore {},
+    transcript: TexTranscript = TexTranscript {},
+    metadata: TexDocumentMetadata = TexDocumentMetadata {},
+    aux: TexAuxInput = TexAuxInput {},
+    writing: bool = false,
+    backend_ready: bool = false,
+    in_document: bool = false,
+    line: u64 = 1,
+    line_offset: u64 = 0,
     theorem_names: Vec<str> = [],
     global_next: bool = false,
     unless_next: bool = false,
@@ -63,12 +59,14 @@ priv struct TexMachine {
     message: str = "",
     deprecation_on: Vec<str> = [],
     deprecation_off: Vec<str> = [],
-    hooks: Vec<TexHookEntry> = [],
-    hook_rules: Vec<TexHookRule> = [],
+    hooks: TexHooks = TexHooks {},
+    current_files: Vec<str> = [],
 }
 
 pub struct TexExpansion {
     pub text: str,
+    pub transcript: TexTranscript = TexTranscript {},
+    pub metadata: TexDocumentMetadata = TexDocumentMetadata {},
     pub offset: u64 = 0,
     pub message: str = "",
 }
@@ -282,7 +280,8 @@ priv fn tex_defined(store: TexStore, name: str) -> bool {
     if name.is_empty() { return false }
     if tex_binding(store, name) < store.rows.len() { return true }
     let primitives = " relax def edef gdef xdef let expandafter csname endcsname string number the value if ifx ifcat ifnum ifdim iftrue iffalse ifodd ifcase ifdefined ifcsname else fi or numexpr dimexpr unexpanded detokenize noexpand begingroup endgroup bgroup egroup global count dimen toks skip countdef dimendef toksdef skipdef chardef newcount newskip newdimen newtoks catcode multiply advance divide "
-    primitives.contains(" $name ") || cli_is_known_control_word(name)
+    name == "meaning" || name == "show" || name == "showthe" || name == "message"
+        || primitives.contains(" $name ") || cli_is_known_control_word(name)
 }
 
 priv fn tex_compare_tokens(store: TexStore, a: str, b: str, cmd: str) -> bool {
@@ -674,6 +673,12 @@ priv fn tex_command(mut m: TexMachine, src: str, at: u64, after: u64, name: str,
         end = next
     }
     let index = tex_binding(m.store, cmd)
+    if cmd.ends_with("DocumentCommand") || cmd.starts_with("IfBoolean") || cmd.starts_with("IfValue")
+            || cmd.starts_with("IfNoValue") || (index < m.store.rows.len() && m.store.rows[index].kind == TEX_DOCUMENT_COMMAND) {
+        let result = tex_document_command(mut m.store, cmd, src, end)
+        if !result.error.is_empty() { return tex_error(mut m, result.error) }
+        if result.next > 0 { return TexStep { next: result.next, text: result.text, expand: result.expand } }
+    }
     if index < m.store.rows.len() {
         let item = m.store.rows[index]
         if item.kind == TEX_MACRO {
@@ -704,6 +709,9 @@ priv fn tex_command(mut m: TexMachine, src: str, at: u64, after: u64, name: str,
         let (ok, arg, next) = tex_argument(m.store, src, end)
         if ok {
             if cmd == "string" && arg.starts_with("\\") {
+                if m.writing {
+                    return TexStep { next: tex_skip(m.store, src, next), text: arg }
+                }
                 let suffix = arg[1..arg.len()]
                 return TexStep { next, text: "\\textbackslash{}$suffix" }
             }
@@ -752,10 +760,184 @@ priv fn tex_command(mut m: TexMachine, src: str, at: u64, after: u64, name: str,
         let ci = tex_binding(m.store, "counter:$suffix")
         if ci < m.store.rows.len() { return TexStep { next: end, text: tex_format_counter_val(m.store.rows[ci].value, "arabic") } }
     }
+    if cmd == "__hook_if_reversed:nF" || cmd == "__hook_if_reversed:nT" || cmd == "__hook_if_reversed:nTF" {
+        let (has_name, raw, p) = tex_read_group(m.store, src, end)
+        let (has_first, first, q) = tex_read_group(m.store, src, p)
+        let (has_second, second, next) = if cmd.ends_with("TF") { tex_read_group(m.store, src, q) }
+            else { (true, "", q) }
+        if !has_name || !has_first || !has_second { return tex_error(mut m, "Missing hook conditional argument") }
+        let key = cli_trim_reference(raw)
+        let reversed = tex_hook_reversed(m.hooks, key)
+        let take = if cmd.ends_with(":nF") { !reversed } else { reversed }
+        return TexStep { next, text: if take { first } else { second }, expand: true }
+    }
+    if cmd == "__pdf_backend_version_major:" || cmd == "__pdf_backend_version_minor:" {
+        let version = tex_metadata_effective_pdf_version(m.metadata, 1, 4)
+        let part = if cmd.ends_with("major:") { version[0..1] } else { version[2..version.len()] }
+        return TexStep { next: end, text: part.clone() }
+    }
+    if cmd == "GetDocumentProperty" {
+        let (ok, key, next) = tex_read_group(m.store, src, end)
+        if !ok { return tex_error(mut m, "Expected a document property name") }
+        return TexStep { next, text: tex_metadata_property(m.metadata, key), expand: true }
+    }
+    if cmd == "IfDocumentMetadataTF" || cmd == "IfDocumentMetadataT" || cmd == "IfDocumentMetadataF" {
+        let (ok, first, p) = tex_argument(m.store, src, end)
+        if !ok { return tex_error(mut m, "Missing document metadata branch") }
+        let (other, second, next) = if cmd == "IfDocumentMetadataTF" { tex_argument(m.store, src, p) }
+            else { (true, "", p) }
+        if !other { return tex_error(mut m, "Missing document metadata false branch") }
+        let yes = tex_metadata_is_active(m.metadata) != (cmd == "IfDocumentMetadataF")
+        return TexStep { next, text: if yes { first } else { second }, expand: true }
+    }
+    if cmd == "meaning" || (!expand_only && (cmd == "show" || cmd == "showthe"
+            || cmd.starts_with("cs_log:") || cmd.starts_with("cs_show:")
+            || cmd.starts_with("tl_log:") || cmd.starts_with("tl_show:"))) {
+        let diag = tex_diagnostic_primitive(m.store, cmd, src, end)
+        if !diag.error.is_empty() { return tex_error(mut m, diag.error) }
+        if diag.next > 0 {
+            if !diag.log.is_empty() {
+                tex_log_line(mut m.transcript, diag.log, diag.echo)
+                if diag.echo { tex_log_line(mut m.transcript, "l.${m.line}${src[at..diag.next]}", true) }
+            }
+            return TexStep { next: diag.next, text: diag.text }
+        }
+    }
+    if cmd == "CurrentFile" || cmd == "CurrentFilePath" {
+        let n = m.current_files.len()
+        let file = if n == 0 { "" } else { m.current_files[n - 1] }
+        let split: u64 = 0
+        for i in 0..file.len() { if file.byte(i) == '/' { split = i + 1 } }
+        let part = if cmd == "CurrentFile" { file[split..file.len()] } else { file[0..split] }
+        return TexStep { next: end, text: part.clone() }
+    }
+    if (cmd.starts_with("int_") || cmd.starts_with("bool_"))
+            && (!expand_only || cmd.starts_with("int_use:") || cmd.starts_with("int_eval:")
+                || cmd.starts_with("int_to_") || cmd.starts_with("int_compare") || cmd.starts_with("int_if_")
+                || cmd.starts_with("bool_if") || cmd.starts_with("bool_to_str:")) {
+        let token = tex_expl_numbers(mut m.store, cmd, src, end)
+        if !token.error.is_empty() { return tex_error(mut m, token.error) }
+        if token.next > 0 { return TexStep { next: token.next, text: token.text, expand: token.expand } }
+    }
+    if cmd.contains(":") && (!expand_only || cmd.starts_with("use") || cmd.starts_with("exp_not:")
+            || cmd.starts_with("str_") || cmd.starts_with("tl_") || cmd.starts_with("cs_to_str:")
+            || cmd.starts_with("cs_if_")) {
+        let token = tex_expl_tokens(mut m.store, cmd, src, end)
+        if !token.error.is_empty() { return tex_error(mut m, token.error) }
+        if token.next > 0 { return TexStep { next: token.next, text: token.text, expand: token.expand } }
+    }
     if expand_only { return TexStep {} }
-    if cmd == "NewHook" || cmd == "UseHook" || cmd == "AddToHook"
+    if cmd == "__pdf_backend_version_major_gset:n" || cmd == "__pdf_backend_version_minor_gset:n" {
+        let (ok, raw, next) = tex_read_group(m.store, src, end)
+        if !ok { return tex_error(mut m, "Expected a PDF version number") }
+        let part = tex_expand_run(mut m, raw, depth + 1, true)
+        let old = tex_metadata_effective_pdf_version(m.metadata, 1, 4)
+        let v = if cmd.ends_with("major_gset:n") { "$part.${old[2..old.len()]}" } else { "${old[0..1]}.$part" }
+        let err = tex_document_metadata_setkeys(mut m.metadata, "pdfversion=$v")
+        if !err.is_empty() { return tex_error(mut m, err) }
+        return TexStep { next }
+    }
+    if cmd == "DebugShipoutsOn" || cmd == "DebugShipoutsOff" {
+        m.transcript.debug_shipouts = cmd == "DebugShipoutsOn"
+        return TexStep { next: end }
+    }
+    if cmd == "showoutput" {
+        tex_assign(mut m.store, TexBinding { kind: TEX_COUNT, name: "tracingoutput", value: 1 }, false)
+        tex_assign(mut m.store, TexBinding { kind: TEX_COUNT, name: "showboxdepth", value: 1073741823 }, false)
+        tex_assign(mut m.store, TexBinding { kind: TEX_COUNT, name: "showboxbreadth", value: 1073741823 }, false)
+        return TexStep { next: end }
+    }
+    if m.in_document && (cmd == "newpage" || cmd == "clearpage" || cmd == "cleardoublepage") {
+        tex_note_shipout(mut m.transcript, m.store, false)
+        return TexStep {}
+    }
+    if cmd == "DocumentMetadata" || cmd == "SetKeys" {
+        let (named, family, p) = if cmd == "SetKeys" { cli_read_opt_bracket(src, end) }
+            else { (true, "document/metadata", end) }
+        if !named || cli_trim_reference(family) != "document/metadata" { return TexStep {} }
+        let (ok, raw, next) = tex_read_group(m.store, src, p)
+        if !ok { return tex_error(mut m, "Expected document metadata settings") }
+        let num = m.metadata.warnings.len()
+        let err = if cmd == "SetKeys" { tex_document_metadata_setkeys(mut m.metadata, raw) }
+            else { tex_document_metadata(mut m.metadata, raw) }
+        if !err.is_empty() { return tex_error(mut m, err) }
+        for index in num..m.metadata.warnings.len() {
+            tex_log_line(mut m.transcript, m.metadata.warnings[index], true)
+        }
+        return TexStep { next }
+    }
+    if cmd == "AddToDocumentProperties" {
+        let (has_label, label, p) = cli_read_opt_bracket(src, end)
+        let (has_key, key, q) = tex_read_group(m.store, src, p)
+        let (ok, value, next) = tex_read_group(m.store, src, q)
+        if !has_key || !ok { return tex_error(mut m, "Expected a document property name and value") }
+        let prefix = if has_label && !cli_trim_reference(label).is_empty() { label } else { "top-level" }
+        tex_metadata_set_property(mut m.metadata, "$prefix/$key", value)
+        return TexStep { next }
+    }
+    if cmd == "ShowDocumentProperties" || cmd == "LogDocumentProperties" {
+        tex_log_line(mut m.transcript, tex_metadata_format_properties(m.metadata), cmd == "ShowDocumentProperties")
+        return TexStep { next: end }
+    }
+    if cmd == "bloodfileopen" || cmd == "bloodfileclose" {
+        let (ok, raw, next) = tex_read_group(m.store, src, end)
+        if !ok { return tex_error(mut m, "Missing file name in input stream") }
+        tex_log_file(mut m.transcript, raw, cmd == "bloodfileopen")
+        return TexStep { next }
+    }
+    if cmd == "bloodfileenter" || cmd == "bloodfileleave" {
+        let (ok, raw, next) = tex_read_group(m.store, src, end)
+        if !ok { return tex_error(mut m, "Missing file context") }
+        if cmd == "bloodfileenter" { m.current_files.push(raw) }
+        else if !m.current_files.is_empty() { m.current_files.truncate(m.current_files.len() - 1) }
+        return TexStep { next }
+    }
+    if cmd == "typeout" || cmd == "message" || cmd == "iow_term:n" || cmd == "iow_log:n"
+            || cmd == "iow_term:e" || cmd == "iow_log:e" {
+        let (ok, raw, next) = tex_read_group(m.store, src, end)
+        if !ok { return tex_error(mut m, "Expected a braced message") }
+        m.writing = true
+        let value = if cmd.ends_with(":n") { tex_display_tokens(m.store, raw) }
+            else { tex_expand_run(mut m, raw, depth + 1, true) }
+        m.writing = false
+        if cmd == "message" {
+            if !m.transcript.pending.is_empty() { m.transcript.pending.push(" ") }
+            m.transcript.pending.push(value)
+        } else {
+            tex_log_line(mut m.transcript, value, !cmd.starts_with("iow_log:"))
+        }
+        return TexStep { next }
+    }
+    if cmd == "sys_ensure_backend:" || cmd == "sys_load_backend:n" {
+        let (ok, requested, next) = if cmd == "sys_load_backend:n" { tex_read_group(m.store, src, end) }
+            else { (true, "", end) }
+        let driver = cli_trim_reference(requested)
+        if !ok || (!driver.is_empty() && driver != "pdftex") {
+            return tex_error(mut m, "Unsupported L3 backend '$driver'")
+        }
+        let code = tex_activate_backend(mut m, depth)
+        return TexStep { next, text: code }
+    }
+    if cmd == "__hook_initialize_hook_code:n" || cmd == "__hook_update_hook_code:n" {
+        let (ok, hook, next) = tex_read_group(m.store, src, end)
+        if !ok { return tex_error(mut m, "Missing hook name") }
+        tex_update_hook(mut m, cli_trim_reference(hook))
+        return TexStep { next }
+    }
+    if cmd == "documentclass" || cmd == "documentstyle" {
+        tex_metadata_note_documentclass(mut m.metadata)
+        let (_, _, p) = cli_read_opt_bracket(src, end)
+        let (ok, raw, next) = cli_read_braced(src, p)
+        if ok {
+            let options = layout_parse_preamble_options(src[at..next], next - at)
+            tex_init_class(mut m.transcript, mut m.store, cli_trim_reference(raw), options.base_size)
+            return TexStep { next, text: src[at..next].clone() }
+        }
+    }
+    if cmd.contains("Hook") || cmd.starts_with("hook_")
             || cmd == "AtBeginDocument" || cmd == "AtEndDocument"
-            || cmd == "DeclareHookRule" || cmd == "LogHook" || cmd == "ShowHook" {
+            || cmd == "AtBeginEnvironment" || cmd == "AtEndEnvironment"
+            || cmd == "BeforeBeginEnvironment" || cmd == "AfterEndEnvironment" {
         return tex_hook_command(mut m, cmd, src, end, depth)
     }
     if cmd == "ExplSyntaxOn" || cmd == "ExplSyntaxOff" {
@@ -816,18 +998,39 @@ priv fn tex_command(mut m: TexMachine, src: str, at: u64, after: u64, name: str,
         if ok {
             let raw = src[at..next]
             if env == "document" {
-                let hook = if cmd == "begin" { "begindocument" } else { "enddocument" }
-                let code = tex_run_hook(mut m, hook, depth)
-                return TexStep { next, text: if cmd == "begin" { "$raw$code" } else { "$code$raw" } }
+                if cmd == "begin" {
+                    let init = tex_activate_backend(mut m, depth)
+                    m.in_document = true
+                    let names: Vec<str> = []
+                    for chunk in m.hooks.chunks {
+                        if !names.contains(chunk.name) { names.push(chunk.name.clone()) }
+                    }
+                    for name in names { tex_update_hook(mut m, name) }
+                    let before = tex_use_hook(mut m, "begindocument/before", depth, true)
+                    tex_log_document_start(mut m.transcript, m.aux, m.line)
+                    let main = tex_use_hook(mut m, "begindocument", depth, true)
+                    let last = tex_use_hook(mut m, "begindocument/end", depth, true)
+                    return TexStep { next, text: "$raw$init$before$main$last" }
+                }
+                let code = tex_use_hook(mut m, "enddocument", depth, true)
+                tex_note_shipout(mut m.transcript, m.store, true)
+                let last = tex_use_hook(mut m, "enddocument/afterlastpage", depth, true)
+                if !m.aux.name.is_empty() { tex_log_line(mut m.transcript, "(${m.aux.name})", false) }
+                let aux = tex_use_hook(mut m, "enddocument/afteraux", depth, true)
+                let info = tex_use_hook(mut m, "enddocument/info", depth, true)
+                let finish = tex_use_hook(mut m, "enddocument/end", depth, true)
+                return TexStep { next, text: "$code$last$aux$info$finish$raw" }
             }
             if cmd == "begin" {
+                let before = tex_run_hook(mut m, "env/$env/before", depth)
                 tex_group_open(mut m.store)
                 let code = tex_run_hook(mut m, "env/$env/begin", depth)
-                return TexStep { next, text: "$raw$code" }
+                return TexStep { next, text: "$before$raw$code" }
             }
             let code = tex_run_hook(mut m, "env/$env/end", depth)
             tex_group_close(mut m.store)
-            return TexStep { next, text: "$code$raw" }
+            let outside = tex_run_hook(mut m, "env/$env/after", depth)
+            return TexStep { next, text: "$code$raw$outside" }
         }
     }
     if cmd == "relax" || cmd == "long" || cmd == "protected" || cmd == "outer" { return TexStep { next: end } }
@@ -890,116 +1093,190 @@ priv fn tex_command(mut m: TexMachine, src: str, at: u64, after: u64, name: str,
 }
 
 
-priv fn tex_hook_order(mut m: TexMachine, name: str) -> Vec<str> {
-    let pending: Vec<str> = []
-    for entry in m.hooks {
-        if entry.name == name && !pending.contains(entry.label) { pending.push(entry.label.clone()) }
-    }
-    let order: Vec<str> = []
-    while order.len() < pending.len() {
-        let candidate = ""
-        for label in pending {
-            if order.contains(label) { continue }
-            let blocked = false
-            for rule in m.hook_rules {
-                if rule.name == name && rule.after == label && pending.contains(rule.before)
-                        && !order.contains(rule.before) { blocked = true; break }
-            }
-            if !blocked {
-                candidate = label.clone()
-                if label != "top-level" { break }
-            }
-        }
-        if candidate.is_empty() {
-            let _ = tex_error(mut m, "Cyclic ordering rules for hook '$name'")
-            return []
-        }
-        order.push(candidate)
-    }
-    order
+priv fn tex_activate_backend(mut m: TexMachine, depth: u64) -> str {
+    if m.backend_ready { return "" }
+    m.backend_ready = true
+    let file = tex_backend_filename()
+    m.current_files.push(file.clone())
+    let before = tex_run_hook(mut m, "file/before", depth)
+    let start = tex_run_hook(mut m, "file/$file/before", depth)
+    tex_init_backend(mut m.transcript, mut m.store)
+    let finish = tex_run_hook(mut m, "file/$file/after", depth)
+    let after = tex_run_hook(mut m, "file/after", depth)
+    m.current_files.truncate(m.current_files.len() - 1)
+    "$before$start$finish$after"
 }
 
-priv fn tex_run_hook(mut m: TexMachine, name: str, depth: u64) -> str {
-    if m.hooks.is_empty() { return "" }
-    let order = tex_hook_order(mut m, name)
-    let body = std.bytes.Bytes.new()
-    for label in order {
-        for entry in m.hooks {
-            if entry.name == name && entry.label == label {
-                body.push_str(entry.body)
-                body.push_byte('\n')
-            }
-        }
+priv fn tex_update_hook(mut m: TexMachine, name: str) {
+    let plan = tex_hook_plan(m.hooks, name, mut m.transcript, true, m.line)
+    if !plan.error.is_empty() { let _ = tex_error(mut m, plan.error) }
+}
+
+priv fn tex_use_hook(mut m: TexMachine, name: str, depth: u64, consume: bool) -> str {
+    if !tex_hook_usable(m.hooks, name) || m.hooks.consumed.contains(name) { return "" }
+    if tex_hook_empty(m.hooks, name) {
+        if consume { m.hooks.consumed.push(name.clone()) }
+        return ""
     }
-    let code = body.into_str_lossy()
+    let plan = tex_hook_plan(m.hooks, name, mut m.transcript, !m.in_document, m.line)
+    if !plan.error.is_empty() {
+        let _ = tex_error(mut m, plan.error)
+        return ""
+    }
+    let code = tex_hook_code(mut m.hooks, name, plan, consume)
     if code.is_empty() { return "" }
     tex_expand_run(mut m, code, depth + 1, false)
 }
 
+priv fn tex_run_hook(mut m: TexMachine, name: str, depth: u64) -> str {
+    tex_use_hook(mut m, name, depth, false)
+}
+
+priv fn tex_register_hook(mut m: TexMachine, name: str, label: str, body: str, once: bool, next: u64) -> TexStep {
+    if label.is_empty() && !once { return tex_error(mut m, "Hook label cannot be empty") }
+    if m.hooks.consumed.contains(name) { return TexStep { next, text: body.clone(), expand: true } }
+    let display = tex_display_tokens(m.store, body)
+    if m.hooks.debug {
+        let target = if once { "next invocation only" } else { label }
+        tex_log_line(mut m.transcript, "[lthooks] Add to hook '$name' ($target) on input line ${m.line}", true)
+        tex_log_line(mut m.transcript, "[lthooks]    <- $display", true)
+    }
+    tex_hook_add(mut m.hooks, name, label, body, display, once)
+    if m.in_document && !once { tex_update_hook(mut m, name) }
+    TexStep { next }
+}
+
+priv fn tex_hook_label(m: TexMachine, name: str) -> str {
+    let key = cli_trim_reference(name)
+    if key == "." { return m.hooks.label.clone() }
+    if key.starts_with("./") { return "${m.hooks.label}${key[1..key.len()]}" }
+    key
+}
+
 priv fn tex_hook_command(mut m: TexMachine, cmd: str, src: str, end: u64, depth: u64) -> TexStep {
+    if cmd == "DebugHooksOn" || cmd == "DebugHooksOff" || cmd == "hook_debug_on:" || cmd == "hook_debug_off:" {
+        m.hooks.debug = cmd == "DebugHooksOn" || cmd == "hook_debug_on:"
+        return TexStep { next: end }
+    }
+    if cmd == "PopDefaultHookLabel" || cmd == "hook_pop_default_label:" {
+        let n = m.hooks.defaults.len()
+        if n == 0 { return tex_error(mut m, "Cannot pop an empty hook label stack") }
+        m.hooks.label = m.hooks.defaults[n - 1].clone()
+        m.hooks.defaults.truncate(n - 1)
+        return TexStep { next: end }
+    }
+    if cmd.ends_with("Environment") {
+        let (explicit, label, p) = cli_read_opt_bracket(src, end)
+        let (ok_env, env, q) = tex_read_group(m.store, src, p)
+        let (ok_code, body, after) = tex_read_group(m.store, src, q)
+        if !ok_env || !ok_code { return tex_error(mut m, "Expected an environment name and hook code") }
+        let phase = if cmd == "BeforeBeginEnvironment" { "before" }
+            else if cmd == "AtBeginEnvironment" { "begin" }
+            else if cmd == "AtEndEnvironment" { "end" } else { "after" }
+        let key = if explicit { tex_hook_label(m, label) } else { m.hooks.label.clone() }
+        return tex_register_hook(mut m, "env/$env/$phase", key, body, false, after)
+    }
     let (ok, raw, next) = tex_read_group(m.store, src, end)
-    if !ok { return tex_error(mut m, "Expected a braced hook argument") }
+    if !ok { return TexStep {} }
     if cmd == "AtBeginDocument" || cmd == "AtEndDocument" {
         let name = if cmd == "AtBeginDocument" { "begindocument" } else { "enddocument" }
-        m.hooks.push(TexHookEntry { name, body: raw })
+        let label = m.hooks.label.clone()
+        return tex_register_hook(mut m, name, label, raw, false, next)
+    }
+    let using_hook = cmd == "UseHook" || cmd == "hook_use:n" || cmd == "UseOneTimeHook" || cmd == "hook_use_once:n"
+    let name = if using_hook { cli_trim_reference(raw) } else {
+        let expanded = tex_expand_run(mut m, raw, depth + 1, true)
+        tex_hook_label(m, expanded)
+    }
+    if cmd == "PushDefaultHookLabel" || cmd == "SetDefaultHookLabel"
+            || cmd == "hook_push_default_label:n" || cmd == "hook_set_default_label:n" {
+        if cmd == "PushDefaultHookLabel" || cmd == "hook_push_default_label:n" {
+            m.hooks.defaults.push(m.hooks.label.clone())
+        }
+        m.hooks.label = name
         return TexStep { next }
     }
-    let name = cli_trim_reference(raw)
-    if cmd == "DeclareHookRule" {
+    if cmd == "DeclareHookRule" || cmd == "hook_gset_rule:nnnn" {
         let (ok_left, left, p) = tex_read_group(m.store, src, next)
         let (ok_relation, relation, q) = tex_read_group(m.store, src, p)
         let (ok_right, right, after) = tex_read_group(m.store, src, q)
         if !ok_left || !ok_relation || !ok_right {
             return tex_error(mut m, "Expected two labels and a hook ordering relation")
         }
-        let a = cli_trim_reference(left)
-        let b = cli_trim_reference(right)
-        let kind = cli_trim_reference(relation)
-        if a.is_empty() || b.is_empty() || (kind != "before" && kind != "after" && kind != "unrelated") {
+        let a = tex_hook_label(m, left)
+        let b = tex_hook_label(m, right)
+        if !tex_hook_rule(mut m.hooks, name, a, cli_trim_reference(relation), b) {
             return tex_error(mut m, "Invalid or unsupported hook ordering rule")
         }
-        let rules: Vec<TexHookRule> = []
-        for rule in m.hook_rules {
-            if rule.name == name && ((rule.before == a && rule.after == b)
-                    || (rule.before == b && rule.after == a)) { continue }
-            rules.push(TexHookRule {
-                name: rule.name.clone(), before: rule.before.clone(), after: rule.after.clone(),
-            })
-        }
-        if kind == "before" {
-            rules.push(TexHookRule { name, before: a, after: b })
-        } else if kind == "after" {
-            rules.push(TexHookRule { name, before: b, after: a })
-        }
-        m.hook_rules = move rules
+        if m.in_document { tex_update_hook(mut m, name) }
         return TexStep { next: after }
     }
-    if cmd == "LogHook" || cmd == "ShowHook" {
-        let order = tex_hook_order(mut m, name)
-        let labels = std.bytes.Bytes.new()
-        for label in order {
-            if labels.len() > 0 { labels.push_str(", ") }
-            labels.push_str(label)
+    if cmd == "LogHook" || cmd == "ShowHook" || cmd == "hook_show:n" || cmd == "hook_log:n" {
+        let plan = tex_hook_plan(m.hooks, name, mut m.transcript, !m.in_document, m.line)
+        if !plan.error.is_empty() { return tex_error(mut m, plan.error) }
+        let show = cmd == "ShowHook" || cmd == "hook_show:n"
+        tex_hook_log(m.hooks, name, plan, mut m.transcript, show)
+        if show {
+            let context = src[end..next]
+            tex_log_line(mut m.transcript, "<recently read> }\nl.${m.line}\\${cmd}$context", true)
         }
-        let list = labels.into_str_lossy()
-        return TexStep { next, text: "\\typeout{Hook '$name' execution order: $list}" }
-    }
-    if cmd == "NewHook" {
-        let key = "declared-hook:$name"
-        if tex_binding(m.store, key) < m.store.rows.len() {
-            return tex_error(mut m, "Hook '$name' is already declared")
-        }
-        tex_assign(mut m.store, TexBinding { name: key, kind: TEX_BOOL, value: 1 }, true)
         return TexStep { next }
     }
-    if cmd == "UseHook" { return TexStep { next, text: tex_run_hook(mut m, name, depth) } }
-    let (explicit, raw_label, body_start) = cli_read_opt_bracket(src, next)
+    if cmd == "NewHook" || cmd == "NewReversedHook" || cmd == "NewMirroredHookPair"
+            || cmd == "hook_new:n" || cmd == "hook_new_reversed:n" || cmd == "hook_new_pair:nn" {
+        if tex_hook_usable(m.hooks, name) { return tex_error(mut m, "Hook '$name' is already declared") }
+        tex_hook_declare(mut m.hooks, name, cmd == "NewReversedHook" || cmd == "hook_new_reversed:n")
+        if cmd == "NewMirroredHookPair" || cmd == "hook_new_pair:nn" {
+            let (second, other, after) = tex_read_group(m.store, src, next)
+            if !second { return tex_error(mut m, "Expected a second hook name") }
+            let reversed = tex_hook_label(m, other)
+            if tex_hook_usable(m.hooks, reversed) { return tex_error(mut m, "Hook '$reversed' is already declared") }
+            tex_hook_declare(mut m.hooks, reversed, true)
+            return TexStep { next: after }
+        }
+        return TexStep { next }
+    }
+    if cmd == "ActivateGenericHook" || cmd == "hook_activate_generic:n" {
+        if m.hooks.disabled.contains(name) {
+            tex_log_line(mut m.transcript, "LaTeX hooks Warning: Cannot activate hook '$name' because it is disabled!", true)
+        } else { tex_hook_declare(mut m.hooks, name, false) }
+        return TexStep { next }
+    }
+    if cmd == "DisableGenericHook" || cmd == "hook_disable_generic:n" {
+        if !m.hooks.disabled.contains(name) { m.hooks.disabled.push(name) }
+        return TexStep { next }
+    }
+    if using_hook {
+        let consume = cmd == "UseOneTimeHook" || cmd == "hook_use_once:n"
+        return TexStep { next, text: tex_use_hook(mut m, name, depth, consume) }
+    }
+    if cmd == "ClearHookNext" || cmd == "hook_gclear_next_code:n" {
+        let _ = tex_hook_remove(mut m.hooks, name, "", true)
+        return TexStep { next }
+    }
+    if cmd == "IfHookEmptyTF" || cmd == "IfHookExistsTF" || cmd == "hook_if_empty:nTF" || cmd == "hook_if_exist:nTF" {
+        let (ok_yes, yes, p) = tex_read_group(m.store, src, next)
+        let (ok_no, no, q) = tex_read_group(m.store, src, p)
+        if !ok_yes || !ok_no { return tex_error(mut m, "Expected two conditional hook branches") }
+        let selected = if cmd.contains("Empty") || cmd.contains("empty") { tex_hook_empty(m.hooks, name) }
+            else { tex_hook_usable(m.hooks, name) }
+        return TexStep { next: q, text: if selected { yes } else { no }, expand: true }
+    }
+    let once = cmd == "AddToHookNext" || cmd == "hook_gput_next_code:nn"
+    let remove = cmd == "RemoveFromHook" || cmd == "hook_gremove_code:nn"
+    if !once && !remove && cmd != "AddToHook" && cmd != "hook_gput_code:nnn" { return TexStep {} }
+    let (explicit, raw_label, body_start) = if once { (false, "", next) }
+        else if cmd.starts_with("hook_") { tex_read_group(m.store, src, next) }
+        else { cli_read_opt_bracket(src, next) }
+    let label = if explicit { tex_hook_label(m, raw_label) } else { m.hooks.label.clone() }
+    if remove {
+        let _ = tex_hook_remove(mut m.hooks, name, label, false)
+        if m.in_document { tex_update_hook(mut m, name) }
+        return TexStep { next: body_start }
+    }
     let (ok_body, body, after) = tex_read_group(m.store, src, body_start)
     if !ok_body { return tex_error(mut m, "Expected hook code in braces") }
-    let label = if explicit { cli_trim_reference(raw_label) } else { "top-level" }
-    if label.is_empty() { return tex_error(mut m, "Hook label cannot be empty") }
-    m.hooks.push(TexHookEntry { name, label, body })
-    TexStep { next: after }
+    tex_register_hook(mut m, name, label, body, once, after)
 }
 
 priv fn tex_debug_options(mut m: TexMachine, src: str, end: u64, enabled: bool) -> TexStep {
@@ -1097,6 +1374,12 @@ priv fn tex_expand_run(mut m: TexMachine, src: str, depth: u64, expand_only: boo
             continue
         }
         if cat == 0 || cat == 13 {
+            if depth == 0 {
+                while m.line_offset < i {
+                    if src.byte(m.line_offset) == '\n' { m.line += 1 }
+                    m.line_offset += 1
+                }
+            }
             let (cmd, end) = tex_name_at(m.store, src, i)
             if cmd.is_empty() || end <= i { out.push_byte(b); i += 1; continue }
             if cmd == "verb" {
@@ -1166,18 +1449,53 @@ pub fn tex_needs_expansion(src: str) -> bool {
         || src.contains("\\NewHook") || src.contains("\\UseHook") || src.contains("\\AddToHook")
         || src.contains("\\AtBeginDocument") || src.contains("\\AtEndDocument")
         || src.contains("\\DeclareHookRule") || src.contains("\\LogHook") || src.contains("\\ShowHook")
+        || src.contains("\\typeout") || src.contains("\\message") || src.contains("\\bloodfileopen")
+        || src.contains("\\meaning") || src.contains("\\show")
+        || src.contains("\\tracingoutput") || src.contains("\\DebugShipouts")
+        || src.contains("DocumentMetadata") || src.contains("DocumentPropert") || src.contains("\\SetKeys")
+        || src.contains("DocumentCommand")
+        || src.contains("Hook") || src.contains("BeginEnvironment") || src.contains("EndEnvironment")
 }
 
 pub fn tex_expand_source(tex: str) -> TexExpansion {
-    if !tex_needs_expansion(tex) { return TexExpansion { text: tex.clone() } }
+    tex_expand_job(tex, TexAuxInput {})
+}
+
+pub fn tex_expand_job(tex: str, aux: TexAuxInput) -> TexExpansion {
+    if !tex_needs_expansion(tex) {
+        let transcript = TexTranscript {}
+        if tex.contains("\\documentclass") {
+            let opts = layout_parse_preamble_options(tex, tex.len())
+            if opts.has_class {
+                let store = TexStore {}
+                tex_init_class(mut transcript, mut store, opts.doc_class, opts.base_size)
+                tex_init_backend(mut transcript, mut store)
+                for token in scan(tex) {
+                    if token.kind == TOK_COMMAND && tex[token.start..token.start + token.len] == "\\begin" {
+                        let (ok, env, _) = cli_read_braced(tex, token.start + token.len)
+                        if ok && env == "document" {
+                            tex_log_document_start(mut transcript, aux, uni_pos_at(tex, token.start).line)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        return TexExpansion { text: tex.clone(), transcript }
+    }
     let options = layout_parse_preamble_options(tex, tex.len())
-    let m = TexMachine {}
+    let m = TexMachine { aux: TexAuxInput { name: aux.name.clone(), exists: aux.exists } }
     tex_assign(mut m.store, TexBinding { kind: TEX_DIMEN, name: "fboxsep", value: 3 * 65536 }, true)
     tex_assign(mut m.store, TexBinding { kind: TEX_COUNT, name: "hbadness", value: 1000 }, true)
+    tex_assign(mut m.store, TexBinding { kind: TEX_COUNT, name: "tracingoutput" }, true)
+    tex_assign(mut m.store, TexBinding { kind: TEX_COUNT, name: "showboxdepth", value: 3 }, true)
+    tex_assign(mut m.store, TexBinding { kind: TEX_COUNT, name: "showboxbreadth", value: 5 }, true)
+    tex_assign(mut m.store, TexBinding { kind: TEX_DIMEN, name: "maxdimen", value: 1073741823 }, true)
     if options.base_size == 11 { m.store.em = 717621; m.store.ex = 308974 }
     if options.base_size == 12 { m.store.em = 770040; m.store.ex = 338603 }
     let text = tex_expand_run(mut m, tex, 0, false)
-    TexExpansion { text, offset: m.offset, message: m.message }
+    tex_flush_messages(mut m.transcript)
+    TexExpansion { text, offset: m.offset, message: m.message, transcript: m.transcript, metadata: m.metadata }
 }
 
 test "expandafter expands primitives, comment stays raw and counters trigger expansion" {

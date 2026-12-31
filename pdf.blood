@@ -2178,8 +2178,9 @@ priv fn write_pdf_impl(doc: DocumentLayout, font: PdfUnicodeFont, type1_fonts: V
     // Reserve slot 0 for the free head entry in xref.
     offsets.push(0)
 
-    // 16-bit image components require PDF 1.5.
-    out.push_str(if images.forms { "%PDF-1.7\n%" } else if images.deep { "%PDF-1.5\n%" } else { "%PDF-1.4\n%" })
+    // 16-bit image components require PDF 1.5; form XObjects require PDF 1.7.
+    let min_minor: u64 = if images.forms { 7 } else if images.deep { 5 } else { 4 }
+    out.push_str(tex_metadata_pdf_header(doc.metadata, 1, min_minor))
     out.push_byte(226)
     out.push_byte(227)
     out.push_byte(207)
@@ -2189,6 +2190,8 @@ priv fn write_pdf_impl(doc: DocumentLayout, font: PdfUnicodeFont, type1_fonts: V
     // Object 1: Catalog.
     push_obj_header(mut out, mut offsets, 1)
     out.push_str("<< /Type /Catalog /Pages 2 0 R")
+    let lang = tex_metadata_lang(doc.metadata)
+    if !lang.is_empty() { pdf_info_string(mut out, "Lang", lang) }
     if has_outlines { pdf_object_ref(mut out, "Outlines", outline_root_id) }
     if doc.pdf_options.display_title { out.push_str(" /ViewerPreferences << /DisplayDocTitle true >>") }
     pdf_label_ranges(mut out, doc.page_ranges)
@@ -3589,4 +3592,59 @@ test "pdf closes ActualText BDC before transform and at stream end" {
     }
     assert bdc_count == 2 && emc_count == 2
     assert_valid_xref_and_offsets(view, 6)
+}
+
+test "pdf metadata defaults keep PDF 1.4 without /Lang or tagging dicts" {
+    let doc = DocumentLayout { page_width: PAGE_WIDTH, page_height: PAGE_HEIGHT, page_count: 1, lines: [], rules: [], vectors: [], links: [], outlines: [], images: [], doc_title: "", doc_author: "" }
+    let pdf = write_pdf(doc)
+    let view = pdf.view_of()
+    assert std.bytes.starts_with(view, std.bytes.of_str("%PDF-1.4\n").view_of())
+    assert !contains_ascii(view, "/Lang")
+    assert !contains_ascii(view, "/StructTreeRoot")
+    assert !contains_ascii(view, "/MarkInfo")
+    assert_valid_xref_and_offsets(view, 6)
+}
+
+test "pdf metadata emits safe /Lang and content-aware PDF version header" {
+    let meta = TexDocumentMetadata {}
+    assert tex_document_metadata(mut meta, "lang=en-US,pdfversion=1.6,tagging=on,pdfstandard=UA-2").is_empty()
+    let doc = DocumentLayout { metadata: meta, page_width: PAGE_WIDTH, page_height: PAGE_HEIGHT, page_count: 1, lines: [], rules: [], vectors: [], links: [], outlines: [], images: [], doc_title: "", doc_author: "" }
+    let pdf = write_pdf(doc)
+    let view = pdf.view_of()
+    // UA-2 forces metadata pdfversion to 2.0; no unsupported tagging or XMP dicts are emitted.
+    assert std.bytes.starts_with(view, std.bytes.of_str("%PDF-2.0\n").view_of())
+    assert contains_ascii(view, "/Lang (en-US)")
+    assert !contains_ascii(view, "/StructTreeRoot")
+    assert !contains_ascii(view, "/MarkInfo")
+    assert !contains_ascii(view, "/Metadata")
+    assert_valid_xref_and_offsets(view, 6)
+
+    let esc_meta = TexDocumentMetadata {}
+    assert tex_document_metadata(mut esc_meta, "lang={en(1)\\test},pdfversion=1.3").is_empty()
+    let esc_doc = DocumentLayout { metadata: esc_meta, page_width: PAGE_WIDTH, page_height: PAGE_HEIGHT, page_count: 1, lines: [], rules: [], vectors: [], links: [], outlines: [], images: [], doc_title: "", doc_author: "" }
+    let esc_pdf = write_pdf(esc_doc)
+    let esc_view = esc_pdf.view_of()
+    // Requested 1.3 is clamped to content minimum 1.4, and specials in /Lang are escaped.
+    assert std.bytes.starts_with(esc_view, std.bytes.of_str("%PDF-1.4\n").view_of())
+    assert contains_ascii(esc_view, "/Lang (en\\(1\\)\\\\test)")
+    assert_valid_xref_and_offsets(esc_view, 6)
+
+    let uni_meta = TexDocumentMetadata {}
+    assert tex_document_metadata(mut uni_meta, "lang=fr-é,pdfversion=1.6").is_empty()
+    let uni_doc = DocumentLayout { metadata: uni_meta, page_width: PAGE_WIDTH, page_height: PAGE_HEIGHT, page_count: 1, lines: [], rules: [], vectors: [], links: [], outlines: [], images: [], doc_title: "", doc_author: "" }
+    let uni_pdf = write_pdf(uni_doc)
+    let uni_view = uni_pdf.view_of()
+    assert std.bytes.starts_with(uni_view, std.bytes.of_str("%PDF-1.6\n").view_of())
+    assert contains_ascii(uni_view, "/Lang <FEFF00660072002D00E9>")
+    assert_valid_xref_and_offsets(uni_view, 6)
+
+    let deep_meta = TexDocumentMetadata {}
+    assert tex_document_metadata(mut deep_meta, "pdfversion=1.4").is_empty()
+    let deep_img = PdfImage { page: 0, x_x100: 0, y_x100: 0, w_x100: 100, h_x100: 100, pixel_w: 1, pixel_h: 1, bits_per_comp: 16, colors: 1, is_jpeg: false, data: [0, 0] }
+    let deep_doc = DocumentLayout { metadata: deep_meta, page_width: PAGE_WIDTH, page_height: PAGE_HEIGHT, page_count: 1, lines: [], rules: [], vectors: [], links: [], outlines: [], images: [deep_img], doc_title: "", doc_author: "" }
+    let deep_pdf = write_pdf(deep_doc)
+    let deep_view = deep_pdf.view_of()
+    // 16-bit image raises content minimum to 1.5 even when metadata asks for 1.4.
+    assert std.bytes.starts_with(deep_view, std.bytes.of_str("%PDF-1.5\n").view_of())
+    assert_valid_xref_and_offsets(deep_view, 7)
 }
