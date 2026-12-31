@@ -420,6 +420,23 @@ class RunCaseAndReportTests(unittest.TestCase):
              mock.patch.object(v, "inspect_pdf", side_effect=fake_inspect):
             return v.run_case(root, case, root.parent / "out", reference, "bloodtex.exe", 1, 5)
 
+    def test_bloodtex_nonstop_exit_needs_an_exact_diagnostic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "upstream"
+            case = self._setup_upstream(
+                root, "\\documentclass{article}\n\\begin{document}\n\\START\n\\END\n\\end{document}\n",
+                ["! Expected diagnostic."],
+            )
+            good = self._run_mocked(root, case, bt_ok=False, bt_log=["! Expected diagnostic."])
+            self.assertEqual(good["status"], "passed")
+            self.assertFalse(good["bloodtex"]["run"]["ok"])
+            self.assertTrue(good["bloodtex"]["verified_diagnostic_exit"])
+            for actual in (None, ["! Different diagnostic."],
+                           ["! Expected diagnostic.", "! Extra error."]):
+                bad = self._run_mocked(root, case, bt_ok=False, bt_log=actual)
+                self.assertEqual(bad["status"], "failed")
+                self.assertFalse(bad["bloodtex"]["verified_diagnostic_exit"])
+
     def test_pdf_producing_case_checks_both_pdf_and_log(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "upstream"

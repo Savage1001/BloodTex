@@ -1,0 +1,196 @@
+namespace bloodtex
+
+// Page building and the output routine operate on logical pages. A raw
+// shipout inserts a sheet without advancing the logical page number, and a
+// discarded output box does the reverse. Keep that distinction in the PDF,
+// references and SyncTeX as well as the transcript.
+priv struct ShipoutSheet {
+    source: u64,
+    replace: bool = false,
+    payload: TexBox = TexBox {},
+}
+
+priv fn shipout_position(positions: Vec<u64>, source: u64) -> u64 {
+    if source < positions.len() { return positions[source] }
+    if positions.is_empty() { return 0 }
+    positions[positions.len() - 1]
+}
+
+priv fn shipout_sync_offset(offsets: Vec<u64>, index: u64) -> u64 {
+    if index < offsets.len() { offsets[index] } else { 0 }
+}
+
+priv fn shipout_box_lines(mut lines: Vec<PositionedLine>, box: TexBox, dest: u64, frame: PageFrame) {
+    let size = if box.font_size > 0 { box.font_size } else { frame.base_size }
+    let x = 72 + box.shift_x / 65536
+    let y = (frame.sheet_height() / 100).to_i64() - 72 - size.to_i64() - box.shift_y / 65536
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= box.content.len() {
+        if i == box.content.len() || box.content.byte(i) == '\n' {
+            if i > start {
+                lines.push(PositionedLine {
+                    page: dest, x: if x > 0 { x.to_u64() } else { 0 },
+                    y: if y > 0 { y.to_u64() } else { 0 },
+                    font_size: size, font_id: box.font_id,
+                    text: box.content[start..i].clone(),
+                    color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0,
+                })
+            }
+            y -= (size * 6 / 5).to_i64()
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+pub fn tex_apply_shipouts(mut doc: DocumentLayout, tr: TexTranscript, mut anchors: Vec<CliLabelValue>) {
+    let changed = false
+    for event in tr.shipouts {
+        if event.raw || event.discarded || event.replacement { changed = true; break }
+    }
+    if !changed { return }
+    let count = if tex_has_pages(doc) { doc.page_count } else { 0 }
+    let sheets: Vec<ShipoutSheet> = []
+    let cursor: u64 = 0
+    for event in tr.shipouts {
+        let source = event.source_page
+        while cursor < source && cursor < count {
+            sheets.push(ShipoutSheet { source: cursor })
+            cursor += 1
+        }
+        if !event.discarded && (source < count || event.replacement) {
+            sheets.push(ShipoutSheet { source, replace: event.replacement, payload: event.payload.clone() })
+        }
+        if !event.raw { cursor = source + 1 }
+    }
+    while cursor < count {
+        sheets.push(ShipoutSheet { source: cursor })
+        cursor += 1
+    }
+
+    // A link to a discarded page targets the next surviving sheet, or
+    // the last sheet if the removed page ended the document.
+    let positions: Vec<u64> = []
+    let j: u64 = 0
+    for source in 0..count {
+        while j < sheets.len() && sheets[j].source < source { j += 1 }
+        let target = j
+        while target + 1 < sheets.len() && sheets[target + 1].source == source { target += 1 }
+        if target == sheets.len() && target > 0 { target -= 1 }
+        positions.push(target)
+    }
+    let records: Vec<PageRecord> = []
+    let labels: Vec<str> = []
+    let ranges: Vec<PdfPageRange> = []
+    let lines: Vec<PositionedLine> = []
+    let images: Vec<PdfImage> = []
+    let rules: Vec<PageRule> = []
+    let vectors: Vec<PageVector> = []
+    let links: Vec<PdfLink> = []
+    let sync = SyncLayout { enabled: doc.sync.enabled, current: doc.sync.current }
+    let frame = doc.frame.clone()
+    let change: u64 = 0
+    for dest in 0..sheets.len() {
+        let sheet = sheets[dest]
+        let source = sheet.source
+        geometry_advance(mut frame, mut change, doc.geometry_changes, source)
+        let rec = if source < doc.page_records.len() { doc.page_records[source].clone() }
+            else { PageRecord { number: source.to_i64() + 1 } }
+        if sheet.replace { rec.style = PAGE_EMPTY }
+        let label = rec.label()
+        if dest == 0 || page_range_break(rec, dest, records[dest - 1]) {
+            ranges.push(PdfPageRange {
+                start: dest, style: rec.format,
+                value: if rec.number > 0 { rec.number.to_u64() } else { 0 },
+                prefix: if rec.number <= 0 { label.clone() } else { "" },
+            })
+        }
+        records.push(rec)
+        labels.push(label)
+        if sheet.replace {
+            shipout_box_lines(mut lines, sheet.payload, dest, frame)
+            if sync.enabled {
+                while sync.lines.len() < lines.len() { sync.lines.push(0) }
+            }
+            continue
+        }
+        let image_base = images.len()
+        for i in 0..doc.images.len() {
+            if doc.images[i].page != source { continue }
+            let item = doc.images[i].clone()
+            item.page = dest
+            images.push(item)
+            if sync.enabled { sync.images.push(shipout_sync_offset(doc.sync.images, i)) }
+        }
+        let next_span: u64 = 0
+        for i in 0..doc.lines.len() {
+            if doc.lines[i].page != source { continue }
+            let item = doc.lines[i].clone()
+            item.page = dest
+            if sync.enabled {
+                sync.lines.push(shipout_sync_offset(doc.sync.lines, i))
+                while next_span < doc.sync.spans.len() && doc.sync.spans[next_span].line < i { next_span += 1 }
+                while next_span < doc.sync.spans.len() && doc.sync.spans[next_span].line == i {
+                    let span = doc.sync.spans[next_span]
+                    span.line = lines.len()
+                    if span.image > 0 {
+                        let original = span.image
+                        span.image = 0
+                        for k in 0..doc.images.len() {
+                            if k >= original { break }
+                            if doc.images[k].page == source { span.image += 1 }
+                        }
+                        if span.image > 0 { span.image += image_base }
+                    }
+                    sync.spans.push(span)
+                    next_span += 1
+                }
+            }
+            lines.push(item)
+        }
+        for i in 0..doc.rules.len() {
+            if doc.rules[i].page != source { continue }
+            let item = doc.rules[i].clone()
+            item.page = dest
+            rules.push(item)
+            if sync.enabled { sync.rules.push(shipout_sync_offset(doc.sync.rules, i)) }
+        }
+        for v in doc.vectors {
+            if v.page != source { continue }
+            let item = v.clone()
+            item.page = dest
+            vectors.push(item)
+        }
+        for link in doc.links {
+            if link.page != source { continue }
+            let item = link.clone()
+            item.page = dest
+            if link.url.starts_with("#page:") {
+                let index = cli_parse_decimal_u64(link.url[6..link.url.len()])
+                if index > 0 { item.url = "#page:${shipout_position(positions, index - 1) + 1}" }
+            }
+            links.push(item)
+        }
+    }
+    doc.lines = move lines
+    doc.images = move images
+    doc.rules = move rules
+    doc.vectors = move vectors
+    doc.links = move links
+    doc.sync = move sync
+    doc.page_records = move records
+    doc.page_ranges = move ranges
+    doc.page_labels = move labels
+    doc.page_count = sheets.len()
+    doc.shipped_boxes = !sheets.is_empty()
+    for item in mut doc.geometry_changes { item.page = shipout_position(positions, item.page) }
+    for item in mut doc.outlines { item.page = shipout_position(positions, item.page) }
+    for item in mut doc.divisions { item.page = shipout_position(positions, item.page) }
+    for item in mut doc.captions { item.page = shipout_position(positions, item.page) }
+    for item in mut doc.contents { item.page = shipout_position(positions, item.page) }
+    for i in 0..doc.anchor_pages.len() { doc.anchor_pages[i] = shipout_position(positions, doc.anchor_pages[i]) }
+    for anchor in mut anchors {
+        if anchor.page > 0 { anchor.page = shipout_position(positions, anchor.page - 1) + 1 }
+    }
+}

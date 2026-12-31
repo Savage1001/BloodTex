@@ -1,0 +1,930 @@
+namespace bloodtex
+
+// Native pdfTeX deterministic typesetting PRNG primitives and expl3 random
+// helpers backed by a single per-document TexRandomState.
+//
+// NOT FOR CRYPTOGRAPHIC USE. Implements the exact Knuth/pdfTeX additive
+// lagged-Fibonacci generator (init_randoms / new_randoms / unif_rand /
+// norm_rand / m_log) and LaTeX3's exact expl3-code.tex algorithms for
+// \sys_gset_rand_seed:n, \sys_rand_seed:, \int_rand:n, and \int_rand:nn.
+//
+// Matches MiKTeX-pdfTeX 4.23 (pdfTeX 3.141592653-2.6-1.40.28) and l3kernel:
+//   - Seed state is global (not reverted by TeX grouping) and stores |seed|.
+//   - \pdfuniformdeviate / \uniformdeviate always advance the PRNG state,
+//     including for 0, 1, and -1; negative bounds negate the draw.
+//   - \int_rand:n and \int_rand:nn use __kernel_randint:n for spans < 131071
+//     and __kernel_randint:nn for wider spans up to [-2^31+1, 2^31-1].
+//   - Backward ranges (a > b for \int_rand:nn, or n < 1 for \int_rand:n)
+//     match l3kernel: they report "Wrong order of bounds in \int_rand:nn{a}{b}."
+//     in `error` AND populate `text` / `next` with the swapped-range result.
+//
+// Step API (reuses TexExplResult from expltokens.blood):
+//   tex_expl_random(mut store, mut state, cmd, src, after) -> TexExplResult
+//   Returns next == 0 && error.is_empty() when `cmd` is not handled here.
+
+priv const EXPLR_INT_MAX: i64 = 2147483647
+priv const EXPLR_FRACTION_HALF: i64 = 134217728
+priv const EXPLR_FRACTION_ONE: i64 = 268435456
+priv const EXPLR_FRACTION_FOUR: i64 = 1073741824
+priv const EXPLR_RANDINT_MAX: i64 = 131071
+priv const EXPLR_SQRT_8_OVER_E_UNITY: i64 = 112429
+priv const EXPLR_LOG_OFFSET: i64 = 139548960
+priv const EXPLR_MLOG_INIT: i64 = 1302456860
+priv const EXPLR_MLOG_LN2: i64 = 93032640
+priv const EXPLR_MAX_DEPTH: u64 = 48
+
+// round(2^27 * ln(2^k / (2^k - 1))) for k = 1..27 from METAFONT/pdfTeX.
+priv const EXPLR_SPEC_LOG: [i64; 27] = [
+    93032640, 38612034, 17922280, 8662214, 4261238, 2113709,
+    1052693, 525315, 262400, 131136, 65552, 32772, 16385,
+    8192, 4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1
+]
+
+pub struct TexRandomState {
+    pub initialized: bool = false,
+    pub seed: i64 = 0,
+    pub j_random: u64 = 0,
+    pub randoms: Vec<i64> = [],
+}
+
+pub fn tex_random_is_primitive(cmd: str) -> bool {
+    cmd == "pdfsetrandomseed" || cmd == "setrandomseed"
+        || cmd == "pdfrandomseed" || cmd == "randomseed"
+        || cmd == "pdfuniformdeviate" || cmd == "uniformdeviate"
+        || cmd == "pdfnormaldeviate" || cmd == "normaldeviate"
+}
+
+pub fn tex_random_is_expl(cmd: str) -> bool {
+    cmd == "sys_gset_rand_seed:n" || cmd == "sys_rand_seed:"
+        || cmd == "int_rand:n" || cmd == "int_rand:nn"
+}
+
+pub fn tex_random_is_expandable(cmd: str) -> bool {
+    cmd == "pdfrandomseed" || cmd == "randomseed"
+        || cmd == "pdfuniformdeviate" || cmd == "uniformdeviate"
+        || cmd == "pdfnormaldeviate" || cmd == "normaldeviate"
+        || cmd == "sys_rand_seed:"
+        || cmd == "int_rand:n" || cmd == "int_rand:nn"
+}
+
+priv fn explr_err(msg: str) -> TexExplResult {
+    TexExplResult { error: msg.clone() }
+}
+
+priv fn explr_ok(next: u64) -> TexExplResult {
+    TexExplResult { next }
+}
+
+priv fn explr_out(next: u64, text: str) -> TexExplResult {
+    TexExplResult { next, text: text.clone(), expand: false }
+}
+
+priv fn explr_number_error_msg(code: u64) -> str {
+    if code == 2 { return "Arithmetic overflow" }
+    if code == 3 { return "Illegal unit of measure (pt inserted)" }
+    if code == 4 { return "Arithmetic overflow (division by zero)" }
+    if code == 5 { return "Missing ) inserted for expression" }
+    if code == 6 { return "TeX capacity exceeded while scanning a number" }
+    "Missing number, treated as zero"
+}
+
+priv fn explr_abs(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn explr_format_i64(val: i64) -> str {
+    tex_format_counter_val(val, "arabic")
+}
+
+// e-TeX division rounded to nearest integer, ties away from zero.
+priv fn explr_div_round(a: i64, b: i64) -> (i64, u64) {
+    if b == 0 { return (0, 4) }
+    let x = explr_abs(a)
+    let y = explr_abs(b)
+    let q = (x + y / 2) / y
+    if (a < 0) != (b < 0) && q != 0 { return (-q, 0) }
+    (q, 0)
+}
+
+priv fn explr_floor_div_8(v: i64) -> i64 {
+    if v >= 0 { v / 8 } else { -((-v + 7) / 8) }
+}
+
+priv fn explr_take_fraction(q: i64, p: i64) -> i64 {
+    let neg = (q < 0) != (p < 0)
+    let res = (explr_abs(q) * explr_abs(p) + EXPLR_FRACTION_HALF) / EXPLR_FRACTION_ONE
+    if neg && res != 0 { -res } else { res }
+}
+
+priv fn explr_make_fraction(p: i64, q: i64) -> i64 {
+    let neg = (p < 0) != (q < 0)
+    let aq = explr_abs(q)
+    let res = (explr_abs(p) * EXPLR_FRACTION_ONE + aq / 2) / aq
+    if neg && res != 0 { -res } else { res }
+}
+
+priv fn explr_ab_vs_cd(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let ab = a * b
+    let cd = c * d
+    if ab < cd { return -1 }
+    if ab > cd { return 1 }
+    0
+}
+
+// Knuth METAFONT/pdfTeX m_log(x) for x > 0: returns round(2^24 * ln(x / 2^16)).
+priv fn explr_m_log(val: i64) -> i64 {
+    let x = val
+    let y = EXPLR_MLOG_INIT
+    while x < EXPLR_FRACTION_FOUR {
+        x = x + x
+        y -= EXPLR_MLOG_LN2
+    }
+    let j: u64 = 1
+    let div: i64 = 2
+    while j <= 27 {
+        let t = x / div
+        if x - t >= EXPLR_FRACTION_FOUR {
+            x -= t
+            y += EXPLR_SPEC_LOG[j - 1]
+        } else {
+            j += 1
+            div = div * 2
+        }
+    }
+    explr_floor_div_8(y + 4)
+}
+
+priv fn explr_new_randoms(mut state: TexRandomState) {
+    for k in 0..24 {
+        let x = state.randoms[k] - state.randoms[k + 31]
+        if x < 0 { x += EXPLR_FRACTION_ONE }
+        state.randoms[k] = x
+    }
+    for k in 24..55 {
+        let x = state.randoms[k] - state.randoms[k - 24]
+        if x < 0 { x += EXPLR_FRACTION_ONE }
+        state.randoms[k] = x
+    }
+    state.j_random = 54
+}
+
+priv fn explr_ensure_init(mut state: TexRandomState) {
+    if !state.initialized || state.randoms.len() != 55 {
+        tex_random_set_seed(mut state, state.seed)
+    }
+}
+
+priv fn explr_next_random(mut state: TexRandomState) -> i64 {
+    if state.j_random == 0 {
+        explr_new_randoms(mut state)
+    } else {
+        state.j_random -= 1
+    }
+    state.randoms[state.j_random]
+}
+
+// Initialize pdfTeX's 55-entry lagged-Fibonacci generator from |seed|.
+pub fn tex_random_set_seed(mut state: TexRandomState, seed: i64) {
+    let s = explr_abs(seed)
+    state.seed = s
+    let j = s
+    while j >= EXPLR_FRACTION_ONE {
+        j /= 2
+    }
+    state.randoms = []
+    for _ in 0..55 {
+        state.randoms.push(0)
+    }
+    let k: i64 = 1
+    for i in 0..55 {
+        let ii = (21 * i) % 55
+        let jj = k
+        k = j - k
+        j = jj
+        if k < 0 { k += EXPLR_FRACTION_ONE }
+        state.randoms[ii] = j
+    }
+    explr_new_randoms(mut state)
+    explr_new_randoms(mut state)
+    explr_new_randoms(mut state)
+    state.initialized = true
+}
+
+pub fn tex_random_get_seed(mut state: TexRandomState) -> i64 {
+    explr_ensure_init(mut state)
+    state.seed
+}
+
+// pdfTeX unif_rand(bound): always consumes one PRNG word, even for 0, 1, -1.
+pub fn tex_random_uniform(mut state: TexRandomState, bound: i64) -> i64 {
+    explr_ensure_init(mut state)
+    let r = explr_next_random(mut state)
+    let mag = explr_abs(bound)
+    let y = explr_take_fraction(mag, r)
+    if y == mag { return 0 }
+    if bound > 0 { y } else { -y }
+}
+
+// pdfTeX norm_rand(): Kinderman-Monahan ratio-of-uniforms in unity (2^16) units.
+pub fn tex_random_normal(mut state: TexRandomState) -> i64 {
+    explr_ensure_init(mut state)
+    for _ in 0..4096 {
+        let r1 = explr_next_random(mut state)
+        let u = r1 - EXPLR_FRACTION_HALF
+        let r2 = explr_next_random(mut state)
+        if r2 <= 0 { continue }
+        let num = explr_take_fraction(EXPLR_SQRT_8_OVER_E_UNITY, u)
+        if explr_abs(num) >= 8 * r2 { continue }
+        let x = explr_make_fraction(num, r2)
+        let l = EXPLR_LOG_OFFSET - explr_m_log(r2)
+        if explr_ab_vs_cd(1024, l, x, x) >= 0 {
+            return x
+        }
+    }
+    0
+}
+
+// l3kernel \__fp_randint_split_o:Nw: splits v into (hi, lo) with v = hi * 16384 + lo.
+priv fn explr_split(v: i64) -> (i64, i64) {
+    if v == 0 { return (0, 0) }
+    let (hi, _) = explr_div_round(v - 8192, 16384)
+    (hi, v - hi * 16384)
+}
+
+// l3kernel \__kernel_randint:n for 1 <= n <= 131071.
+priv fn explr_randint_narrow(mut state: TexRandomState, n: i64) -> i64 {
+    let u1 = tex_random_uniform(mut state, 16384)
+    let u2 = tex_random_uniform(mut state, n)
+    let (q, _) = explr_div_round(n * u1 + u2 + 8192, 16384)
+    q
+}
+
+// l3kernel \__kernel_randint:nn for ranges with (b - a) >= 131071.
+priv fn explr_randint_wide(mut state: TexRandomState, a: i64, b: i64) -> i64 {
+    let u1 = tex_random_uniform(mut state, EXPLR_FRACTION_ONE)
+    let (r1, r2) = explr_split(u1)
+    let u2 = tex_random_uniform(mut state, EXPLR_FRACTION_ONE)
+    let (r3, r4) = explr_split(u2)
+    let diff_minus_max = (b - a) - EXPLR_INT_MAX
+    let (q1, r7) = explr_split(diff_minus_max)
+    let (r5, r6) = explr_split(131072 + q1)
+    let (t1, _) = explr_div_round((16384 * r6 + r7) * (16384 * r4 + r2), EXPLR_FRACTION_ONE)
+    let (t2, _) = explr_div_round(r5 * r2 + r7 * r3 + t1, 16384)
+    let (t3, _) = explr_div_round(r5 * r4 + r6 * r3 + r7 * r1 + t2, 16384)
+    let w1 = r5 * r3 + r6 * r1 + t3
+    let w2 = (r5 + r6) * 16384 + r7
+    if w1 == w2 && (r5 == 0 || r1 == 16383) { return a }
+    a + r5 * r1 * 16384 + w1
+}
+
+// Exact l3kernel \int_rand:nn. On lo > hi, returns the swapped-range sample
+// alongside the exact l3kernel randint-backward-range error message.
+pub fn tex_expl_int_rand_nn(mut state: TexRandomState, lo: i64, hi: i64) -> (i64, str) {
+    let a = lo
+    let b = hi
+    let err = ""
+    if lo > hi {
+        a = hi
+        b = lo
+        err = "Wrong order of bounds in \\int_rand:nn{${lo}}{${hi}}."
+    }
+    let span_minus_1 = b - a
+    let val = if span_minus_1 < EXPLR_RANDINT_MAX {
+        explr_randint_narrow(mut state, span_minus_1 + 1) - 1 + a
+    } else {
+        explr_randint_wide(mut state, a, b)
+    }
+    (val, err)
+}
+
+// Exact l3kernel \int_rand:n. On upper < 1, mirrors l3kernel by raising
+// randint-backward-range for {1}{upper} and sampling from [upper, 1].
+pub fn tex_expl_int_rand_n(mut state: TexRandomState, upper: i64) -> (i64, str) {
+    if upper < 1 {
+        let (val, _) = tex_expl_int_rand_nn(mut state, upper, 1)
+        return (val, "Wrong order of bounds in \\int_rand:nn{1}{${upper}}.")
+    }
+    let val = if upper > EXPLR_RANDINT_MAX {
+        explr_randint_wide(mut state, 1, upper)
+    } else {
+        explr_randint_narrow(mut state, upper)
+    }
+    (val, "")
+}
+
+// --- Scanning and expression helpers ---
+
+priv fn explr_step_len(src: str, i: u64) -> u64 {
+    let step = uni_utf8_len(src, i)
+    if step == 0 { 1 } else { step }
+}
+
+priv fn explr_checked_add(a: i64, b: i64) -> (i64, u64) {
+    if b > 0 && a > EXPLR_INT_MAX - b { return (0, 2) }
+    if b < 0 && a < -EXPLR_INT_MAX - b { return (0, 2) }
+    (a + b, 0)
+}
+
+priv fn explr_checked_sub(a: i64, b: i64) -> (i64, u64) {
+    if b < 0 && a > EXPLR_INT_MAX + b { return (0, 2) }
+    if b > 0 && a < -EXPLR_INT_MAX + b { return (0, 2) }
+    (a - b, 0)
+}
+
+priv fn explr_limit(v: i64) -> (i64, u64) {
+    if v > EXPLR_INT_MAX || v < -EXPLR_INT_MAX { return (0, 2) }
+    (v, 0)
+}
+
+priv fn explr_int_const_value(name: str) -> (bool, i64) {
+    if name == "c_zero_int" { return (true, 0) }
+    if name == "c_one_int" { return (true, 1) }
+    if name == "c_minus_one_int" { return (true, -1) }
+    if name == "c_max_int" { return (true, EXPLR_INT_MAX) }
+    (false, 0)
+}
+
+priv fn explr_get_int(store: TexStore, name: str) -> (bool, i64) {
+    let k = tex_resolve(store, name)
+    if k < store.rows.len() {
+        let reg = store.rows[k]
+        if reg.kind == TEX_COUNT || reg.kind == TEX_COUNTER || reg.kind == TEX_CHAR {
+            return (true, reg.value)
+        }
+        return (false, 0)
+    }
+    explr_int_const_value(name)
+}
+
+priv fn explr_read_group(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    if !store.special_codes { return cli_read_braced(src, start) }
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || tex_category(store, src.byte(p).to_u64()) != 1 { return (false, "", start) }
+    let i = p + 1
+    let depth: u64 = 1
+    while i < src.len() {
+        let cat = tex_category(store, src.byte(i).to_u64())
+        if cat == 0 { i = tex_command_end(store, src, i); continue }
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 1 { depth += 1 }
+        if cat == 2 {
+            depth -= 1
+            if depth == 0 { return (true, src[p + 1..i].clone(), i + 1) }
+        }
+        i += explr_step_len(src, i)
+    }
+    (false, "", start)
+}
+
+priv fn explr_read_arg(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 { return explr_read_group(store, src, p) }
+    let end = if cat == 0 { tex_command_end(store, src, p) } else { p + explr_step_len(src, p) }
+    (true, src[p..end].clone(), end)
+}
+
+priv fn explr_read_n(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || tex_category(store, src.byte(p).to_u64()) != 0 { return (false, "", start) }
+    let end = tex_command_end(store, src, p)
+    (true, src[p + 1..end].clone(), end)
+}
+
+priv fn explr_csname_into(store: TexStore, raw: str, mut out: std.bytes.Bytes, mut skip_space: bool, depth: u64) {
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 14 {
+            while i < raw.len() && raw.byte(i) != 10 && raw.byte(i) != 13 { i += 1 }
+            skip_space = true
+        } else if cat == 9 {
+            i += 1
+        } else if cat == 10 || b == 10 || b == 13 {
+            if !skip_space { out.push_byte(' ') }
+            skip_space = true
+            i += 1
+        } else if cat == 0 {
+            let end = tex_command_end(store, raw, i)
+            let name = raw[i + 1..end].clone()
+            let idx = tex_resolve(store, name)
+            if depth < 16 && idx < store.rows.len() && store.rows[idx].kind == TEX_MACRO && store.rows[idx].arity == 0 {
+                explr_csname_into(store, store.rows[idx].body, mut out, mut skip_space, depth + 1)
+            } else {
+                out.push_str(raw[i..end])
+                skip_space = i + 1 < end && tex_category(store, raw.byte(i + 1).to_u64()) == 11
+            }
+            i = end
+        } else {
+            let step = explr_step_len(raw, i)
+            out.push_str(raw[i..i + step])
+            skip_space = false
+            i += step
+        }
+    }
+}
+
+priv fn explr_read_c(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let (ok, raw, next) = explr_read_arg(store, src, start)
+    if !ok { return (false, "", start) }
+    let out = std.bytes.Bytes.new()
+    let skip_space = false
+    explr_csname_into(store, raw, mut out, mut skip_space, 0)
+    (true, out.into_str_lossy(), next)
+}
+
+priv fn explr_digits(store: TexStore, src: str, start: u64, radix: i64) -> (i64, u64, u64) {
+    let n: i64 = 0
+    let p = start
+    let saw = false
+    while p < src.len() {
+        let b = src.byte(p)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 9 { p += 1; continue }
+        let digit: i64 = if b >= '0' && b <= '9' { (b - '0').to_i64() }
+            else if b >= 'A' && b <= 'F' { (b - 'A').to_i64() + 10 }
+            else if radix == 16 && b >= 'a' && b <= 'f' { (b - 'a').to_i64() + 10 }
+            else { 16 }
+        if digit >= radix { break }
+        saw = true
+        if n > (EXPLR_INT_MAX - digit) / radix { return (0, p, 2) }
+        n = n * radix + digit
+        p += 1
+    }
+    if !saw { return (0, start, 1) }
+    (n, p, 0)
+}
+
+priv struct ExplrScan {
+    value: i64 = 0,
+    next: u64 = 0,
+    code: u64 = 0,
+    error: str = "",
+}
+
+priv fn explr_scan_err(next: u64, code: u64, msg: str) -> ExplrScan {
+    let text = if msg.is_empty() { explr_number_error_msg(code) } else { msg.clone() }
+    ExplrScan { next, code, error: text }
+}
+
+priv fn explr_scan_internal(store: TexStore, mut state: TexRandomState, src: str, start: u64, depth: u64) -> ExplrScan {
+    let end = tex_command_end(store, src, start)
+    let cmd = src[start + 1..end].clone()
+    if cmd == "pdfrandomseed" || cmd == "randomseed" || cmd == "sys_rand_seed:" {
+        return ExplrScan { value: tex_random_get_seed(mut state), next: end }
+    }
+    if cmd == "pdfuniformdeviate" || cmd == "uniformdeviate" {
+        let arg = explr_scan_signed(store, mut state, src, end, false, depth + 1)
+        if arg.code != 0 { return arg }
+        return ExplrScan { value: tex_random_uniform(mut state, arg.value), next: arg.next }
+    }
+    if cmd == "pdfnormaldeviate" || cmd == "normaldeviate" {
+        return ExplrScan { value: tex_random_normal(mut state), next: end }
+    }
+    if cmd == "int_rand:n" {
+        let (ok, raw, next) = explr_read_arg(store, src, end)
+        if !ok { return explr_scan_err(end, 1, "Expected integer expression for int_rand:n") }
+        let ev = explr_eval_int(store, mut state, raw, depth + 1)
+        if ev.code != 0 { return explr_scan_err(next, ev.code, ev.error) }
+        let (val, err) = tex_expl_int_rand_n(mut state, ev.value)
+        if !err.is_empty() { return explr_scan_err(next, 1, err) }
+        return ExplrScan { value: val, next }
+    }
+    if cmd == "int_rand:nn" {
+        let (ok1, raw1, p1) = explr_read_arg(store, src, end)
+        let (ok2, raw2, p2) = explr_read_arg(store, src, p1)
+        if !ok1 || !ok2 { return explr_scan_err(end, 1, "Expected two integer expressions for int_rand:nn") }
+        let ev1 = explr_eval_int(store, mut state, raw1, depth + 1)
+        if ev1.code != 0 { return explr_scan_err(p2, ev1.code, ev1.error) }
+        let ev2 = explr_eval_int(store, mut state, raw2, depth + 1)
+        if ev2.code != 0 { return explr_scan_err(p2, ev2.code, ev2.error) }
+        let (val, err) = tex_expl_int_rand_nn(mut state, ev1.value, ev2.value)
+        if !err.is_empty() { return explr_scan_err(p2, 1, err) }
+        return ExplrScan { value: val, next: p2 }
+    }
+    if cmd == "numexpr" {
+        return explr_scan_expr(store, mut state, src, end, false, depth + 1)
+    }
+    if cmd == "the" || cmd == "number" {
+        return explr_scan_signed(store, mut state, src, end, false, depth + 1)
+    }
+    if cmd == "int_use:N" || cmd == "int_use:c" {
+        let (ok, var_name, next) = if cmd == "int_use:c" { explr_read_c(store, src, end) }
+            else { explr_read_n(store, src, end) }
+        if !ok { return explr_scan_err(end, 1, "Expected integer variable for $cmd") }
+        let (found, val) = explr_get_int(store, var_name)
+        if !found { return explr_scan_err(end, 1, "Integer variable '\\$var_name' is not defined") }
+        return ExplrScan { value: val, next }
+    }
+    if cmd == "int_eval:n" {
+        let (ok, raw, next) = explr_read_arg(store, src, end)
+        if !ok { return explr_scan_err(end, 1, "Expected integer expression for int_eval:n") }
+        let ev = explr_eval_int(store, mut state, raw, depth + 1)
+        if ev.code != 0 { return explr_scan_err(next, ev.code, ev.error) }
+        return ExplrScan { value: ev.value, next }
+    }
+    if cmd == "count" {
+        let idx = explr_scan_signed(store, mut state, src, end, false, depth + 1)
+        if idx.code != 0 { return idx }
+        if idx.value < 0 || idx.value > 65535 { return explr_scan_err(idx.next, 1, "Bad register code") }
+        let key = tex_register_key(TEX_COUNT, idx.value)
+        let (found, val) = explr_get_int(store, key)
+        return ExplrScan { value: if found { val } else { 0 }, next: idx.next }
+    }
+    if cmd == "value" || cmd == "arabic" {
+        let (ok, name, next) = explr_read_group(store, src, end)
+        if !ok { return explr_scan_err(end, 1, "") }
+        let (found, val) = explr_get_int(store, "counter:$name")
+        if !found { return explr_scan_err(end, 1, "") }
+        return ExplrScan { value: val, next }
+    }
+    let (is_const, cval) = explr_int_const_value(cmd)
+    if is_const {
+        return ExplrScan { value: cval, next: end }
+    }
+    let slot = tex_resolve(store, cmd)
+    if slot >= store.rows.len() {
+        return explr_scan_err(start, 1, "")
+    }
+    let reg = store.rows[slot]
+    if reg.kind == TEX_COUNT || reg.kind == TEX_COUNTER || reg.kind == TEX_CHAR {
+        return ExplrScan { value: reg.value, next: end }
+    }
+    if reg.kind == TEX_MACRO && reg.arity == 0 {
+        let inner = explr_scan_signed(store, mut state, reg.body, 0, false, depth + 1)
+        if inner.code != 0 { return explr_scan_err(end, inner.code, inner.error) }
+        return ExplrScan { value: inner.value, next: end }
+    }
+    explr_scan_err(start, 1, "")
+}
+
+priv fn explr_scan_unsigned(store: TexStore, mut state: TexRandomState, src: str, start: u64, depth: u64) -> ExplrScan {
+    if start >= src.len() { return explr_scan_err(start, 1, "") }
+    let b = src.byte(start)
+    if tex_category(store, b.to_u64()) == 0 {
+        return explr_scan_internal(store, mut state, src, start, depth)
+    }
+    if b == '`' {
+        let ch = tex_character_number(store, src, start + 1)
+        if ch.error != 0 { return explr_scan_err(ch.next, ch.error, "") }
+        return ExplrScan { value: ch.value, next: ch.next }
+    }
+    let (val, next, code) = if b == '\'' { explr_digits(store, src, start + 1, 8) }
+        else if b == '"' { explr_digits(store, src, start + 1, 16) }
+        else { explr_digits(store, src, start, 10) }
+    if code != 0 { return explr_scan_err(next, code, "") }
+    ExplrScan { value: val, next }
+}
+
+priv fn explr_scan_signed(store: TexStore, mut state: TexRandomState, src: str, start: u64, parens: bool, depth: u64) -> ExplrScan {
+    if depth > EXPLR_MAX_DEPTH { return explr_scan_err(start, 6, "") }
+    let p = tex_skip(store, src, start)
+    let sign: i64 = 1
+    while p < src.len() && (src.byte(p) == '-' || src.byte(p) == '+') {
+        if src.byte(p) == '-' { sign = -sign }
+        p = tex_skip(store, src, p + 1)
+    }
+    let res = if parens && p < src.len() && src.byte(p) == '(' {
+        explr_scan_expr(store, mut state, src, p + 1, true, depth + 1)
+    } else {
+        explr_scan_unsigned(store, mut state, src, p, depth)
+    }
+    if res.code != 0 { return res }
+    let (val, code) = explr_limit(sign * res.value)
+    if code != 0 { return explr_scan_err(res.next, code, "") }
+    ExplrScan { value: val, next: res.next }
+}
+
+priv fn explr_scan_product(store: TexStore, mut state: TexRandomState, src: str, start: u64, depth: u64) -> ExplrScan {
+    let v = explr_scan_signed(store, mut state, src, start, true, depth)
+    while v.code == 0 {
+        let p = tex_skip(store, src, v.next)
+        if p >= src.len() || (src.byte(p) != '*' && src.byte(p) != '/') { break }
+        let other = explr_scan_signed(store, mut state, src, p + 1, true, depth)
+        if other.code != 0 { return other }
+        let num = v.value
+        let den = other.value
+        let tail = other.next
+        if src.byte(p) == '*' {
+            num = num * other.value
+            let after_rhs = tex_skip(store, src, other.next)
+            if after_rhs < src.len() && src.byte(after_rhs) == '/' {
+                let d = explr_scan_signed(store, mut state, src, after_rhs + 1, true, depth)
+                if d.code != 0 { return d }
+                den = d.value
+                tail = d.next
+            } else {
+                den = 1
+            }
+        }
+        let (q, div_err) = explr_div_round(num, den)
+        if div_err != 0 { return explr_scan_err(p, div_err, "") }
+        let (lim, lim_err) = explr_limit(q)
+        if lim_err != 0 { return explr_scan_err(tail, lim_err, "") }
+        v = ExplrScan { value: lim, next: tail }
+    }
+    v
+}
+
+priv fn explr_scan_expr(store: TexStore, mut state: TexRandomState, src: str, start: u64, nested: bool, depth: u64) -> ExplrScan {
+    let v = explr_scan_product(store, mut state, src, start, depth)
+    while v.code == 0 {
+        let p = tex_skip(store, src, v.next)
+        if p >= src.len() || (src.byte(p) != '+' && src.byte(p) != '-') {
+            if nested {
+                if p >= src.len() || src.byte(p) != ')' {
+                    return explr_scan_err(p, 5, "")
+                }
+                v.next = p + 1
+            } else if p < src.len() && tex_category(store, src.byte(p).to_u64()) == 0 {
+                let end = tex_command_end(store, src, p)
+                if src[p + 1..end] == "relax" { v.next = end }
+            }
+            break
+        }
+        let other = explr_scan_product(store, mut state, src, p + 1, depth)
+        if other.code != 0 { return other }
+        let (sum, code) = if src.byte(p) == '+' {
+            explr_checked_add(v.value, other.value)
+        } else {
+            explr_checked_sub(v.value, other.value)
+        }
+        if code != 0 { return explr_scan_err(other.next, code, "") }
+        v = ExplrScan { value: sum, next: other.next }
+    }
+    v
+}
+
+priv fn explr_eval_int(store: TexStore, mut state: TexRandomState, raw: str, depth: u64) -> ExplrScan {
+    if depth > EXPLR_MAX_DEPTH { return explr_scan_err(0, 6, "") }
+    let res = explr_scan_expr(store, mut state, raw, 0, false, depth)
+    if res.code != 0 { return res }
+    let tail = tex_skip(store, raw, res.next)
+    if tail != raw.len() {
+        return explr_scan_err(tail, 1, "Invalid integer expression")
+    }
+    ExplrScan { value: res.value, next: tail }
+}
+
+// --- Public step API ---
+
+pub fn tex_expl_random(mut store: TexStore, mut state: TexRandomState, cmd: str, src: str, after: u64) -> TexExplResult {
+    if cmd == "pdfsetrandomseed" || cmd == "setrandomseed" {
+        let p = tex_after_equals(store, src, after)
+        let n = explr_scan_signed(store, mut state, src, p, false, 0)
+        if n.code != 0 { return explr_err(n.error) }
+        tex_random_set_seed(mut state, n.value)
+        return explr_ok(n.next)
+    }
+    if cmd == "pdfrandomseed" || cmd == "randomseed" || cmd == "sys_rand_seed:" {
+        return explr_out(after, explr_format_i64(tex_random_get_seed(mut state)))
+    }
+    if cmd == "pdfuniformdeviate" || cmd == "uniformdeviate" {
+        let n = explr_scan_signed(store, mut state, src, after, false, 0)
+        if n.code != 0 { return explr_err(n.error) }
+        return explr_out(n.next, explr_format_i64(tex_random_uniform(mut state, n.value)))
+    }
+    if cmd == "pdfnormaldeviate" || cmd == "normaldeviate" {
+        return explr_out(after, explr_format_i64(tex_random_normal(mut state)))
+    }
+    if cmd == "sys_gset_rand_seed:n" {
+        let (ok, raw, next) = explr_read_arg(store, src, after)
+        if !ok { return explr_err("Expected integer expression for sys_gset_rand_seed:n") }
+        let ev = explr_eval_int(store, mut state, raw, 0)
+        if ev.code != 0 { return explr_err(ev.error) }
+        tex_random_set_seed(mut state, ev.value)
+        return explr_ok(next)
+    }
+    if cmd == "int_rand:n" {
+        let (ok, raw, next) = explr_read_arg(store, src, after)
+        if !ok { return explr_err("Expected integer expression for int_rand:n") }
+        let ev = explr_eval_int(store, mut state, raw, 0)
+        if ev.code != 0 { return explr_err(ev.error) }
+        let (val, err) = tex_expl_int_rand_n(mut state, ev.value)
+        return TexExplResult { next, text: explr_format_i64(val), expand: false, error: err }
+    }
+    if cmd == "int_rand:nn" {
+        let (ok1, raw1, p1) = explr_read_arg(store, src, after)
+        let (ok2, raw2, p2) = explr_read_arg(store, src, p1)
+        if !ok1 || !ok2 { return explr_err("Expected two integer expressions for int_rand:nn") }
+        let ev1 = explr_eval_int(store, mut state, raw1, 0)
+        if ev1.code != 0 { return explr_err(ev1.error) }
+        let ev2 = explr_eval_int(store, mut state, raw2, 0)
+        if ev2.code != 0 { return explr_err(ev2.error) }
+        let (val, err) = tex_expl_int_rand_nn(mut state, ev1.value, ev2.value)
+        return TexExplResult { next: p2, text: explr_format_i64(val), expand: false, error: err }
+    }
+    TexExplResult {}
+}
+
+// --- Focused tests ---
+
+priv fn explr_test_enable_syntax(mut store: TexStore) {
+    let chars: Vec<u64> = [9, 10, 13, 32, 34, 58, 94, 95, 124, 126]
+    let cats: Vec<i64> = [9, 9, 9, 9, 12, 11, 7, 11, 12, 10]
+    for i in 0..chars.len() {
+        let cp = chars[i]
+        tex_assign(mut store, TexBinding { name: "cat:$cp", kind: TEX_CATCODE, value: cats[i] }, true)
+    }
+    store.special_codes = true
+}
+
+priv fn explr_test_call(mut store: TexStore, mut state: TexRandomState, cmd: str, args: str) -> TexExplResult {
+    let source = "\\$cmd$args"
+    tex_expl_random(mut store, mut state, cmd, source, cmd.len() + 1)
+}
+
+test "explrandom replays deterministically, normalizes negative seeds, and survives groups" {
+    let s1 = TexRandomState {}
+    let s2 = TexRandomState {}
+    tex_random_set_seed(mut s1, 42)
+    tex_random_set_seed(mut s2, -42)
+    assert tex_random_get_seed(mut s1) == 42
+    assert tex_random_get_seed(mut s2) == 42
+    for _ in 0..16 {
+        assert tex_random_uniform(mut s1, 1000) == tex_random_uniform(mut s2, 1000)
+    }
+
+    let s3 = TexRandomState {}
+    tex_random_set_seed(mut s3, 42)
+    let first = tex_random_normal(mut s3)
+    let second = tex_random_normal(mut s3)
+    let s4 = TexRandomState {}
+    tex_random_set_seed(mut s4, 42)
+    assert tex_random_normal(mut s4) == first
+    assert tex_random_normal(mut s4) == second
+
+    // Seeds >= 2^28 are preserved verbatim while halved internally.
+    let s_big = TexRandomState {}
+    let s_zero = TexRandomState {}
+    tex_random_set_seed(mut s_big, EXPLR_FRACTION_ONE)
+    tex_random_set_seed(mut s_zero, 0)
+    assert tex_random_get_seed(mut s_big) == EXPLR_FRACTION_ONE
+    assert tex_random_uniform(mut s_big, EXPLR_FRACTION_ONE) != tex_random_uniform(mut s_zero, EXPLR_FRACTION_ONE)
+
+    // Grouping in TexStore must not revert document random seed or stream.
+    let store = TexStore {}
+    let state = TexRandomState {}
+    let _ = explr_test_call(mut store, mut state, "pdfsetrandomseed", " 17")
+    tex_group_open(mut store)
+    let _ = explr_test_call(mut store, mut state, "pdfsetrandomseed", " = 99")
+    let in_grp = explr_test_call(mut store, mut state, "pdfuniformdeviate", " 1000").text
+    tex_group_close(mut store)
+    assert explr_test_call(mut store, mut state, "pdfrandomseed", "").text == "99"
+    let after_grp = explr_test_call(mut store, mut state, "pdfuniformdeviate", " 1000").text
+    let ref_state = TexRandomState {}
+    tex_random_set_seed(mut ref_state, 99)
+    assert in_grp == explr_format_i64(tex_random_uniform(mut ref_state, 1000))
+    assert after_grp == explr_format_i64(tex_random_uniform(mut ref_state, 1000))
+}
+
+test "explrandom uniform handles signed, zero, unit bounds and advances state" {
+    let a = TexRandomState {}
+    let b = TexRandomState {}
+    let c = TexRandomState {}
+    tex_random_set_seed(mut a, 12345)
+    tex_random_set_seed(mut b, 12345)
+    tex_random_set_seed(mut c, 12345)
+
+    // Zero, 1, -1 return 0 but still consume one generator step.
+    assert tex_random_uniform(mut a, 0) == 0
+    let _ = tex_random_uniform(mut b, 1)
+    let _ = tex_random_uniform(mut c, -1)
+    let second = tex_random_uniform(mut a, 500)
+    assert second == 189 && second == tex_random_uniform(mut b, 500)
+    assert second == -tex_random_uniform(mut c, -500)
+    assert tex_random_uniform(mut b, -500) == -101
+
+    for _ in 0..64 {
+        let p = tex_random_uniform(mut a, 37)
+        let n = tex_random_uniform(mut a, -37)
+        assert p >= 0 && p < 37
+        assert n <= 0 && n > -37
+    }
+    let big = tex_random_uniform(mut a, EXPLR_FRACTION_ONE)
+    assert big >= 0 && big < EXPLR_FRACTION_ONE
+
+    // Normal deviates stay centered and varied over a small fixed run.
+    let zn = TexRandomState {}
+    tex_random_set_seed(mut zn, 7)
+    let saw_pos = false
+    let saw_neg = false
+    for _ in 0..64 {
+        let z = tex_random_normal(mut zn)
+        assert z > -524288 && z < 524288
+        if z > 0 { saw_pos = true }
+        if z < 0 { saw_neg = true }
+    }
+    assert saw_pos && saw_neg
+}
+
+test "explrandom matches l3kernel narrow, wide, signed, zero, and backward int_rand" {
+    // Narrow path matches __kernel_randint:n arithmetic from expl3-code.tex.
+    let s = TexRandomState {}
+    let shadow = TexRandomState {}
+    tex_random_set_seed(mut s, 42)
+    tex_random_set_seed(mut shadow, 42)
+    let (v1, e1) = tex_expl_int_rand_n(mut s, 10)
+    let u1 = tex_random_uniform(mut shadow, 16384)
+    let u2 = tex_random_uniform(mut shadow, 10)
+    let (exp1, _) = explr_div_round(10 * u1 + u2 + 8192, 16384)
+    assert e1.is_empty() && v1 == exp1 && v1 == 8
+
+    // Signed narrow path shifts __kernel_randint:n(b - a + 1) by a - 1.
+    let (v2, e2) = tex_expl_int_rand_nn(mut s, -10, 5)
+    let u3 = tex_random_uniform(mut shadow, 16384)
+    let u4 = tex_random_uniform(mut shadow, 16)
+    let (q2, _) = explr_div_round(16 * u3 + u4 + 8192, 16384)
+    assert e2.is_empty() && v2 == q2 - 1 - 10 && v2 >= -10 && v2 <= 5
+
+    // Equal bounds including zero stay in range without errors.
+    let (eq0, err0) = tex_expl_int_rand_nn(mut s, 0, 0)
+    assert err0.is_empty() && eq0 == 0
+    let (eqn, errn) = tex_expl_int_rand_nn(mut s, -7, -7)
+    assert errn.is_empty() && eqn == -7
+    let (eq1, err1) = tex_expl_int_rand_n(mut s, 1)
+    assert err1.is_empty() && eq1 == 1
+
+    // Wide path boundary (span == 131071) and full signed TeX range consume 2 draws of 2^28.
+    let ws = TexRandomState {}
+    let wref = TexRandomState {}
+    tex_random_set_seed(mut ws, 99)
+    tex_random_set_seed(mut wref, 99)
+    let (wb, wbe) = tex_expl_int_rand_nn(mut ws, 0, EXPLR_RANDINT_MAX)
+    let _ = tex_random_uniform(mut wref, EXPLR_FRACTION_ONE)
+    let _ = tex_random_uniform(mut wref, EXPLR_FRACTION_ONE)
+    assert wbe.is_empty() && wb >= 0 && wb <= EXPLR_RANDINT_MAX
+    assert tex_random_uniform(mut ws, 10000) == tex_random_uniform(mut wref, 10000)
+
+    let (wf, wfe) = tex_expl_int_rand_nn(mut ws, -EXPLR_INT_MAX, EXPLR_INT_MAX)
+    assert wfe.is_empty() && wf >= -EXPLR_INT_MAX && wf <= EXPLR_INT_MAX
+    let (wp, wpe) = tex_expl_int_rand_n(mut ws, EXPLR_INT_MAX)
+    assert wpe.is_empty() && wp >= 1 && wp <= EXPLR_INT_MAX
+
+    // Backward ranges report l3kernel error and return swapped-range sample.
+    let br1 = TexRandomState {}
+    let br1_ref = TexRandomState {}
+    tex_random_set_seed(mut br1, 42)
+    tex_random_set_seed(mut br1_ref, 42)
+    let (bv0, be0) = tex_expl_int_rand_n(mut br1, 0)
+    let (rv0, re0) = tex_expl_int_rand_nn(mut br1_ref, 0, 1)
+    assert be0 == "Wrong order of bounds in \\int_rand:nn{1}{0}."
+    assert re0.is_empty() && bv0 == rv0 && bv0 >= 0 && bv0 <= 1
+
+    let (bvn, ben) = tex_expl_int_rand_n(mut br1, -5)
+    assert ben == "Wrong order of bounds in \\int_rand:nn{1}{-5}."
+    assert bvn >= -5 && bvn <= 1
+
+    let (bvp, bep) = tex_expl_int_rand_nn(mut br1, 10, 2)
+    assert bep == "Wrong order of bounds in \\int_rand:nn{10}{2}."
+    assert bvp >= 2 && bvp <= 10
+}
+
+test "explrandom step API handles primitives, expl3 syntax, expressions, and errors" {
+    let store = TexStore {}
+    let state = TexRandomState {}
+    explr_test_enable_syntax(mut store)
+    tex_assign(mut store, TexBinding { name: "l_lo_int", kind: TEX_COUNT, value: -3 }, true)
+
+    assert tex_random_is_primitive("pdfsetrandomseed")
+    assert tex_random_is_primitive("uniformdeviate")
+    assert tex_random_is_expl("sys_gset_rand_seed:n")
+    assert !tex_random_is_expandable("sys_gset_rand_seed:n")
+    assert !tex_random_is_expandable("pdfsetrandomseed")
+    assert tex_random_is_expandable("sys_rand_seed:")
+    assert tex_random_is_expandable("int_rand:nn")
+
+    let r_set = explr_test_call(mut store, mut state, "sys_gset_rand_seed:n", " { 20 + 22 }")
+    assert r_set.error.is_empty() && r_set.next > 0
+    let r_seed = explr_test_call(mut store, mut state, "sys_rand_seed:", "")
+    assert r_seed.error.is_empty() && r_seed.text == "42"
+
+    // Unprefixed alias matches pdfTeX primitive name.
+    let a_set = explr_test_call(mut store, mut state, "setrandomseed", " \\numexpr 10 * 5 \\relax")
+    assert a_set.error.is_empty()
+    assert explr_test_call(mut store, mut state, "randomseed", "").text == "50"
+
+    let r_expr = explr_test_call(mut store, mut state, "int_rand:nn", " { \\l_lo_int } { 3 + 4 }")
+    assert r_expr.error.is_empty() && !r_expr.text.is_empty()
+
+    let r_nested = explr_test_call(mut store, mut state, "int_rand:n", " { \\int_rand:n { 5 } }")
+    assert r_nested.error.is_empty() && !r_nested.text.is_empty()
+
+    let r_back = explr_test_call(mut store, mut state, "int_rand:nn", " { 5 } { 2 }")
+    assert r_back.error == "Wrong order of bounds in \\int_rand:nn{5}{2}."
+    assert !r_back.text.is_empty()
+
+    let r_ovf = explr_test_call(mut store, mut state, "sys_gset_rand_seed:n", " { 2147483648 }")
+    assert !r_ovf.error.is_empty()
+
+    let r_norm = explr_test_call(mut store, mut state, "normaldeviate", "")
+    assert r_norm.error.is_empty() && !r_norm.text.is_empty()
+
+    let r_unknown = explr_test_call(mut store, mut state, "int_use:N", " \\l_lo_int")
+    assert r_unknown.next == 0 && r_unknown.error.is_empty()
+}

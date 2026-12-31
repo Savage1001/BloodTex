@@ -36,6 +36,7 @@ pub struct TexHooks {
     pub defaults: Vec<str> = [],
     pub label: str = "top-level",
     pub debug: bool = false,
+    kernel_ready: bool = false,
     rules: Vec<TexHookRule> = [],
     explicit: Vec<str> = [],
     arg_counts: Vec<TexHookArgCount> = [],
@@ -82,13 +83,32 @@ priv fn tex_hook_generic_reversed(name: str) -> bool {
         && (name.ends_with("/after") || (name.starts_with("include/") && name.ends_with("/end")))
 }
 
-priv fn tex_hook_builtin(name: str) -> bool {
-    let life = " begindocument/before begindocument begindocument/end enddocument enddocument/afterlastpage enddocument/afteraux enddocument/info enddocument/end "
-    let files = " file/before file/after include/before include/end include/after include/excluded package/before package/after class/before class/after "
-    let page = " shipout/before shipout shipout/background shipout/foreground shipout/after shipout/firstpage shipout/lastpage build/page/before build/page/after build/page/reset build/column/before build/column/after para/before para/begin para/end para/after "
-    let misc = " selectfont rmfamily sffamily ttfamily normalfont expand@font@defaults bfseries bfseries/defaults mdseries mdseries/defaults label target/setname/after insertmark tbl/init tbl/row/init tbl/row/begin tbl/row/end tbl/cell/init tbl/cell/begin tbl/cell/end env/document/begin env/document/end "
-    let token = " $name "
-    !name.is_empty() && !name.contains(" ") && (life.contains(token) || files.contains(token) || page.contains(token) || misc.contains(token))
+// These are declared in kernel load order. This also determines when code
+// from a legacy \@<name>hook is imported during \begin{document}.
+pub fn tex_hook_kernel_order() -> Vec<str> {
+    ["para/before", "para/after", "para/begin", "para/end", "target/setname/after",
+     "begindocument", "begindocument/before", "begindocument/end",
+     "include/before", "include/end", "include/after", "include/excluded",
+     "selectfont", "rmfamily", "sffamily", "ttfamily", "normalfont", "expand@font@defaults",
+     "bfseries", "bfseries/defaults", "mdseries", "mdseries/defaults", "label",
+     "enddocument", "enddocument/afterlastpage", "enddocument/afteraux", "enddocument/info", "enddocument/end",
+     "tbl/init", "tbl/row/init", "tbl/row/begin", "tbl/row/end", "tbl/cell/init", "tbl/cell/begin",
+     "tbl/cell/end", "insertmark", "package/before", "class/before", "package/after", "class/after",
+     "file/before", "file/after", "shipout/before", "shipout", "shipout/after", "shipout/foreground",
+     "shipout/background", "shipout/firstpage", "shipout/lastpage", "build/page/before",
+     "build/page/after", "build/page/reset", "build/column/before", "build/column/after"]
+}
+
+pub fn tex_hook_init_kernel(mut hooks: TexHooks) {
+    if hooks.kernel_ready { return }
+    hooks.kernel_ready = true
+    for key in tex_hook_kernel_order() {
+        tex_hook_declare(mut hooks, key, tex_hook_reversed(hooks, key))
+    }
+    // The kernel's first-aid rule keeps the obsolete calc callback out of
+    // the begin-document list, even when calc is loaded later.
+    tex_hook_add(mut hooks, "begindocument", "calc-noop", "", "", false)
+    let _ = tex_hook_rule(mut hooks, "begindocument", "calc-noop", "voids", "calc")
 }
 
 // Per lthooks.dtx, disabled hooks still report as declared (so \NewHook errors)
@@ -98,7 +118,8 @@ pub fn tex_hook_declared(hooks: TexHooks, name: str) -> bool {
 }
 
 pub fn tex_hook_usable(hooks: TexHooks, name: str) -> bool {
-    !hooks.disabled.contains(name) && (hooks.declared.contains(name) || tex_hook_builtin(name))
+    !hooks.disabled.contains(name) && (hooks.declared.contains(name)
+        || (!hooks.kernel_ready && tex_hook_kernel_order().contains(name)))
 }
 
 priv fn tex_hook_trim(s: str) -> str {
@@ -118,10 +139,15 @@ priv fn tex_hook_trim(s: str) -> str {
 }
 
 pub fn tex_hook_resolve_label(hooks: TexHooks, raw: str) -> str {
-    let key = tex_hook_trim(raw)
+    tex_hook_resolve_expanded(hooks, tex_hook_trim(raw))
+}
+
+// The kernel removes surrounding spaces before expansion. Tokens from
+// the expansion of a control sequence remain part of the hook name.
+pub fn tex_hook_resolve_expanded(hooks: TexHooks, key: str) -> str {
     if key == "." { return hooks.label.clone() }
     if key.starts_with("./") { return "${hooks.label}${key[1..key.len()]}" }
-    key
+    key.clone()
 }
 
 pub fn tex_hook_push_default_label(mut hooks: TexHooks, raw: str) -> str {
@@ -600,7 +626,8 @@ pub fn tex_hook_log(hooks: TexHooks, name: str, plan: TexHookPlan, mut transcrip
     let generic = if tex_hook_generic(name) { "generic " } else { "" }
     let args = if !plan.command_args.is_empty() { plan.command_args.clone() }
         else { tex_hook_args_label(hooks, name) }
-    tex_log_line(mut transcript, "-> The ${generic}hook '$name'$args:", show)
+    let display_name = tex_log_bytes(name)
+    tex_log_line(mut transcript, "-> The ${generic}hook '$display_name'$args:", show)
     if !plan.declared { tex_log_line(mut transcript, "> The hook is not declared.", show) }
     if plan.disabled { tex_log_line(mut transcript, "> The hook is disabled.", show) }
     if tex_hook_empty(hooks, name) {

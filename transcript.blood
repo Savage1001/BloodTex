@@ -3,6 +3,7 @@ namespace bloodtex
 // Keep the terminal stream separate. TeX's \message, \typeout and \ShowHook
 // are visible to both destinations, while \LogHook is a transcript operation.
 pub struct TexTranscript {
+    pub errors: u64 = 0,
     pub log: str = "",
     pub terminal: str = "",
     pub pending: str = "",
@@ -10,10 +11,16 @@ pub struct TexTranscript {
     pub open_pending: bool = false,
     pub shipouts: Vec<TexShipoutTrace> = [],
     pub debug_shipouts: bool = false,
+    pub previous_total: u64 = 0,
 }
 
-@derive(Copy)
 pub struct TexShipoutTrace {
+    pub raw: bool = false,
+    pub source_page: u64 = 0,
+    pub replacement: bool = false,
+    pub discarded: bool = false,
+    pub payload: TexBox = TexBox {},
+    pub begin_offset: u64 = 0,
     pub offset: u64,
     pub output: bool,
     pub debug: bool,
@@ -31,7 +38,7 @@ pub fn tex_note_shipout(mut tr: TexTranscript, store: TexStore, last: bool) {
     let message_before = !tr.pending.is_empty()
     tex_flush_messages(mut tr)
     tr.shipouts.push(TexShipoutTrace {
-        offset: tr.log.len(), output: trace, debug: tr.debug_shipouts, final_page: last, message_before,
+        begin_offset: tr.log.len(), offset: tr.log.len(), output: trace, debug: tr.debug_shipouts, final_page: last, message_before,
         options: BoxLogOptions {
             show_box_depth: if depth > 0 { depth.to_u64() } else { 0 },
             show_box_breadth: if breadth > 0 { breadth.to_u64() } else { 5 },
@@ -40,7 +47,7 @@ pub fn tex_note_shipout(mut tr: TexTranscript, store: TexStore, last: bool) {
 }
 
 pub fn tex_has_pages(doc: DocumentLayout) -> bool {
-    doc.page_count > 0 && (!doc.lines.is_empty() || !doc.rules.is_empty()
+    doc.page_count > 0 && (doc.shipped_boxes || !doc.lines.is_empty() || !doc.rules.is_empty()
         || !doc.vectors.is_empty() || !doc.images.is_empty())
 }
 
@@ -62,21 +69,32 @@ pub fn tex_finish_shipouts(mut tr: TexTranscript, doc: DocumentLayout, fonts: Fo
     let page: u64 = 0
     for event in tr.shipouts {
         if page >= doc.page_count { break }
-        out.push_str(tr.log[start..event.offset])
+        if event.discarded { continue }
+        let begin = if event.begin_offset >= start && event.begin_offset <= event.offset { event.begin_offset } else { event.offset }
+        if !event.output && begin >= start + 2 && tr.log[begin - 2..begin] == ")\n" {
+            out.push_str(tr.log[start..begin - 1])
+            out.push_byte(' ')
+        } else { out.push_str(tr.log[start..begin]) }
         start = event.offset
-        let stop = if event.final_page { doc.page_count } else { page + 1 }
+        let stop = if event.final_page && !event.raw && event.offset == tr.shipouts[tr.shipouts.len() - 1].offset
+            && !tr.shipouts[tr.shipouts.len() - 1].raw { doc.page_count } else { page + 1 }
+        let first = page
         while page < stop {
             if event.debug {
-                out.push_str("Absolute page = ${page + 1} (target: ${doc.page_count})\n")
+                let target = if tr.previous_total > 0 { tr.previous_total }
+                    else if event.final_page { page + 1 } else { 1073741823 }
+                out.push_str("Absolute page = ${page + 1} (target: $target)\n")
+                if event.raw { out.push_str("Doing raw shipout ...\n") }
             }
+            if page == first { out.push_str(tr.log[begin..event.offset]) }
             if event.output {
                 out.push_str(boxlog_render_page(doc, fonts, page, event.options))
             } else {
                 let label = boxlog_page_label(doc, page)
                 out.push_str("[$label")
-                if page == 0 { out.push_byte('\n') }
+                if page == 0 && !event.raw { out.push_byte('\n') }
                 out.push_byte(']')
-                if page + 1 == stop && start < tr.log.len() && tr.log.byte(start) == '(' {
+                if page + 1 == doc.page_count && start < tr.log.len() && tr.log.byte(start) == '(' {
                     out.push_byte(' ')
                 } else { out.push_byte('\n') }
             }
@@ -88,9 +106,35 @@ pub fn tex_finish_shipouts(mut tr: TexTranscript, doc: DocumentLayout, fonts: Fo
 }
 
 pub struct TexAuxInput {
+    pub nonstop: bool = false,
     pub name: str = "",
     pub exists: bool = false,
     pub data: str = "",
+}
+
+// Read only the numeric last-page definition. Do not execute arbitrary
+// control sequences in an auxiliary file while determining page targets.
+pub fn tex_aux_page_total(data: str) -> u64 {
+    let total: u64 = 0
+    for token in scan(data) {
+        if token.kind != TOK_COMMAND || data[token.start..token.start + token.len] != "\\gdef" { continue }
+        let p = cli_skip_ws_comments(data, token.start + token.len)
+        let key = "\\@abspage@last"
+        if p + key.len() > data.len() || data[p..p + key.len()] != key { continue }
+        let (ok, raw, _) = cli_read_braced(data, p + key.len())
+        if !ok { continue }
+        let digits = cli_trim_reference(raw)
+        let value: u64 = 0
+        let valid = !digits.is_empty()
+        for i in 0..digits.len() {
+            let b = digits.byte(i)
+            if b < '0' || b > '9' { valid = false; break }
+            value = 10 * value + (b - '0').to_u64()
+            if value >= 1073741823 { valid = false; break }
+        }
+        if valid { total = value }
+    }
+    total
 }
 
 pub fn tex_flush_messages(mut transcript: TexTranscript) {
@@ -128,6 +172,21 @@ pub fn tex_log_file(mut transcript: TexTranscript, name: str, opening: bool) {
         transcript.log.push(")\n")
         transcript.open_pending = false
     }
+}
+
+// pdfTeX prints non-ASCII bytes from control sequence names as ^^xx.
+pub fn tex_log_bytes(raw: str) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let byte = raw.byte(i)
+        if byte >= 128 {
+            out.push_str("^^")
+            out.push_byte(digits.byte((byte / 16).to_u64()))
+            out.push_byte(digits.byte((byte % 16).to_u64()))
+        } else { out.push_byte(byte) }
+    }
+    out.into_str_lossy()
 }
 
 // TeX's token-list display inserts a delimiter after a control word, even

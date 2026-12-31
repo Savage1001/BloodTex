@@ -143,6 +143,7 @@ pub struct TocPlacement {
 }
 
 pub struct DocumentLayout {
+    pub shipped_boxes: bool = false,
     pub sync: SyncLayout = SyncLayout {},
     pub text_faces: Vec<PdfTextFace> = [],
     pub typeset_log: str = "",
@@ -277,6 +278,7 @@ priv struct InlinePiece {
     space_factor: u64 = 1000,
     discretionary: Option<BreakText> = .None,
     note_slot: u64 = 0,
+    note_record: u64 = 0,
     source_end: u64 = 0,
     text: str,
     font_id: u64,
@@ -338,6 +340,16 @@ priv struct Cursor {
     shrink_used: u64 = 0,
     notes: Vec<PageNote> = [],
     note_space: u64 = 0,
+    footmisc: FootmiscState = FootmiscState {},
+    fm_records: Vec<FootmiscNoteRecord> = [],
+    fm_mark_lines: Vec<u64> = [],
+    fm_mark_line_counts: Vec<u64> = [],
+    fm_note_slots: Vec<u64> = [],
+    fm_labels: Vec<FootmiscLabelRef> = [],
+    no_justify: bool = false,
+    note_parindent: u64 = 0,
+    note_parskip_custom: bool = false,
+    note_para_started: bool = false,
     source_len: u64 = 0,
     anchor_offsets: Vec<u64> = [],
     anchor_pages: Vec<u64> = [],
@@ -4969,7 +4981,12 @@ priv fn layout_emit_inline_line(
         else if max_sz == 14 { 18 } else if max_sz == 17 { 22 } else if max_sz == 21 { 25 }
         else { layout_leading_for_size(max_sz) }
     } else { layout_leading_for_size(max_sz) }
-    let extra = if note_height > 0 && cursor.note_space == 0 { cursor.frame.base_size + 2 } else { 0 }
+    let extra = if note_height > 0 && cursor.note_space == 0 {
+        let base_extra = cursor.frame.base_size + 2
+        if cursor.footmisc.active && cursor.footmisc.hide_rule {
+            base_extra + (FOOTMISC_NORULE_SKIP_X100 + 50) / 100
+        } else { base_extra }
+    } else { 0 }
     // A fractional final baseline can be within one rounded point of the
     // bottom. Absorb it in the list's paragraph glue instead of stranding
     // the continuation and page number in the next column.
@@ -4997,6 +5014,12 @@ priv fn layout_emit_inline_line(
     if note_height > 0 {
         for idx in lo..end {
             if pieces[idx].note_slot > 0 { layout_place_note(mut cursor, pieces[idx].note_slot) }
+        }
+    }
+    for idx in lo..end {
+        let rec = pieces[idx].note_record
+        if rec > 0 && rec <= cursor.fm_records.len() {
+            cursor.fm_records[rec - 1].page = cursor.page
         }
     }
     let leading = if custom_leading > 0 || text_line {
@@ -5156,6 +5179,7 @@ priv fn layout_emit_inline_line(
                 && nxt.bg.r == first.bg.r && nxt.bg.g == first.bg.g && nxt.bg.b == first.bg.b
                 && nxt.border_enabled == first.border_enabled
                 && nxt.link_url == first.link_url
+                && first.note_record == 0 && nxt.note_record == 0
                 && (first.transform is .None) && (nxt.transform is .None)
             if same_style {
                 if j + 1 < end || !replacement { merged.push_str(nxt.text) }
@@ -5258,6 +5282,7 @@ priv fn layout_emit_inline_line(
         let bound = font_bound(cursor.fonts, first.font_id)
         let segs = if bound { font_split_runs(cursor.fonts, first.font_id, move run_text) }
             else { layout_split_script_runs(run_text) }
+        let run_line_start = lines.len()
         for seg in segs {
             let seg_non_ascii = layout_has_non_ascii(seg)
             let seg_w_x100 = if bound {
@@ -5289,6 +5314,10 @@ priv fn layout_emit_inline_line(
             })
             let advance = seg_w_x100.to_i64() + seg_sp_extra
             if advance > 0 { cur_x_x100 += advance.to_u64() }
+        }
+        if first.note_record > 0 && first.note_record <= cursor.fm_mark_lines.len() {
+            cursor.fm_mark_lines[first.note_record - 1] = run_line_start
+            cursor.fm_mark_line_counts[first.note_record - 1] = lines.len() - run_line_start
         }
         cur_x_x100 += pieces[j - 1].after_x100
         let factor = pieces[j - 1].space_factor
@@ -5380,7 +5409,7 @@ priv fn layout_dp_emit_lines(
     base_max_w: u64,
 ) -> bool {
     let n = pieces.len()
-    if n < 2 || align != 0 {
+    if n < 2 || align != 0 || cursor.no_justify {
         return false
     }
     let first_max_w = if base_max_w > first_indent { base_max_w - first_indent } else { base_max_w }
@@ -5676,7 +5705,7 @@ priv fn layout_flush_inline_ex(
         let pw = (pw_100 + 50) / 100
         if !p.is_fill && line_w_100 + pw_100 > max_w_100 && i > line_start {
             if last_space < pieces.len() && last_space > line_start {
-                layout_emit_inline_line(mut cursor, mut lines, mut rules, mut vectors, mut links, pieces, inline_math_boxes, line_start, last_space, align, max_w, true)
+                layout_emit_inline_line(mut cursor, mut lines, mut rules, mut vectors, mut links, pieces, inline_math_boxes, line_start, last_space, align, max_w, !cursor.no_justify)
                 cursor.indent = saved_indent
                 max_w = base_max_w
                 max_w_100 = base_max_w * 100
@@ -5852,6 +5881,7 @@ priv fn layout_push_raw_text_inline(
     while i < end {
         let b = src[i]
         if uni_is_ascii_ws(b) {
+            if cursor.footmisc.active && cursor.footmisc.multiple { footmisc_reset_multiple(mut cursor.footmisc) }
             if !word.is_empty() {
                 layout_push_prose_word_piece(mut pieces, std.text.from_utf8_lossy(word.view_of()), st, cursor.languages)
                 if (cursor.sync.enabled || !cursor.anchor_offsets.is_empty()) && src.len() == cursor.source_len && !pieces.is_empty() {
@@ -5895,6 +5925,7 @@ priv fn layout_push_raw_text_inline(
                 }
             }
         } else if smart_typo && b == '~' {
+            if cursor.footmisc.active && cursor.footmisc.multiple { footmisc_reset_multiple(mut cursor.footmisc) }
             if !word.is_empty() {
                 layout_push_prose_word_piece(mut pieces, std.text.from_utf8_lossy(word.view_of()), st, cursor.languages)
                 if cursor.sync.enabled && src.len() == cursor.source_len && !pieces.is_empty() {
@@ -5907,6 +5938,7 @@ priv fn layout_push_raw_text_inline(
             newlines_seen = 0
             i += 1
         } else if mapped && ((b > 32 && b < 64) || b == 96) {
+            if cursor.footmisc.active && cursor.footmisc.multiple { footmisc_reset_multiple(mut cursor.footmisc) }
             let next: u8 = if i + 1 < end { src[i + 1] } else { 0 }
             let third: u8 = if i + 2 < end { src[i + 2] } else { 0 }
             let (cp, count) = uni_text_mapping(b, next, third, local)
@@ -5914,6 +5946,7 @@ priv fn layout_push_raw_text_inline(
             else { uni_push_codepoint(mut word, cp); i += count }
             newlines_seen = 0
         } else if b >= 0x80 {
+            if cursor.footmisc.active && cursor.footmisc.multiple { footmisc_reset_multiple(mut cursor.footmisc) }
             if i + 2 < end && src[i] == 0xEE && src[i + 1] == 0x80 {
                 let last = src[i + 2]
                 let marker = uni_literal_marker(last)
@@ -5933,6 +5966,7 @@ priv fn layout_push_raw_text_inline(
             newlines_seen = 0
             i += if step == 0 { 1 } else { step }
         } else {
+            if cursor.footmisc.active && cursor.footmisc.multiple { footmisc_reset_multiple(mut cursor.footmisc) }
             newlines_seen = 0
             word.push_byte(b)
             i += 1
@@ -5975,8 +6009,16 @@ priv fn layout_push_markup_inline(
         if index < formulas.len() && formulas[index].span.open_start == i {
             if i > seg_start {
                 let part = std.bytes.of_str(text[seg_start..i])
-                let ps = ParaState { parindent_pt: 0, parskip_pt: BODY_PARA_GAP, after_heading: true, noindent_next: false, indent_next: false, allow_indent: false }
+                let ps = ParaState {
+                    parindent_pt: if cursor.note_parskip_custom { cursor.note_parindent } else { 0 },
+                    parskip_pt: if cursor.note_parskip_custom { cursor.parskip } else { BODY_PARA_GAP },
+                    after_heading: !cursor.note_para_started,
+                    noindent_next: false,
+                    indent_next: false,
+                    allow_indent: cursor.note_parskip_custom,
+                }
                 layout_push_raw_text_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut pieces, mut inline_math_boxes, part.view_of(), 0, part.len(), st, usable_width, true, mut ps)
+                if cursor.note_parskip_custom && !ps.after_heading { cursor.note_para_started = true }
             }
             let ast = formulas[index]
             let before = pieces.len()
@@ -5998,6 +6040,7 @@ priv fn layout_push_markup_inline(
         let corrected = false
         let graphic = GraphicBox {}
         let break_line = false
+        let para_break = false
         if b == '%' {
             after = cli_skip_ws_comments(text, i)
         } else if b == '{' {
@@ -6038,6 +6081,12 @@ priv fn layout_push_markup_inline(
                 let context = graphic_context(cursor.frame, usable_width, st.font_size, true)
                 graphic = graphic_read_in(cursor.graphics, text, i, context)
                 if graphic.slot > 0 { after = graphic.after }
+            } else if cmd == "\\label" {
+                let (ok, _, next) = cli_read_braced(text, j)
+                if ok { after = next }
+            } else if cursor.note_parskip_custom && cmd == "\\par" {
+                after = j
+                para_break = true
             } else if cmd == "\\\\" || cmd == "\\newline" {
                 after = j
                 break_line = true
@@ -6050,8 +6099,16 @@ priv fn layout_push_markup_inline(
         }
         if i > seg_start {
             let tb = std.bytes.of_str(text[seg_start..i])
-            let no_ps = ParaState { parindent_pt: 0, parskip_pt: BODY_PARA_GAP, after_heading: true, noindent_next: false, indent_next: false, allow_indent: false }
+            let no_ps = ParaState {
+                parindent_pt: if cursor.note_parskip_custom { cursor.note_parindent } else { 0 },
+                parskip_pt: if cursor.note_parskip_custom { cursor.parskip } else { BODY_PARA_GAP },
+                after_heading: !cursor.note_para_started,
+                noindent_next: false,
+                indent_next: false,
+                allow_indent: cursor.note_parskip_custom,
+            }
             layout_push_raw_text_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut pieces, mut inline_math_boxes, tb.view_of(), 0, tb.len(), st, usable_width, true, mut no_ps)
+            if cursor.note_parskip_custom && !no_ps.after_heading { cursor.note_para_started = true }
         }
         if scoped {
             if corrected && !inner_style.italic && !inner_style.slanted && font_correct_right(inner, 0) {
@@ -6073,6 +6130,11 @@ priv fn layout_push_markup_inline(
             let bottom = stretch_subtract(cursor.y * 100, graphic.h)
             graphic_place(mut cursor.fragment_images, graphic, cursor.page, x, bottom)
             cursor.y = bottom / 100
+        } else if para_break {
+            let pfi = if cursor.note_para_started { cursor.note_parindent } else { 0 }
+            layout_flush_inline_ex(mut cursor, mut lines, mut rules, mut vectors, mut links, mut pieces, mut inline_math_boxes, 0, usable_width, pfi)
+            add_vertical_gap(mut cursor, cursor.parskip)
+            cursor.note_para_started = true
         } else if break_line {
             if !pieces.is_empty() { layout_push_break_piece(mut pieces) }
         } else {
@@ -6083,8 +6145,16 @@ priv fn layout_push_markup_inline(
     }
     if seg_start < n {
         let tb = std.bytes.of_str(text[seg_start..n])
-        let no_ps = ParaState { parindent_pt: 0, parskip_pt: BODY_PARA_GAP, after_heading: true, noindent_next: false, indent_next: false, allow_indent: false }
+        let no_ps = ParaState {
+            parindent_pt: if cursor.note_parskip_custom { cursor.note_parindent } else { 0 },
+            parskip_pt: if cursor.note_parskip_custom { cursor.parskip } else { BODY_PARA_GAP },
+            after_heading: !cursor.note_para_started,
+            noindent_next: false,
+            indent_next: false,
+            allow_indent: cursor.note_parskip_custom,
+        }
         layout_push_raw_text_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut pieces, mut inline_math_boxes, tb.view_of(), 0, tb.len(), st, usable_width, true, mut no_ps)
+        if cursor.note_parskip_custom && !no_ps.after_heading { cursor.note_para_started = true }
     }
 }
 
@@ -6760,6 +6830,12 @@ priv struct PageNote {
     height: u64,
     descent: u64,
     lines: Vec<PositionedLine>,
+    has_mark_line: bool = false,
+    mark_line: u64 = 0,
+    mark_dx_x100: i64 = 0,
+    has_rule: bool = true,
+    note_size_pt: u64 = 0,
+    note_baseline_x100: u64 = 0,
 }
 
 priv fn Cursor.body_limit(c: Cursor) -> u64 {
@@ -6776,14 +6852,50 @@ priv fn layout_prepare_note(
     let leading = if size <= 8 { 950 } else if size == 9 { 1100 }
         else if size == 10 { 1200 } else { 1355 }
     let start: u64 = 1000000
+    let marker_size = if size >= 10 { 7 } else { 6 }
     // The standard classes use a 1.8em marker box in the footnote font.
-    let left = (size * 18 + 9) / 10
+    let default_left = (size * 18 + 9) / 10
+    let fm_active = cursor.footmisc.active
+    let mw_x100 = if fm_active && !mark.is_empty() {
+        layout_text_width_x100(mark, FONT_BODY, marker_size)
+    } else { 0 }
+    let spec = if fm_active {
+        footmisc_note_layout_spec(cursor.footmisc, size, leading, mw_x100)
+    } else {
+        FootmiscNoteLayoutSpec {
+            size_pt: size,
+            mark_x_x100: 0,
+            mark_box_width_x100: default_left * 100,
+            mark_right_aligned: true,
+            first_indent_x100: default_left * 100,
+            hang_indent_x100: 0,
+            hang_parskip_x100: 0,
+            hang_parindent_x100: 0,
+            ragged: false,
+            justify: true,
+            line_penalty: 10,
+            draw_rule: true,
+            footins_extra_x100: 0,
+        }
+    }
+    let hang_pt = if fm_active { (spec.hang_indent_x100 + 50) / 100 } else { 0 }
+    let first_pt = if fm_active {
+        if spec.first_indent_x100 > spec.hang_indent_x100 {
+            (spec.first_indent_x100 - spec.hang_indent_x100 + 50) / 100
+        } else { 0 }
+    } else { default_left }
+    let is_hang = fm_active && cursor.footmisc.hang
     let local = Cursor {
+        colors: cursor.colors.clone(),
         fonts: cursor.fonts.clone(),
-        page: 0, y: start, top_y: start + 1, indent: 0,
+        page: 0, y: start, top_y: start + 1, indent: hang_pt,
         frame: PageFrame { width, height: start, odd_left: 0, even_left: 0,
             text_width: width, bottom: 0, top: 0, base_size: size,
             baseline_x100: leading, standard: true },
+        parskip: if is_hang { (spec.hang_parskip_x100 + 50) / 100 } else { 0 },
+        note_parindent: if is_hang { (spec.hang_parindent_x100 + 50) / 100 } else { 0 },
+        note_parskip_custom: is_hang,
+        no_justify: fm_active && spec.ragged,
     }
     let pieces: Vec<InlinePiece> = []
     let boxes: Vec<MathBox> = []
@@ -6792,23 +6904,48 @@ priv fn layout_prepare_note(
     let vectors: Vec<PageVector> = []
     let links: Vec<PdfLink> = []
     let style = layout_default_style_state(size)
-    let marker_size = if size >= 10 { 7 } else { 6 }
+    let has_mark_line = false
+    let mark_line_idx: u64 = 0
+    let mark_dx_x100: i64 = 0
     if !mark.is_empty() {
-        let mw = layout_text_width_pt(mark, FONT_BODY, marker_size)
+        let mx_u64: u64 = 0
+        if fm_active {
+            has_mark_line = true
+            mark_line_idx = text.len()
+            mark_dx_x100 = spec.mark_x_x100
+            mx_u64 = if spec.mark_x_x100 >= 0 { (spec.mark_x_x100 + 50).to_u64() / 100 } else { 0 }
+        } else {
+            let mw = layout_text_width_pt(mark, FONT_BODY, marker_size)
+            mx_u64 = if default_left > mw { default_left - mw } else { 0 }
+        }
         text.push(PositionedLine {
-            page: 0, x: if left > mw { left - mw } else { 0 },
+            page: 0, x: mx_u64,
             y: start - size + 3, font_id: FONT_BODY, font_size: marker_size,
             text: mark.clone(), color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0,
         })
     }
     layout_push_markup_inline(mut local, mut text, mut rules, mut vectors, mut links, mut pieces, mut boxes, body, style, width, 0)
-    layout_flush_inline_ex(mut local, mut text, mut rules, mut vectors, mut links, mut pieces, mut boxes, 0, width, left)
+    let end_first = if local.note_para_started { local.note_parindent } else { first_pt }
+    layout_flush_inline_ex(mut local, mut text, mut rules, mut vectors, mut links, mut pieces, mut boxes, 0, width, end_first)
     for span in mut text {
         span.y = if start >= span.y { start - span.y } else { 0 }
     }
     let used = if start > local.y { start - local.y } else { size + 2 }
     let descent = ((leading + 50) / 100) - size
-    cursor.notes.push(PageNote { page: cursor.page, column: cursor.column, width, height: used, descent, lines: text })
+    cursor.notes.push(PageNote {
+        page: cursor.page,
+        column: cursor.column,
+        width,
+        height: used,
+        descent,
+        lines: text,
+        has_mark_line,
+        mark_line: mark_line_idx,
+        mark_dx_x100,
+        has_rule: if fm_active { spec.draw_rule } else { true },
+        note_size_pt: size,
+        note_baseline_x100: leading,
+    })
     cursor.notes.len()
 }
 
@@ -6816,8 +6953,70 @@ priv fn layout_place_note(mut cursor: Cursor, slot: u64) {
     if slot == 0 || slot > cursor.notes.len() { return }
     cursor.notes[slot - 1].page = cursor.page
     cursor.notes[slot - 1].column = cursor.column
-    if cursor.note_space == 0 { cursor.note_space = cursor.frame.base_size + 2 }
+    if cursor.note_space == 0 {
+        cursor.note_space = cursor.frame.base_size + 2
+        if cursor.footmisc.active && cursor.footmisc.hide_rule {
+            cursor.note_space += (FOOTMISC_NORULE_SKIP_X100 + 50) / 100
+        }
+    }
     cursor.note_space += cursor.notes[slot - 1].height
+}
+
+priv fn layout_settle_footmisc_perpage(mut cursor: Cursor, mut lines: Vec<PositionedLine>) {
+    let count = cursor.fm_records.len()
+    if count == 0 { return }
+    let old_marks: Vec<str> = []
+    let settled_pages: Vec<u64> = []
+    let r: u64 = 0
+    while r < count {
+        old_marks.push(cursor.fm_records[r].mark.clone())
+        let slot = cursor.fm_note_slots[r]
+        let p = if slot > 0 && slot <= cursor.notes.len() {
+            cursor.notes[slot - 1].page + 1
+        } else {
+            cursor.fm_records[r].page + 1
+        }
+        settled_pages.push(p)
+        r += 1
+    }
+    footmisc_resolve_perpage_records(mut cursor.footmisc, mut cursor.fm_records, settled_pages)
+    let i: u64 = 0
+    while i < count {
+        let rec = cursor.fm_records[i]
+        if !rec.suppressed && rec.mark != old_marks[i] {
+            let lc = cursor.fm_mark_line_counts[i]
+            if lc > 0 {
+                let ls = cursor.fm_mark_lines[i]
+                if ls < lines.len() {
+                    lines[ls].text = rec.mark.clone()
+                    let k: u64 = 1
+                    while k < lc && ls + k < lines.len() {
+                        lines[ls + k].text = ""
+                        k += 1
+                    }
+                }
+            }
+            let slot = cursor.fm_note_slots[i]
+            if slot > 0 && slot <= cursor.notes.len() && cursor.notes[slot - 1].has_mark_line {
+                let ni = slot - 1
+                let ml = cursor.notes[ni].mark_line
+                if ml < cursor.notes[ni].lines.len() {
+                    let new_mark = rec.mark.clone()
+                    let msz = cursor.notes[ni].lines[ml].font_size
+                    cursor.notes[ni].lines[ml].text = new_mark.clone()
+                    let mw_x100 = layout_text_width_x100(new_mark, FONT_BODY, msz)
+                    let spec = footmisc_note_layout_spec(
+                        cursor.footmisc,
+                        cursor.notes[ni].note_size_pt,
+                        cursor.notes[ni].note_baseline_x100,
+                        mw_x100,
+                    )
+                    cursor.notes[ni].mark_dx_x100 = spec.mark_x_x100
+                }
+            }
+        }
+        i += 1
+    }
 }
 
 priv fn layout_flush_page_footnotes(
@@ -6831,6 +7030,7 @@ priv fn layout_flush_page_footnotes(
         let note = cursor.notes[i]
         let page = note.page
         let col = note.column
+        let draw_rule = note.has_rule
         geometry_advance(mut sheet, mut index, changes, page)
         let left = sheet.left(page) + col * (sheet.column_width() + sheet.column_sep)
         let j = i
@@ -6843,19 +7043,31 @@ priv fn layout_flush_page_footnotes(
         let descent = cursor.notes[j - 1].descent
         if top >= descent { top -= descent }
         if cursor.notes[j - 1].natural_top > top { top = cursor.notes[j - 1].natural_top }
-        rules.push(PageRule {
-            page, x_x100: left * 100, y_x100: (top + 2) * 100, w_x100: note.width * 40,
-            h_x100: 40, is_stroke: false, line_width_x100: 0, line_width_sp: 0,
-            r: 0, g: 0, b: 0,
-        })
+        if draw_rule {
+            rules.push(PageRule {
+                page, x_x100: left * 100, y_x100: (top + 2) * 100, w_x100: note.width * 40,
+                h_x100: 40, is_stroke: false, line_width_x100: 0, line_width_sp: 0,
+                r: 0, g: 0, b: 0,
+            })
+        }
         while i < j {
             let current = cursor.notes[i]
-            for span in current.lines {
+            let lk: u64 = 0
+            while lk < current.lines.len() {
+                let span = current.lines[lk]
                 let ln = span.clone()
                 ln.page = page
-                ln.x += left
+                if current.has_mark_line && lk == current.mark_line {
+                    let mx_x100 = (left * 100).to_i64() + current.mark_dx_x100
+                    let clamped = if mx_x100 >= 0 { mx_x100.to_u64() } else { 0 }
+                    ln.x = clamped / 100
+                    ln.x_fraction = clamped % 100
+                } else {
+                    ln.x += left
+                }
                 ln.y = if top > span.y { top - span.y } else { 0 }
                 lines.push(ln)
+                lk += 1
             }
             top = if top >= current.height { top - current.height } else { 0 }
             i += 1
@@ -8087,6 +8299,25 @@ pub fn layout_prepared(
     }
     let typeset_log = std.bytes.Bytes.new()
     typeset_log.push_str(cursor.languages.notices)
+    if preamble_limit > 0 {
+        let fm_size = layout_font_size_for_cmd("\\footnotesize", base_size)
+        let fm_ctx = graphic_context(frame, usable_width, fm_size, false)
+        cursor.footmisc = footmisc_scan_preamble(tex, preamble_limit, fm_ctx)
+        if cursor.footmisc.active {
+            let fm_ei: u64 = 0
+            while fm_ei < cursor.footmisc.errors.len() {
+                typeset_log.push_str(cursor.footmisc.errors[fm_ei])
+                typeset_log.push_byte('\n')
+                fm_ei += 1
+            }
+            let fm_wi: u64 = 0
+            while fm_wi < cursor.footmisc.warnings.len() {
+                typeset_log.push_str(cursor.footmisc.warnings[fm_wi])
+                typeset_log.push_byte('\n')
+                fm_wi += 1
+            }
+        }
+    }
     let style_stack: Vec<StyleState> = []
     let correction_depths: Vec<u64> = []
     let inline_pieces: Vec<InlinePiece> = []
@@ -8952,6 +9183,7 @@ pub fn layout_prepared(
             } else if cmd == "\\appendix" {
                 if divisions.chapters { chapter_no = 0 }
             } else if cmd == "\\par" {
+                if cursor.footmisc.active { footmisc_reset_multiple(mut cursor.footmisc) }
                 let was_large_heading = last_group_was_large_heading || (cur_style.bold && cur_style.font_size > base_size + 1)
                 last_group_was_large_heading = false
                 let fi: u64 = if cur_style.align == 0 && !mp_active && list_stack.len() == 0 && active_float_kind == 0 && !in_heading && !was_large_heading && (indent_next || (!noindent_next && !para_after_heading)) {
@@ -9010,6 +9242,13 @@ pub fn layout_prepared(
                     let (numeric, value) = layout_parse_signed_int(cv_raw)
                     if numeric && cn == "page" {
                         set_page_number(mut flow, cursor.page, value, cmd == "\\addtocounter")
+                    } else if numeric && cursor.footmisc.active && cn == "footnote" && value >= -2147483647 && value <= 2147483647 {
+                        if cmd == "\\addtocounter" {
+                            footmisc_add_counter(mut cursor.footmisc, value)
+                        } else if value >= 0 {
+                            footmisc_set_counter(mut cursor.footmisc, value.to_u64())
+                        }
+                        footnote_no = cursor.footmisc.counter
                     } else if numeric && value >= 0 && value <= 2147483647 {
                         if cn == "chapter" { chapter_no = value.to_u64() }
                         else if cn == "footnote" { footnote_no = value.to_u64() }
@@ -9240,6 +9479,20 @@ pub fn layout_prepared(
                         }
                     } else if cn == "\\parindent" {
                         if layout_assigned_length(lval, base_size, parindent_pt, add) is .Some(pt) { parindent_pt = pt }
+                    } else if cursor.footmisc.active && (cn == "\\footnotemargin" || cn == "\\hangfootparskip" || cn == "\\hangfootparindent") {
+                        let fm_size = layout_font_size_for_cmd("\\footnotesize", base_size)
+                        let fm_ctx = graphic_context(frame, usable_width, fm_size, mp_active)
+                        let fm_err = if cn == "\\footnotemargin" {
+                            footmisc_set_margin(mut cursor.footmisc, lval, fm_ctx)
+                        } else if cn == "\\hangfootparskip" {
+                            footmisc_set_hangfootparskip(mut cursor.footmisc, lval, fm_ctx)
+                        } else {
+                            footmisc_set_hangfootparindent(mut cursor.footmisc, lval, fm_ctx)
+                        }
+                        if !fm_err.is_empty() {
+                            typeset_log.push_str(fm_err)
+                            typeset_log.push_byte('\n')
+                        }
                     }
                     skip_until = a2
                     prev_gap_pos = a2
@@ -9632,6 +9885,115 @@ pub fn layout_prepared(
             } else if cmd == "\\graphicspath" || cmd == "\\DeclareGraphicsExtensions" {
                 let (ok, _, after) = cli_read_braced(tex, end)
                 if ok { skip_until = after; prev_gap_pos = after }
+            } else if cursor.footmisc.active && cmd == "\\MakePerPage" {
+                let (has_opt, opt, a1) = cli_read_opt_bracket(tex, end)
+                let (ok_c, counter_raw, after) = cli_read_braced(tex, if has_opt { a1 } else { end })
+                if ok_c {
+                    let start_val: i64 = 1
+                    if has_opt {
+                        let (parsed_ok, v) = layout_parse_signed_int(opt)
+                        start_val = if parsed_ok { v } else { 0 }
+                    }
+                    let fm_err = footmisc_make_per_page(mut cursor.footmisc, counter_raw, start_val)
+                    if !fm_err.is_empty() {
+                        typeset_log.push_str(fm_err)
+                        typeset_log.push_byte('\n')
+                    }
+                    footmisc_reset_multiple(mut cursor.footmisc)
+                    skip_until = after
+                    prev_gap_pos = after
+                }
+            } else if cursor.footmisc.active && cmd == "\\setfnsymbol" {
+                let (ok_s, style_raw, after) = cli_read_braced(tex, end)
+                if ok_s {
+                    let fm_err = footmisc_set_fnsymbol(mut cursor.footmisc, style_raw)
+                    if !fm_err.is_empty() {
+                        typeset_log.push_str(fm_err)
+                        typeset_log.push_byte('\n')
+                    }
+                    footmisc_reset_multiple(mut cursor.footmisc)
+                    skip_until = after
+                    prev_gap_pos = after
+                }
+            } else if cursor.footmisc.active && (cmd == "\\DefineFNsymbols" || cmd == "\\DefineFNsymbolsTM") {
+                let pos = end
+                let starred = pos < doc_end && tex.byte(pos) == '*'
+                if starred { pos += 1 }
+                let (ok_n, name_raw, a1) = cli_read_braced(tex, pos)
+                let (has_m, _, a2) = if cmd == "\\DefineFNsymbols" { cli_read_opt_bracket(tex, a1) } else { (false, "", a1) }
+                let (ok_l, list_raw, after) = cli_read_braced(tex, if has_m { a2 } else { a1 })
+                if ok_n && ok_l {
+                    let fm_msg = if cmd == "\\DefineFNsymbolsTM" {
+                        footmisc_define_symbols_tm_from_tex(mut cursor.footmisc, name_raw, list_raw, starred)
+                    } else {
+                        footmisc_define_symbols_from_tex(mut cursor.footmisc, name_raw, list_raw, starred)
+                    }
+                    if !fm_msg.is_empty() {
+                        typeset_log.push_str(fm_msg)
+                        typeset_log.push_byte('\n')
+                    }
+                    footmisc_reset_multiple(mut cursor.footmisc)
+                    skip_until = after
+                    prev_gap_pos = after
+                }
+            } else if cursor.footmisc.active && cmd == "\\footnotemargin" {
+                let (ok_d, val_raw, after) = footmisc_read_dim_assign(tex, end)
+                if ok_d {
+                    let fm_size = layout_font_size_for_cmd("\\footnotesize", base_size)
+                    let fm_ctx = graphic_context(frame, usable_width, fm_size, mp_active)
+                    let fm_err = footmisc_set_margin(mut cursor.footmisc, val_raw, fm_ctx)
+                    if !fm_err.is_empty() {
+                        typeset_log.push_str(fm_err)
+                        typeset_log.push_byte('\n')
+                    }
+                    footmisc_reset_multiple(mut cursor.footmisc)
+                    skip_until = after
+                    prev_gap_pos = after
+                }
+            } else if cursor.footmisc.active && cmd == "\\renewcommand" {
+                let (ok_t, target, a1) = footmisc_read_macro_target(tex, end)
+                if ok_t && (target == "\\multfootsep" || target == "\\hangfootparskip" || target == "\\hangfootparindent" || target == "\\thefootnote") {
+                    let (ok_v, val_raw, after) = cli_read_braced(tex, a1)
+                    if ok_v {
+                        if target == "\\multfootsep" {
+                            footmisc_set_multfootsep(mut cursor.footmisc, val_raw)
+                        } else if target == "\\hangfootparskip" || target == "\\hangfootparindent" {
+                            let fm_size = layout_font_size_for_cmd("\\footnotesize", base_size)
+                            let fm_ctx = graphic_context(frame, usable_width, fm_size, mp_active)
+                            let fm_err = if target == "\\hangfootparskip" {
+                                footmisc_set_hangfootparskip(mut cursor.footmisc, val_raw, fm_ctx)
+                            } else {
+                                footmisc_set_hangfootparindent(mut cursor.footmisc, val_raw, fm_ctx)
+                            }
+                            if !fm_err.is_empty() {
+                                typeset_log.push_str(fm_err)
+                                typeset_log.push_byte('\n')
+                            }
+                        } else {
+                            footmisc_apply_thefootnote(mut cursor.footmisc, val_raw)
+                        }
+                        footmisc_reset_multiple(mut cursor.footmisc)
+                        skip_until = after
+                        prev_gap_pos = after
+                    }
+                }
+            } else if cursor.footmisc.active && cmd == "\\footref" {
+                let (ok_ref, label_raw, after) = cli_read_braced(tex, end)
+                if ok_ref {
+                    let label = cli_trim_reference(label_raw)
+                    let (found, ref_mark) = footmisc_lookup_label(cursor.fm_labels, label)
+                    if cursor.footmisc.multiple && cursor.footmisc.last_was_mark {
+                        let sep_style = layout_copy_style(cur_style)
+                        sep_style.sup_sub = 1
+                        layout_push_word_piece(mut inline_pieces, cursor.footmisc.multfootsep, sep_style)
+                    }
+                    let mark_style = layout_copy_style(cur_style)
+                    mark_style.sup_sub = 1
+                    layout_push_word_piece(mut inline_pieces, if found { ref_mark } else { "??" }, mark_style)
+                    cursor.footmisc.last_was_mark = true
+                    skip_until = after
+                    prev_gap_pos = after
+                }
             } else if cmd == "\\footnote" || cmd == "\\footnotemark" || cmd == "\\footnotetext" {
                 let (optional, opt, opt_end) = cli_read_opt_bracket(tex, end)
                 let at = if optional { opt_end } else { end }
@@ -9639,23 +10001,89 @@ pub fn layout_prepared(
                 let has_body = cmd != "\\footnotemark"
                 let (ok, body, after) = if has_body { cli_read_braced(tex, at) } else { (true, "", at) }
                 if ok {
-                    if show_mark && !optional { footnote_no += 1 }
-                    let number = if optional { tab_parse_u64(opt) } else if footnote_no > 0 { footnote_no } else { 1 }
-                    let mark = std.bytes.Bytes.new()
-                    mark.push_u64(number)
-                    let text = mark.into_str_lossy()
-                    let slot: u64 = if has_body { layout_prepare_note(mut cursor, text, body, usable_width, false) } else { 0 }
-                    if show_mark {
-                        let mark_style = layout_copy_style(cur_style)
-                        mark_style.sup_sub = 1
-                        layout_push_word_piece(mut inline_pieces, text, mark_style)
-                        if slot > 0 && !inline_pieces.is_empty() {
-                            inline_pieces[inline_pieces.len() - 1].note_slot = slot
+                    if cursor.footmisc.active {
+                        let action = footmisc_step_note(
+                            mut cursor.footmisc,
+                            cursor.page + 1,
+                            optional,
+                            opt,
+                            in_heading,
+                            show_mark,
+                            has_body,
+                        )
+                        if !action.error.is_empty() {
+                            typeset_log.push_str(action.error)
+                            typeset_log.push_byte('\n')
                         }
-                    } else if !inline_pieces.is_empty() && inline_pieces[inline_pieces.len() - 1].note_slot == 0 {
-                        inline_pieces[inline_pieces.len() - 1].note_slot = slot
+                        if !action.warning.is_empty() {
+                            typeset_log.push_str(action.warning)
+                            typeset_log.push_byte('\n')
+                        }
+                        if !action.suppressed {
+                            if show_mark && !optional { footnote_no = cursor.footmisc.counter }
+                            if has_body && body.contains("\\label") {
+                                footmisc_record_labels_in_body(mut cursor.fm_labels, body, action.mark)
+                            }
+                            let slot: u64 = if has_body { layout_prepare_note(mut cursor, action.mark, body, usable_width, false) } else { 0 }
+                            let rec_id = cursor.fm_records.len() + 1
+                            cursor.fm_records.push(FootmiscNoteRecord {
+                                id: rec_id,
+                                page: cursor.page,
+                                explicit: optional,
+                                explicit_value: if optional { tab_parse_u64(cli_trim_reference(opt)) } else { 0 },
+                                has_mark: show_mark,
+                                has_body,
+                                suppressed: false,
+                                number: action.number,
+                                mark: action.mark.clone(),
+                                body: body.clone(),
+                                multiple_sep: action.multiple_sep.clone(),
+                            })
+                            cursor.fm_mark_lines.push(0)
+                            cursor.fm_mark_line_counts.push(0)
+                            cursor.fm_note_slots.push(slot)
+                            if show_mark {
+                                if !action.multiple_sep.is_empty() {
+                                    let sep_style = layout_copy_style(cur_style)
+                                    sep_style.sup_sub = 1
+                                    layout_push_word_piece(mut inline_pieces, action.multiple_sep, sep_style)
+                                }
+                                if !action.mark.is_empty() {
+                                    let mark_style = layout_copy_style(cur_style)
+                                    mark_style.sup_sub = 1
+                                    layout_push_word_piece(mut inline_pieces, action.mark, mark_style)
+                                    if !inline_pieces.is_empty() {
+                                        if slot > 0 { inline_pieces[inline_pieces.len() - 1].note_slot = slot }
+                                        inline_pieces[inline_pieces.len() - 1].note_record = rec_id
+                                    }
+                                } else if slot > 0 {
+                                    layout_place_note(mut cursor, slot)
+                                }
+                            } else if slot > 0 && !inline_pieces.is_empty() && inline_pieces[inline_pieces.len() - 1].note_slot == 0 {
+                                inline_pieces[inline_pieces.len() - 1].note_slot = slot
+                            } else if slot > 0 {
+                                layout_place_note(mut cursor, slot)
+                            }
+                        }
                     } else {
-                        layout_place_note(mut cursor, slot)
+                        if show_mark && !optional { footnote_no += 1 }
+                        let number = if optional { tab_parse_u64(opt) } else if footnote_no > 0 { footnote_no } else { 1 }
+                        let mark = std.bytes.Bytes.new()
+                        mark.push_u64(number)
+                        let text = mark.into_str_lossy()
+                        let slot: u64 = if has_body { layout_prepare_note(mut cursor, text, body, usable_width, false) } else { 0 }
+                        if show_mark {
+                            let mark_style = layout_copy_style(cur_style)
+                            mark_style.sup_sub = 1
+                            layout_push_word_piece(mut inline_pieces, text, mark_style)
+                            if slot > 0 && !inline_pieces.is_empty() {
+                                inline_pieces[inline_pieces.len() - 1].note_slot = slot
+                            }
+                        } else if !inline_pieces.is_empty() && inline_pieces[inline_pieces.len() - 1].note_slot == 0 {
+                            inline_pieces[inline_pieces.len() - 1].note_slot = slot
+                        } else {
+                            layout_place_note(mut cursor, slot)
+                        }
                     }
                     skip_until = after
                     prev_gap_pos = after
@@ -10053,6 +10481,9 @@ pub fn layout_prepared(
     layout_record_anchors(mut cursor, src_len)
     if sync { sync_boundary(mut cursor.sync, src_len, lines.len(), images.len(), rules.len()) }
     layout_apply_stretch(mut cursor, mut lines, mut rules, mut vectors, mut images, mut links, mut contents, mut divisions)
+    if cursor.footmisc.active && cursor.footmisc.perpage {
+        layout_settle_footmisc_perpage(mut cursor, mut lines)
+    }
     layout_flush_page_footnotes(cursor, initial_frame, geometry_changes, mut lines, mut rules)
     let page_count = cursor.page + 1
     // A final clearpage ships the previous sheet. The new empty sheet
@@ -10909,4 +11340,136 @@ test "layout guards UTF-8 width suffix and extreme numeric lengths" {
     assert !ok_int
     assert layout_parse_minipage_width("9999999999999999\\textwidth", 400) == 400
     assert layout_parse_float_x100("99999999999999999999") == 100000000
+}
+
+test "footmisc layout integration supports default isolation, symbol, perpage, multiple, footref, and stable" {
+    // 1. Document without footmisc keeps default arabic numbering, rule, and 1.8em ceiling indent.
+    let plain_tex = "\\documentclass{article}\\begin{document}Word\\footnote{Plain body.}\\end{document}"
+    let plain_doc = layout_blocks(plain_tex, parse(plain_tex)?)
+    let plain_left = plain_doc.frame.left(0)
+    assert plain_doc.rules.len() == 1
+    let plain_mark = false
+    let plain_body = false
+    for ln in plain_doc.lines {
+        if ln.text == "1" && ln.font_size <= 7 { plain_mark = true }
+        if ln.text == "Plain body." && ln.x == plain_left + 15 { plain_body = true }
+    }
+    assert plain_mark && plain_body
+
+    // 2. multiple + footref + \renewcommand\thefootnote{\fnsymbol{footnote}} + \footnotetext adjacency.
+    let mult_tex = "\\documentclass{article}\\usepackage[multiple]{footmisc}\\begin{document}Test\\footnote{A}\\footnote{\\label{foo}B}\\footnote[7]{C} gap\\footnote{D} \\footref{foo}\\footnotetext{F}\\footnote{G}\\renewcommand\\thefootnote{\\fnsymbol{footnote}} Sym\\footnote{H}\\footnote{I}\\end{document}"
+    let mult_doc = layout_blocks(mult_tex, parse(mult_tex)?)
+    assert mult_doc.typeset_log.is_empty()
+    let seen_comma = false
+    let seen_foo_leak = false
+    let seen_sym_star = false
+    let seen_sym_dagger = false
+    let seen_note_b = false
+    let sep_count: u64 = 0
+    for ln in mult_doc.lines {
+        if ln.text == "," && ln.font_size <= mult_doc.frame.base_size { seen_comma = true; sep_count += 1 }
+        if ln.text.contains("foo") { seen_foo_leak = true }
+        if ln.text == "B" && ln.font_size == 8 { seen_note_b = true }
+        if ln.text == "¶" { seen_sym_star = true }
+        if ln.text == "‖" { seen_sym_dagger = true }
+    }
+    // Only B, C, and I are immediately adjacent to a preceding mark (3 commas).
+    assert seen_comma && sep_count == 3
+    assert !seen_foo_leak && seen_note_b
+    assert seen_sym_star && seen_sym_dagger
+
+    // 3. perpage resets across \newpage and honors \MakePerPage[5]{footnote}.
+    let pp_tex = "\\documentclass{article}\\usepackage[perpage]{footmisc}\\begin{document}P1\\footnote{One}\\footnote{Two}\\newpage P2\\footnote{Three}\\end{document}"
+    let pp_doc = layout_blocks(pp_tex, parse(pp_tex)?)
+    let p0_one = false
+    let p0_two = false
+    let p1_one = false
+    let p1_three = false
+    for ln in pp_doc.lines {
+        if ln.page == 0 && ln.text == "1" && ln.font_size <= 7 { p0_one = true }
+        if ln.page == 0 && ln.text == "2" && ln.font_size <= 7 { p0_two = true }
+        if ln.page == 1 && ln.text == "1" && ln.font_size <= 7 { p1_one = true }
+        if ln.page == 1 && ln.text == "3" && ln.font_size <= 7 { p1_three = true }
+    }
+    assert p0_one && p0_two && p1_one && !p1_three
+
+    // 4. stable suppresses footnotes inside \section headings without advancing counter.
+    let st_tex = "\\documentclass{article}\\usepackage[stable]{footmisc}\\begin{document}\\section{Heading\\footnote{Dropped}}Body\\footnote{Kept}\\end{document}"
+    let st_doc = layout_blocks(st_tex, parse(st_tex)?)
+    let has_dropped = false
+    let has_kept = false
+    let kept_mark_one = false
+    for ln in st_doc.lines {
+        if ln.text.contains("Dropped") { has_dropped = true }
+        if ln.text.contains("Kept") { has_kept = true }
+        if ln.text == "1" && ln.font_size <= 7 { kept_mark_one = true }
+    }
+    assert !has_dropped && has_kept && kept_mark_one
+}
+
+test "footmisc layout integration supports hang, marginal, flushmargin, norule, ragged, and rejects unsupported options" {
+    // 1. hang + norule + ragged + multi-paragraph \par with \hangfootparindent.
+    let hang_tex = "\\documentclass{article}\\usepackage[hang,norule,ragged]{footmisc}\\setlength{\\hangfootparindent}{1em}\\begin{document}Text\\footnote{First paragraph with enough words to wrap neatly across multiple lines inside the hanging footnote area without justification.\\par Second paragraph starts indented.}\\end{document}"
+    let hang_doc = layout_blocks(hang_tex, parse(hang_tex)?)
+    let left = hang_doc.frame.left(0)
+    assert hang_doc.rules.is_empty()
+    let note_lines: Vec<PositionedLine> = []
+    let found_mark = false
+    let found_second = false
+    for ln in hang_doc.lines {
+        if ln.font_size == 6 && ln.text == "1" {
+            assert ln.x == left && ln.x_fraction == 0
+            found_mark = true
+        } else if ln.font_size == 8 {
+            assert ln.word_space_x100 == 0
+            if ln.text.contains("Second") {
+                assert ln.x > left + 14
+                found_second = true
+            } else {
+                assert ln.x == left + 14
+            }
+            note_lines.push(ln.clone())
+        }
+    }
+    assert found_mark && found_second && note_lines.len() >= 3
+
+    // 2. marginal places the footnote marker at -0.8em left of the text margin.
+    let marg_tex = "\\documentclass{article}\\usepackage[marginal]{footmisc}\\begin{document}Text\\footnote{Marginal note.}\\end{document}"
+    let marg_doc = layout_blocks(marg_tex, parse(marg_tex)?)
+    let mleft = marg_doc.frame.left(0)
+    let marg_mark_ok = false
+    let marg_body_ok = false
+    for ln in marg_doc.lines {
+        if ln.font_size == 6 && ln.text == "1" {
+            assert ln.x * 100 + ln.x_fraction == mleft * 100 - 640
+            marg_mark_ok = true
+        } else if ln.font_size == 8 && ln.text.contains("Marginal") {
+            assert ln.x == mleft
+            marg_body_ok = true
+        }
+    }
+    assert marg_mark_ok && marg_body_ok
+
+    // 3. flushmargin places the marker flush right against the text margin and body at margin.
+    let flush_tex = "\\documentclass{article}\\usepackage[flushmargin]{footmisc}\\begin{document}Text\\footnote{Flush note.}\\end{document}"
+    let flush_doc = layout_blocks(flush_tex, parse(flush_tex)?)
+    let fleft = flush_doc.frame.left(0)
+    let flush_mark_ok = false
+    let flush_body_ok = false
+    for ln in flush_doc.lines {
+        if ln.font_size == 6 && ln.text == "1" {
+            assert ln.x < fleft
+            flush_mark_ok = true
+        } else if ln.font_size == 8 && ln.text.contains("Flush") {
+            assert ln.x == fleft
+            flush_body_ok = true
+        }
+    }
+    assert flush_mark_ok && flush_body_ok
+
+    // 4. Unsupported/unknown options record explicit errors in typeset_log instead of silent no-ops.
+    let bad_tex = "\\documentclass{article}\\usepackage[para,hanging]{footmisc}\\begin{document}Text\\footnote{A}\\end{document}"
+    let bad_doc = layout_blocks(bad_tex, parse(bad_tex)?)
+    assert bad_doc.typeset_log.contains("not supported by BloodTex")
+    assert bad_doc.typeset_log.contains("Unknown option 'hanging'")
 }

@@ -180,9 +180,52 @@ def verify(exe, root):
     (root / "hook-present.tex").write_text(r"\typeout{inside include}Body.", encoding="utf-8")
     run(hook_source.name)
     hook_log = hook_source.with_suffix(".log").read_text(encoding="utf-8")
-    expected = ("before include\n(hook-present.tex\ninside include\n)\nafter include\nexcluded include\n"
+    # The include's final clearpage ships the included text before include/after.
+    expected = ("before include\n(hook-present.tex\ninside include\n) [1\n]\nafter include\nexcluded include\n"
                 "before include\nNo file hook-missing.tex.\nafter include")
     assert expected in hook_log, hook_log
+
+    shipped = root / "shipout.tex"
+    shipped.write_text(r"""\documentclass{article}
+\newbox\extra
+\DebugShipoutsOn
+\typeout{Prior preamble: \PreviousTotalPages}
+\begin{document}
+\typeout{Prior body: \PreviousTotalPages}
+First\newpage
+\typeout{Shipped: \the\ReadonlyShipoutCounter}
+\savebox\extra{Inserted}
+\RawShipout\box\extra
+\ifvoid\extra\typeout{Emptied}\fi
+\DiscardShipoutBox
+Removed\newpage
+Last
+\end{document}
+""", encoding="utf-8")
+    run(shipped.name)
+    run(shipped.name)
+    shipped_log = shipped.with_suffix(".log").read_text(encoding="utf-8")
+    for entry in ("Prior preamble: 0", "Prior body: 3", "Shipped: 1", "Emptied",
+                  "Absolute page = 2 (target: 3)\nDoing raw shipout ...\n[2]",
+                  "LaTeX Info: Completed page discarded.", "Absolute page = 3 (target: 3)"):
+        assert entry in shipped_log, shipped_log
+    with mu.open(shipped.with_suffix(".pdf")) as doc:
+        assert [p.get_text().split() for p in doc] == [["First", "1"], ["Inserted"], ["Last", "3"]]
+
+    error_job = root / "bad-hook.tex"
+    error_job.write_text(r"""\documentclass{article}
+\AtBeginDocument{\DeclareHookRule{begindocument}{later}{after}{early}}
+\begin{document}
+\typeout{After the error}
+Body
+\end{document}
+""", encoding="utf-8")
+    run("-interaction=nonstopmode", "-halt-on-error", error_job.name, fail=True)
+    assert not error_job.with_suffix(".pdf").exists()
+    run("-interaction=nonstopmode", error_job.name, fail=True)
+    error_log = error_job.with_suffix(".log").read_text(encoding="utf-8")
+    assert "! LaTeX hooks Error: Sorting rule for 'begindocument' hook applied too late." in error_log
+    assert "After the error" in error_log and error_job.with_suffix(".pdf").is_file()
 
     expl_source = root / "expl-syntax.tex"
     expl_source.write_text(

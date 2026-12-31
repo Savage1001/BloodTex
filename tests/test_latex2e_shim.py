@@ -262,12 +262,11 @@ class TestLatex2eShimEngines(unittest.TestCase):
             bt_lines = extract_between_markers(bt_log)
             pdf_lines = extract_between_markers(pdf_log)
             # Both engines restore @ to catcode 12 and run ASSERT inside \ExplSyntaxOn.
-            # pdfLaTeX turns catcode-10 '~' into a space in \detokenize; BloodTex keeps raw '~'.
+            # \detokenize must write a catcode-10 '~' as an ordinary space.
             self.assertEqual(bt_lines[0], "ATCAT=12")
             self.assertEqual(pdf_lines[0], "ATCAT=12")
-            self.assertIn("TEST 1: expl~test", bt_lines)
             self.assertIn("TEST 1: expl test", pdf_lines)
-            self.assertEqual(bt_lines[3:], pdf_lines[3:])
+            self.assertEqual(bt_lines, pdf_lines)
             self.assertIn("PASSED", bt_lines)
             self.assertIn("FAILED", bt_lines)
 
@@ -359,8 +358,8 @@ class TestLatex2eShimEngines(unittest.TestCase):
             # In pdfLaTeX, \NEWLINE inside \TESTEXP splits lines via \newlinechar.
             self.assertIn("A", pdf_lines)
             self.assertIn("B", pdf_lines)
-            # In BloodTex, \newlinechar is unsupported so literal ^^J is preserved (documented).
-            self.assertTrue(any(l.replace(" ", "") == "A^^JB" for l in bt_lines), bt_lines)
+            index = bt_lines.index("A")
+            self.assertEqual(bt_lines[index:index + 2], ["A", "B"])
 
     def test_assertstr_catcode_difference_pdflatex(self):
         doc = r"""\documentclass{article}

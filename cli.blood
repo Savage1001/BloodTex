@@ -23,6 +23,8 @@ priv struct CliArgs {
     recorder: bool = false,
     synctex: Option<i64> = .None,
     quiet: bool = false,
+    nonstop: bool = false,
+    halt_on_error: bool = false,
 }
 
 priv struct CliSourceFailure {
@@ -69,6 +71,7 @@ priv struct CompileResult {
 }
 
 priv struct CompileSummary {
+    errors: u64,
     input_path: str,
     output_path: str,
     token_count: u64,
@@ -78,7 +81,7 @@ priv struct CompileSummary {
 }
 
 priv fn usage_text() -> str {
-    "Usage: bloodtex [options] <input.tex>\n\nOptions:\n  -o, --output <path>         Write PDF to the given path\n  -jobname=<name>             Set the output file stem\n  -output-directory=<dir>     Write outputs to an existing directory\n  -draftmode                  Run layout and write sidecars without a PDF\n  -synctex=<1|-1|0>           Write gzip, plain, or no source map\n  -recorder                   Record TeX input files and outputs in .fls\n  -interaction=<mode>         Use batchmode to suppress terminal output\n  -halt-on-error              Stop on errors (default)\n  -file-line-error            Show source locations (default)\n  -no-shell-escape            Disable shell execution (always active)\n  --font-license              Show the license for bundled fonts\n  -v, --version               Show the compiler version\n  -h, --help                  Show this help message\n"
+    "Usage: bloodtex [options] <input.tex>\n\nOptions:\n  -o, --output <path>         Write PDF to the given path\n  -jobname=<name>             Set the output file stem\n  -output-directory=<dir>     Write outputs to an existing directory\n  -draftmode                  Run layout and write sidecars without a PDF\n  -synctex=<1|-1|0>           Write gzip, plain, or no source map\n  -recorder                   Record TeX input files and outputs in .fls\n  -interaction=<mode>         Set interaction mode for diagnostics\n  -halt-on-error              Stop on errors (default)\n  -file-line-error            Show source locations (default)\n  -no-shell-escape            Disable shell execution (always active)\n  --font-license              Show the license for bundled fonts\n  -v, --version               Show the compiler version\n  -h, --help                  Show this help message\n"
 }
 
 priv fn is_ascii_eq_ci(c: u8, lower: u8) -> bool {
@@ -231,6 +234,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
                     fail CliError { kind: CLI_ERR_USAGE, message: "unknown interaction mode: $text" }
                 }
                 opts.quiet = text == "batchmode"
+                opts.nonstop = text != "errorstopmode"
             } else if key == "jobname" {
                 if !job.is_empty() { fail CliError { kind: CLI_ERR_USAGE, message: "jobname specified more than once" } }
                 if !cli_valid_job(text) { fail CliError { kind: CLI_ERR_USAGE, message: "jobname must be a file name without a directory" } }
@@ -249,7 +253,8 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
         else if key == "draftmode" { opts.draft = true }
         else if key == "recorder" { opts.recorder = true }
         else if key == "quiet" { opts.quiet = true }
-        else if key == "halt-on-error" || key == "file-line-error" || key == "file-line-error-style"
+        else if key == "halt-on-error" { opts.halt_on_error = true }
+        else if key == "file-line-error" || key == "file-line-error-style"
                 || key == "no-shell-escape" || key == "disable-write18" || key == "disable-installer" {
             continue
         } else { fail CliError { kind: CLI_ERR_USAGE, message: "unknown option: $arg" } }
@@ -1391,7 +1396,7 @@ priv fn cli_parse_aux_labels(aux_text: str) -> Vec<CliLabelValue> {
     out
 }
 
-priv fn cli_parse_decimal_u64(s: str) -> u64 {
+pub fn cli_parse_decimal_u64(s: str) -> u64 {
     let t = cli_trim_reference(s)
     let v: u64 = 0
     let i: u64 = 0
@@ -4270,6 +4275,7 @@ priv fn compile_source_with_dir_and_aux(
         for kind in 0..3 { cli_enrich_list_targets(mut doc, kind, fonts.metrics) }
     }
     cli_resolve_pdf_links(mut doc, anchors)
+    tex_apply_shipouts(mut doc, pkg_state.transcript, mut anchors)
     let files = cli_document_sidecars(pkg_state.before_references, pkg_state.reference_source, doc, anchors, pkg_state.properties)
     if pkg_state.properties.initialized {
         let _ = tex_property_testdef_aux(mut pkg_state.properties, files.aux)
@@ -5050,6 +5056,7 @@ priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std
     }
     let result = try {
         let aux = TexAuxInput { name: cli_filename(aux_path), exists: aux_st == 0,
+            nonstop: opts.nonstop && !opts.halt_on_error,
             data: if aux_st == 0 { aux_raw.clone() } else { "" } }
         compile_source_with_dir_and_aux(input_path, bib_tex, base_dir, prior_aux_labels, aux, opts.draft,
             mut inputs, sync_mode, trace, inc_tex, move catalog)?
@@ -5107,7 +5114,8 @@ priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std
             std.sys.IoError { .. } => fail CliError { kind: CLI_ERR_IO, message: "error: could not stream PDF" },
         }
     }
-    CompileSummary { input_path, output_path: output_path.clone(), token_count, block_count, pdf_bytes, warnings }
+    CompileSummary { input_path, output_path: output_path.clone(), token_count, block_count, pdf_bytes, warnings,
+        errors: result.transcript.errors }
 }
 
 
@@ -5130,10 +5138,11 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
                 return 0
             }
             let summary = compile_file(parsed)?
+            let status: u8 = if summary.errors > 0 { 1 } else { 0 }
             if !parsed.quiet {
                 if !summary.warnings.is_empty() { std.sys.Stdio.write_err_bytes(summary.warnings)? }
                 if std.sys.Env.var_non_empty("REFRACT_PDF_STDOUT") is .Some("1") {
-                    return 0
+                    return status
                 }
                 if parsed.draft {
                     std.sys.Stdio.write_out("Draft mode, no PDF written (${summary.block_count} blocks, ${summary.token_count} tokens)\n")?
@@ -5143,7 +5152,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
                     std.sys.Stdio.write_out("wrote ${summary.output_path} (${summary.pdf_bytes} bytes, ${summary.block_count} blocks, ${summary.token_count} tokens)\n")?
                 }
             }
-            0
+            status
         }
     } catch {
         CliError { kind, message, .. } => {

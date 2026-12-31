@@ -746,6 +746,7 @@ priv fn cmdhook_reason_text(reason: str) -> str {
 
 priv fn cmdhook_log_cant_patch(mut transcript: TexTranscript, cs: str, reason: str, line: u64, context: str) {
     let detail = cmdhook_reason_text(reason)
+    transcript.errors += 1
     tex_log_line(mut transcript, "! LaTeX hooks Error: Generic hooks cannot be added to '\\$cs'.", true)
     tex_log_line(mut transcript, "For immediate help type H <return>.", true)
     tex_log_line(mut transcript, " ...                                              ", true)

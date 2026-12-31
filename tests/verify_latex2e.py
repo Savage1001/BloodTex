@@ -732,7 +732,7 @@ def run_engine(engine, staged, reference, passes, timeout, *,
             command = [str(resolved), *options,
                        f"{flag}output-directory={work_dir}", input_name]
         else:
-            command = [str(resolved), input_name, "-o", str(staged["pdf"])]
+            command = [str(resolved), "-interaction=nonstopmode", input_name, "-o", str(staged["pdf"])]
         log = work_dir / f"pass{index + 1}.txt"
         returncode, timed_out = wait_for_process(
             command, work_dir, timeout, log, env=env
@@ -747,7 +747,7 @@ def run_engine(engine, staged, reference, passes, timeout, *,
         if timed_out:
             break
         if returncode != 0:
-            if not (reference and returncode == 1 and diagnostic_check
+            if not (returncode == 1 and diagnostic_check
                     and diagnostic_check({"passes": records}, index + 1)):
                 break
             records[-1]["diagnostic_exit"] = True
@@ -1246,17 +1246,21 @@ def run_case(upstream, case, output_root, reference, bloodtex, passes, timeout, 
             spec = formats[reference_engine_key(case_reference)]
             ref_kwargs["format_spec"] = spec
             result["reference_format"] = str(spec.fmt_path)
+        bt_kwargs = {}
         if passes > 1 and (expected_diagnostics["has_error"] or expected_diagnostics["has_show"]):
-            def check_diagnostic(run, count):
-                return matches_diagnostic_run(
-                    run, count, reference_staged, tlg_path, expected_diagnostics,
-                    settling=count < passes,
-                )
-            ref_kwargs["diagnostic_check"] = check_diagnostic
+            def diagnostic_checker(staged):
+                def check(run, count):
+                    return matches_diagnostic_run(
+                        run, count, staged, tlg_path, expected_diagnostics,
+                        settling=count < passes,
+                    )
+                return check
+            ref_kwargs["diagnostic_check"] = diagnostic_checker(reference_staged)
+            bt_kwargs["diagnostic_check"] = diagnostic_checker(bloodtex_staged)
         reference_run = run_engine(
             case_reference, reference_staged, True, passes, timeout, **ref_kwargs
         )
-        bloodtex_run = run_engine(bloodtex, bloodtex_staged, False, passes, timeout)
+        bloodtex_run = run_engine(bloodtex, bloodtex_staged, False, passes, timeout, **bt_kwargs)
         reference_pdf = inspect_pdf(reference_staged["pdf"])
         bloodtex_pdf = inspect_pdf(bloodtex_staged["pdf"])
         diagnostic_exit = not reference_run["ok"] and matches_diagnostic_run(
@@ -1265,11 +1269,14 @@ def run_case(upstream, case, output_root, reference, bloodtex, passes, timeout, 
         reference_ok = (reference_run["ok"] or diagnostic_exit) and (
             reference_pdf["valid"] or not reference_pdf["exists"]
         )
-        bloodtex_ok = bloodtex_run["ok"] and (
+        bloodtex_diagnostic_exit = not bloodtex_run["ok"] and matches_diagnostic_run(
+            bloodtex_run, passes, bloodtex_staged, tlg_path, expected_diagnostics
+        )
+        bloodtex_ok = (bloodtex_run["ok"] or bloodtex_diagnostic_exit) and (
             bloodtex_pdf["valid"] or not bloodtex_pdf["exists"]
         )
         reference_no_pdf = reference_ok and not reference_pdf["exists"]
-        bloodtex_no_pdf = bloodtex_run["ok"] and not bloodtex_pdf["exists"]
+        bloodtex_no_pdf = bloodtex_ok and not bloodtex_pdf["exists"]
         if reference_no_pdf:
             pdf_match, pdf_note, pdf_diff = None, "reference produced no PDF (log-only)", None
             if bloodtex_pdf["exists"]:
@@ -1307,6 +1314,7 @@ def run_case(upstream, case, output_root, reference, bloodtex, passes, timeout, 
             "compile_ok": reference_ok, "no_pdf": reference_no_pdf,
         }
         result["bloodtex"] = {
+            "verified_diagnostic_exit": bloodtex_diagnostic_exit,
             "run": bloodtex_run, "pdf": bloodtex_pdf,
             "compile_ok": bloodtex_ok, "no_pdf": bloodtex_no_pdf,
         }
@@ -1475,6 +1483,9 @@ def make_report(cases, results, upstream, reference, bloodtex, output_root,
             "both_no_pdf_cases": both_no_pdf,
             "bloodtex_unexpected_pdf_cases": bt_unexpected_pdf,
             "expected_error_cases": expected_errors,
+            "verified_bloodtex_diagnostic_exits": sum(
+                bool((r["bloodtex"] or {}).get("verified_diagnostic_exit")) for r in results
+            ),
             "verified_reference_diagnostic_exits": sum(
                 bool((r["reference"] or {}).get("verified_diagnostic_exit")) for r in results
             ),
@@ -1542,7 +1553,8 @@ def markdown_report(report):
             else ("ok" if reference and reference["compile_ok"] else "failed")
         )
         blood_state = "skipped" if case["skipped"] else (
-            "ok (no-pdf)" if bloodtex and bloodtex.get("no_pdf")
+            "verified diagnostic exit" if bloodtex and bloodtex.get("verified_diagnostic_exit")
+            else "ok (no-pdf)" if bloodtex and bloodtex.get("no_pdf")
             else ("ok" if bloodtex and bloodtex["compile_ok"] else "failed")
         )
         comp = case["comparison"] or {}

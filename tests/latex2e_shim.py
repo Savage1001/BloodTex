@@ -51,12 +51,6 @@ UNSUPPORTED_FEATURES = {
         "and terminates via saved \\@@end. BloodTex implements primitive "
         "termination but lacks \\currentgrouplevel and \\currentiflevel."
     ),
-    "NEWLINE_inside_LONGTYPEOUT": (
-        "Outside \\LONGTYPEOUT, \\NEWLINE emits a blank line via \\typeout{} "
-        "in both engines. Inside \\LONGTYPEOUT / \\TESTEXP, \\NEWLINE expands "
-        "to ^^J: pdfLaTeX splits lines via \\newlinechar, while BloodTex lacks "
-        "\\newlinechar and writes literal ^^J."
-    ),
     "CLASS/PACKAGE_optional_args": (
         "In pdfLaTeX, \\CLASS[opts]{name} and \\PACKAGE[opts]{name} use "
         "\\@ifnextchar. BloodTex lacks \\@ifnextchar and only handles the "
