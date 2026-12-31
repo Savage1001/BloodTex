@@ -51,6 +51,48 @@ Project summary & February\\
 """.lstrip()
 
 
+STYLED = r"""
+\documentclass{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx,xcolor,tabularx,fancyhdr,hyperref}
+\definecolor{brand}{RGB}{20,50,100}
+\pagestyle{fancy}\fancyhf{}
+\lfoot{{\small\color{brand}Running title} \textcolor{teal}{|} Portfolio}
+\rfoot{\textcolor{brand}{\thepage}}
+\newcommand{\renderimage}[1]{\includegraphics[page=2,trim=10bp 20bp 30bp 40bp,clip,width=90bp]{#1}}
+\newcommand{\imagecell}[1]{{\centering\renderimage{#1}\par\small Photo caption\par}}
+\begin{document}
+{\color{brand}\noindent Cover name\par}
+\noindent\begin{tabularx}{\linewidth}{@{}Xr@{}}
+{\LARGE\bfseries\color{brand}\href{https://example.org}{Project title}} &
+{\small\bfseries\color{blue}January}\\
+\imagecell{illustration.pdf} & Right cell
+\end{tabularx}\par
+\colorbox{gray!15}{\textbf{\color{brand}Outcome} Normal text}
+\end{document}
+""".lstrip()
+
+
+def verify_styled(bloodtex, pdflatex, root, files):
+    actual = compile_tex(bloodtex, root / "bloodtex", STYLED, name="styled", files=files)
+    reference = compile_tex(pdflatex, root / "pdflatex", STYLED, name="styled", files=files, reference=True)
+    for path in (actual, reference):
+        with pdf.open(path) as doc:
+            assert len(doc) == 1
+            page = doc[0]
+            text = page.get_text()
+            for leaked in ("brand", "illustration.pdf", "\\color", "\\LARGE", "https://"):
+                assert leaked not in text, (path, leaked, text)
+            for visible in ("Cover name", "Running title", "Selected page", "Photo caption", "Outcome", "January"):
+                assert visible in text, (path, visible, text)
+            assert "Wrong page" not in text
+            title, size = span_origin(page, "Project")
+            image, _ = span_origin(page, "Selected page")
+            caption, _ = span_origin(page, "Photo")
+            assert size > 15 and title[1] < image[1] < caption[1]
+            assert any(link.get("uri") == "https://example.org" for link in page.get_links())
+
+
 def illustration():
     with pdf.open() as doc:
         for label, color in (("Wrong page", (0.8, 0.1, 0.1)),
@@ -73,6 +115,7 @@ def span_origin(page, text):
 
 def verify(bloodtex, pdflatex, root):
     files = {"illustration.pdf": illustration()}
+    verify_styled(bloodtex, pdflatex, root, files)
     compiled = compile_tex(bloodtex, root / "bloodtex", SOURCE, files=files)
     reference = compile_tex(pdflatex, root / "pdflatex", SOURCE, files=files, reference=True)
     compact = compile_tex(bloodtex, root / "bloodtex", SOURCE.replace("topsep=11pt", "topsep=0pt"),

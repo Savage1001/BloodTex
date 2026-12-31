@@ -190,6 +190,7 @@ pub struct SectionStyle {
 
 pub struct PageChrome {
     pub section_styles: Vec<SectionStyle> = [],
+    pub color_source: str = "",
     pub fonts: FontMetrics = FontMetrics {},
     pub graphics: Vec<GraphicSize> = [],
     pub times: bool = false,
@@ -309,6 +310,8 @@ priv struct TocSpan {
 }
 
 priv struct Cursor {
+    colors: Vec<NamedColor> = [],
+    fragment_images: Vec<PdfImage> = [],
     fonts: FontMetrics = FontMetrics {},
     sync: SyncLayout = SyncLayout {},
     in_contents: bool = false,
@@ -3290,7 +3293,7 @@ priv fn layout_expand_hf_text(tmpl: str, record: PageRecord) -> str {
                 out.push_str("LATEX")
             } else if cmd == "TeX" {
                 out.push_str("TEX")
-            }
+            } else { out.push_str(tmpl[i..j]) }
             i = j
         } else if b == '\\' && i + 1 < n {
             out.push_byte(tmpl.byte(i + 1))
@@ -3310,6 +3313,8 @@ priv fn layout_expand_hf_text(tmpl: str, record: PageRecord) -> str {
 
 /// Apply geometry margins and fancyhdr running headers/footers (plus header/footer rules).
 pub fn layout_apply_page_chrome(move doc: DocumentLayout, chrome: PageChrome) -> DocumentLayout {
+    let colors = layout_default_colors()
+    layout_scan_preamble_colors(chrome.color_source, chrome.color_source.len(), mut colors)
     if chrome.fancy_active {
         let page_count = doc.page_count
         let change_index: u64 = 0
@@ -3350,6 +3355,32 @@ pub fn layout_apply_page_chrome(move doc: DocumentLayout, chrome: PageChrome) ->
                 if tmpl.is_empty() { continue }
                 let text = layout_expand_hf_text(tmpl, record)
                 if text.is_empty() { continue }
+                if text.contains("\\") || text.contains("{") {
+                    let width = (content + 50) / 100
+                    let cursor = Cursor { page: p, colors: colors.clone(), fonts: chrome.fonts.clone(),
+                        top_y: BOX_TOP, y: BOX_TOP, indent: 0, cell: CellMetrics { active: true },
+                        frame: PageFrame { standard: true, base_size: hf_size, baseline_x100: leading, odd_left: 0, even_left: 0, bottom: 0 } }
+                    let pieces: Vec<InlinePiece> = []
+                    let boxes: Vec<MathBox> = []
+                    let first = doc.lines.len()
+                    let first_rule = doc.rules.len()
+                    let first_vector = doc.vectors.len()
+                    let first_link = doc.links.len()
+                    let align = if slot % 3 == 1 { 1 } else if slot % 3 == 2 { 2 } else { 0 }
+                    let style = layout_default_style_state(hf_size)
+                    layout_push_markup_inline(mut cursor, mut doc.lines, mut doc.rules, mut doc.vectors, mut doc.links, mut pieces, mut boxes, text, style, width, 0)
+                    layout_flush_inline(mut cursor, mut doc.lines, mut doc.rules, mut doc.vectors, mut doc.links, mut pieces, mut boxes, align, width)
+                    let target = if slot < 3 { head_y } else { foot_y }
+                    let shift = BoxShift { page: p, dx: left.to_i64(), dy: target.to_i64() + cursor.cell.first.to_i64() - BOX_TOP.to_i64() * 100 }
+                    for idx in first..doc.lines.len() { shift_line(mut doc.lines[idx], shift) }
+                    for idx in first_rule..doc.rules.len() { shift_rule(mut doc.rules[idx], shift) }
+                    for idx in first_vector..doc.vectors.len() { shift_vector(mut doc.vectors[idx], shift) }
+                    for idx in first_link..doc.links.len() {
+                        doc.links[idx].x_x100 = shift_coord(doc.links[idx].x_x100, shift.dx)
+                        doc.links[idx].y_x100 = shift_coord(doc.links[idx].y_x100, shift.dy)
+                    }
+                    continue
+                }
                 let w = layout_text_width_x100(text, FONT_BODY, hf_size)
                 let space = if content > w { content - w } else { 0 }
                 let x = left + (if slot % 3 == 2 { space } else if slot % 3 == 1 { space / 2 } else { 0 })
@@ -3702,6 +3733,7 @@ priv struct CellInk {
     vectors: Vec<PageVector> = [],
     links: Vec<PdfLink> = [],
     image: GraphicBox = GraphicBox {},
+    images: Vec<PdfImage> = [],
     width: u64 = 0,
     origin: u64 = 0,
     above: u64 = 0,
@@ -3784,24 +3816,39 @@ priv fn layout_table_cell(
     let limit = if col.fixed { (col.width + 50) / 100 } else { 16384 }
     if limit == 0 { limit = 1 }
     let image = graphic_read(graphics, value, 0, if col.fixed { limit } else { available })
-    if image.slot > 0 {
+    if image.slot > 0 && cli_skip_ws_comments(value, image.after) == value.len() {
         out.width = image.w
         out.above = image.h
         out.image = image
         return out
     }
     local.y = BOX_TOP
+    local.graphics = graphics.clone()
+    local.fragment_images.clear()
     local.page = 0
     local.leading_fraction = 50
     local.cell = CellMetrics { active: true }
     let pieces: Vec<InlinePiece> = []
     let boxes: Vec<MathBox> = []
     layout_push_markup_inline(mut local, mut out.lines, mut out.rules, mut out.vectors,
-        mut out.links, mut pieces, mut boxes, value, st, limit, 0)
+        mut out.links, mut pieces, mut boxes, value, st, if !col.fixed && value.contains("\\includegraphics") { available } else { limit }, 0)
     let cell_align = if col.fixed { col.align } else { 0 }
     layout_flush_inline(mut local, mut out.lines, mut out.rules, mut out.vectors,
         mut out.links, mut pieces, mut boxes, cell_align, limit)
     let m = local.cell
+    if !local.fragment_images.is_empty() {
+        out.images = local.fragment_images.clone()
+        let height = layout_box_height(local)
+        let image_base = stretch_subtract(BOX_TOP * 100, out.images[0].y_x100)
+        out.origin = if m.first > 0 { std.num.min(m.first, image_base) } else { image_base }
+        out.above = out.origin
+        out.below = stretch_subtract(height, out.origin)
+        out.width = m.width
+        for image in out.images {
+            out.width = std.num.max(out.width, image.x_x100 + image.w_x100)
+        }
+        return out
+    }
     if m.first == 0 { return out }
     out.width = m.width
     let extra = if m.last > m.first { m.last - m.first } else { 0 }
@@ -3822,7 +3869,7 @@ priv fn layout_table_measure(
     let base = cursor.frame.base_size
     let strut = table_strut(st.font_size, base)
     let local = Cursor {
-        fonts: cursor.fonts.clone(),
+        fonts: cursor.fonts.clone(), colors: cursor.colors.clone(),
         times: st.times, languages: cursor.languages.clone(), page: 0, y: BOX_TOP, top_y: BOX_TOP, indent: 0,
         frame: PageFrame { standard: true, base_size: st.font_size, baseline_x100: strut,
             odd_left: 0, even_left: 0, top: 0, bottom: 0 },
@@ -3932,6 +3979,13 @@ priv fn layout_table_paint(
         link.x_x100 = shift_coord(link.x_x100, shift.dx)
         link.y_x100 = shift_coord(link.y_x100, shift.dy)
         links.push(link)
+    }
+    for item in ink.images {
+        let image = item.clone()
+        image.page = page
+        image.x_x100 = shift_coord(image.x_x100, shift.dx)
+        image.y_x100 = shift_coord(image.y_x100, shift.dy)
+        images.push(image)
     }
     if ink.image.slot > 0 { graphic_place(mut images, ink.image, page, x, baseline) }
 }
@@ -4998,7 +5052,11 @@ priv fn layout_emit_inline_line(
         let offset = (BOX_TOP - baseline) * 100
         if cursor.cell.first == 0 {
             cursor.cell.first = offset
-            cursor.cell.ascent = max_above_x100
+            // A large declaration inside a paragraph column still raises
+            // the row above its baseline. A body-sized strut is too short.
+            cursor.cell.ascent = if max_sz > cursor.frame.base_size {
+                std.num.max(max_above_x100, max_sz * 72)
+            } else { max_above_x100 }
         }
         cursor.cell.count += 1
         cursor.cell.last = offset
@@ -5896,7 +5954,7 @@ priv fn layout_push_markup_inline(
     mut pieces: Vec<InlinePiece>,
     mut inline_math_boxes: Vec<MathBox>,
     text: str,
-    st: StyleState,
+    initial_style: StyleState,
     usable_width: u64,
     depth: u64,
 ) {
@@ -5906,6 +5964,7 @@ priv fn layout_push_markup_inline(
     let formulas: Vec<MathAst> = if text.contains(r"$") || text.contains("\\(") {
         try { math_parse(text)? } catch { MathError { .. } => [], }
     } else { [] }
+    let st = layout_copy_style(initial_style)
     let index: u64 = 0
     let n = text.len()
     let i: u64 = 0
@@ -5930,39 +5989,96 @@ priv fn layout_push_markup_inline(
             continue
         }
         let b = text.byte(i)
-        if b == '\\' && i + 1 < n && layout_is_ascii_alpha(text.byte(i + 1)) {
-            let j = i + 1
-            while j < n && layout_is_ascii_alpha(text.byte(j)) {
-                j += 1
-            }
+        let after = i
+        let inner_style = layout_copy_style(st)
+        let inner = ""
+        let scoped = false
+        let link = ""
+        let corrected = false
+        let graphic = GraphicBox {}
+        let break_line = false
+        if b == '%' {
+            after = cli_skip_ws_comments(text, i)
+        } else if b == '{' {
+            let (ok, value, next) = cli_read_braced(text, i)
+            if ok { inner = value; after = next; scoped = true }
+        } else if b == '\\' && i + 1 < n {
+            let j = tex_command_end(TexStore {}, text, i)
             let cmd = text[i..j]
-            if layout_is_wrapper_style_cmd(cmd) {
-                let (ok_arg, inner, after_arg) = tab_read_delimited(text, j, n, '{', '}')
-                if ok_arg {
-                    if i > seg_start {
-                        let tb = std.bytes.of_str(text[seg_start..i])
-                        let no_ps = ParaState { parindent_pt: 0, parskip_pt: BODY_PARA_GAP, after_heading: true, noindent_next: false, indent_next: false, allow_indent: false }
-                        layout_push_raw_text_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut pieces, mut inline_math_boxes, tb.view_of(), 0, tb.len(), st, usable_width, true, mut no_ps)
+            if cmd == "\\color" {
+                let (ok, value, next) = cli_read_braced(text, j)
+                if ok { inner_style.color = layout_resolve_color(cursor.colors, value); after = next }
+            } else if cmd == "\\fontsize" {
+                after = layout_read_fontsize(mut inner_style, text, j)
+            } else if layout_apply_decl_cmd(mut inner_style, cmd, cursor.frame.base_size) {
+                after = cli_skip_ws_comments(text, j)
+            } else if cmd == "\\textcolor" || cmd == "\\href" || cmd == "\\bloodref" {
+                let (ok, arg, next) = cli_read_braced(text, j)
+                let (valid, value, finish) = cli_read_braced(text, next)
+                if ok && valid {
+                    if cmd == "\\textcolor" { inner_style.color = layout_resolve_color(cursor.colors, arg) }
+                    else {
+                        link = if cmd == "\\bloodref" { "#anchor:$arg" } else { cli_trim_reference(arg) }
                     }
-                    let correct = !cursor.fonts.faces.is_empty() && font_corrected_command(cmd)
-                    let inner_st = layout_apply_wrapper_style(layout_copy_style(st), cmd)
-                    if correct && !inner_st.italic && !inner_st.slanted && font_correct_right(inner, 0) {
-                        font_correct_piece(cursor.fonts, mut pieces)
-                    }
-                    layout_push_markup_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut pieces, mut inline_math_boxes, inner, inner_st, usable_width, depth + 1)
-                    if correct && !st.italic && !st.slanted && font_correct_right(text, after_arg) {
-                        font_correct_piece(cursor.fonts, mut pieces)
-                    }
-                    i = after_arg
-                    seg_start = after_arg
-                    continue
+                    inner = value
+                    after = finish
+                    scoped = true
                 }
+            } else if layout_is_wrapper_style_cmd(cmd) {
+                let (ok, value, next) = cli_read_braced(text, j)
+                if ok {
+                    inner_style = layout_apply_wrapper_style(st, cmd)
+                    inner = value
+                    after = next
+                    scoped = true
+                    corrected = !cursor.fonts.faces.is_empty() && font_corrected_command(cmd)
+                }
+            } else if cursor.cell.active && (cmd == "\\includegraphics" || graphic_wrapper(cmd)) {
+                let context = graphic_context(cursor.frame, usable_width, st.font_size, true)
+                graphic = graphic_read_in(cursor.graphics, text, i, context)
+                if graphic.slot > 0 { after = graphic.after }
+            } else if cmd == "\\\\" || cmd == "\\newline" {
+                after = j
+                break_line = true
             }
-            i = j
-        } else {
-            let step = uni_utf8_len(text, i)
-            i += if step == 0 { 1 } else { step }
+            if after == i { i = j; continue }
         }
+        if after <= i {
+            i += uni_utf8_len(text, i)
+            continue
+        }
+        if i > seg_start {
+            let tb = std.bytes.of_str(text[seg_start..i])
+            let no_ps = ParaState { parindent_pt: 0, parskip_pt: BODY_PARA_GAP, after_heading: true, noindent_next: false, indent_next: false, allow_indent: false }
+            layout_push_raw_text_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut pieces, mut inline_math_boxes, tb.view_of(), 0, tb.len(), st, usable_width, true, mut no_ps)
+        }
+        if scoped {
+            if corrected && !inner_style.italic && !inner_style.slanted && font_correct_right(inner, 0) {
+                font_correct_piece(cursor.fonts, mut pieces)
+            }
+            let first = pieces.len()
+            layout_push_markup_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut pieces, mut inline_math_boxes, inner, inner_style, usable_width, depth + 1)
+            if !link.is_empty() && first <= pieces.len() {
+                for k in first..pieces.len() { pieces[k].link_url = link.clone() }
+            }
+            if corrected && !st.italic && !st.slanted && font_correct_right(text, after) {
+                font_correct_piece(cursor.fonts, mut pieces)
+            }
+        } else if graphic.slot > 0 {
+            let align = if st.align <= 2 { st.align } else { 0 }
+            layout_flush_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut pieces, mut inline_math_boxes, align, usable_width)
+            let slack = stretch_subtract(usable_width * 100, graphic.w)
+            let x = if align == 1 { slack / 2 } else if align == 2 { slack } else { 0 }
+            let bottom = stretch_subtract(cursor.y * 100, graphic.h)
+            graphic_place(mut cursor.fragment_images, graphic, cursor.page, x, bottom)
+            cursor.y = bottom / 100
+        } else if break_line {
+            if !pieces.is_empty() { layout_push_break_piece(mut pieces) }
+        } else {
+            st = layout_copy_style(inner_style)
+        }
+        i = after
+        seg_start = after
     }
     if seg_start < n {
         let tb = std.bytes.of_str(text[seg_start..n])
@@ -7954,6 +8070,7 @@ pub fn layout_prepared(
     }
 
     let section_styles = if settings is .Some(chrome) { chrome.section_styles.clone() } else { [] }
+    cursor.colors = colors.clone()
     let cur_style = layout_default_style_state(base_size)
     cur_style.hyphen = cursor.languages.primary
     if frame.standard {
@@ -9214,6 +9331,7 @@ pub fn layout_prepared(
                 layout_push_glue_piece(mut inline_pieces, g_x100, cur_style)
             } else if cmd == "\\definecolor" || cmd == "\\colorlet" || cmd == "\\providecolor" {
                 skip_until = color_read_definition(mut colors, tex, cmd[1..cmd.len()], end, doc_end)
+                cursor.colors = colors.clone()
                 prev_gap_pos = skip_until
             } else if (cmd == "\\caption" || cmd == "\\captionof") && at_caption {
                 layout_flush_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, cur_style.align, usable_width)
@@ -9276,6 +9394,13 @@ pub fn layout_prepared(
                 if ok3 {
                     skip_until = a3
                     prev_gap_pos = a3
+                }
+            } else if cmd == "\\color" {
+                let (ok, color, after) = cli_read_braced(tex, end)
+                if ok {
+                    cur_style.color = layout_resolve_color(colors, color)
+                    skip_until = after
+                    prev_gap_pos = after
                 }
             } else if cmd == "\\textcolor" {
                 let (ok1, cspec, a1) = tab_read_delimited(tex, end, doc_end, '{', '}')

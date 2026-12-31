@@ -1887,6 +1887,19 @@ priv fn cli_validate_expanded_math(input_path: str, tex: str, offset: u64, expan
 }
 
 priv fn cli_expand_pkg_invocations(input_path: str, reg: PkgRegistry, tex: str, envs: Vec<EnvMatch>) -> (str, bool) fails { CliError } {
+    let current = tex.clone()
+    let matches = envs.clone()
+    for pass in 0..32 {
+        let (next, changed) = cli_expand_pkg_pass(input_path, reg, current, matches)?
+        if !changed { return (move current, pass > 0) }
+        if next == current || next.len() > 33554432 { break }
+        current = next
+        matches = try { env_match(current)? } catch { EnvError { .. } => [], }
+    }
+    fail cli_input_error(input_path, tex, 0, "TeX capacity exceeded (package macro expansion)")
+}
+
+priv fn cli_expand_pkg_pass(input_path: str, reg: PkgRegistry, tex: str, envs: Vec<EnvMatch>) -> (str, bool) fails { CliError } {
     if reg.macros.len() == 0 && reg.environments.len() == 0 && reg.colors.len() == 0 {
         return (tex.clone(), false)
     }
@@ -1896,6 +1909,7 @@ priv fn cli_expand_pkg_invocations(input_path: str, reg: PkgRegistry, tex: str, 
     let changed = false
     let raw_index: u64 = 0
     while i < n {
+        if out.len() > 33554432 { fail cli_input_error(input_path, tex, i, "TeX capacity exceeded (package macro expansion)") }
         let raw_end = env_skip_raw(envs, mut raw_index, i)
         if raw_end > i {
             out.push_str(tex[i..raw_end])
@@ -3823,6 +3837,7 @@ priv fn compile_source_with_dir_and_aux(
     cli_resolve_pdf_links(mut doc, anchors)
     let files = cli_document_sidecars(pkg_state.before_references, pkg_state.reference_source, doc, anchors)
     if pkg_state.chrome.fancy_active {
+        pkg_state.chrome.color_source = final_tex.clone()
         doc = layout_apply_page_chrome(move doc, pkg_state.chrome)
     }
     // Retain logical styles through layout and apply optical masters just
