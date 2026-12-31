@@ -1,0 +1,1788 @@
+namespace bloodtex
+
+// Native TeX box registers (\newbox, \setbox, \copy, \box, \unhbox, \unvbox,
+// \ifvoid, \wd, \ht, \dp, \hbox, \vbox, \vtop) and explicit LaTeX2e shipout
+// register mechanics (\ShipoutBox, \ReadonlyShipoutCounter, \RawShipout,
+// \DiscardShipoutBox, plus \savebox/\sbox/\usebox/\newsavebox) backed by live
+// TexStore state and real BloodTex font metrics.
+//
+// Binding layout in TexStore (disjoint from TEX_COUNT..TEX_DOCUMENT_COMMAND):
+//   - kind = TEX_BOX (12)
+//   - arity = 0: named box-register handle (e.g. \chapteropeningbox), value = idx
+//   - arity = 1: box register slot keyed "box:<idx>", value = mode
+//                (0=void, 1=hbox, 2=vbox, 3=vtop), signature = packed sp
+//                dimensions/metadata, body = box content text
+//   - arity = 2: global allocator cursor keyed "box:alloc", value = next index
+//
+// Keeping handles and slots directly in TexStore gives TeX group scoping,
+// \global updates, \let aliases, and local voiding on \box/\unhbox/\unvbox
+// automatically via tex_assign / tex_group_open / tex_group_close without
+// duplicating group stacks or colliding with registers.blood / meaning.blood.
+//
+// Staged dispatch API (matching properties.blood):
+//   1. texbox_is_command(cmd) / texbox_is_expandable(cmd)
+//   2. texbox_plan(store, cmd, src, after) -> returns body slice to pre-expand
+//      with tex_expand_run(..., expand_only = true) when macros may appear
+//   3. texbox_dispatch / texbox_dispatch_expanded -> executes against live
+//      TexStore + TexShipoutState using real font metrics from TexBoxContext
+//   4. Narrow hooks for conditionals/dimensions/shipout lifecycle:
+//      texbox_is_void_cmd (used by tex_decide for \ifvoid),
+//      texbox_read_dimen / texbox_read_dimen_which,
+//      texbox_read_shipout_counter, texbox_begin_shipout,
+//      texbox_finalize_shipout, texbox_format_meaning
+
+pub const TEX_BOX: u64 = 12
+
+pub const TEXBOX_VOID: u64 = 0
+pub const TEXBOX_HBOX: u64 = 1
+pub const TEXBOX_VBOX: u64 = 2
+pub const TEXBOX_VTOP: u64 = 3
+
+pub const TEXBOX_DIM_WD: u64 = 1
+pub const TEXBOX_DIM_HT: u64 = 2
+pub const TEXBOX_DIM_DP: u64 = 3
+
+pub const TEXBOX_FLAG_EXPLICIT_SIZE: u64 = 1
+pub const TEXBOX_FLAG_HAS_VFILL: u64 = 2
+pub const TEXBOX_FLAG_HAS_HFILL: u64 = 4
+pub const TEXBOX_FLAG_HAS_BOX_OPS: u64 = 8
+pub const TEXBOX_FLAG_DIM_OVERRIDE: u64 = 16
+// A page that still refers to the material held by the layout pass.
+pub const TEXBOX_FLAG_LAYOUT: u64 = 32
+
+pub const TEXBOX_SHIPOUT_NONE: u64 = 0
+pub const TEXBOX_SHIPOUT_PAGE: u64 = 1
+pub const TEXBOX_SHIPOUT_RAW: u64 = 2
+pub const TEXBOX_SHIPOUT_VOID_RAW: u64 = 3
+pub const TEXBOX_SHIPOUT_VOID_HOOK: u64 = 4
+pub const TEXBOX_SHIPOUT_DISCARD: u64 = 5
+
+pub const TEXBOX_REG_SHIPOUT: i64 = 255
+priv const TEXBOX_ALLOC_START: i64 = 10
+priv const TEXBOX_REG_MAX: i64 = 65535
+priv const TEXBOX_MAX_DIMEN: i64 = 1073741823
+priv const TEXBOX_DEFAULT_RULE_SP: i64 = 26214 // 0.4pt in scaled points
+priv const TEXBOX_DEFAULT_FONT_SIZE: u64 = 10
+priv const TEXBOX_MAX_NESTING: u64 = 32
+
+pub struct TexBox {
+    pub mode: u64 = 0,
+    pub wd: i64 = 0,
+    pub ht: i64 = 0,
+    pub dp: i64 = 0,
+    pub hsize: i64 = 0,
+    pub target_h: i64 = 0,
+    pub shift_x: i64 = 0,
+    pub shift_y: i64 = 0,
+    pub font_id: u64 = 0,
+    pub font_size: u64 = TEXBOX_DEFAULT_FONT_SIZE,
+    pub flags: u64 = 0,
+    pub content: str = "",
+}
+
+pub struct TexBoxContext {
+    pub fonts: FontMetrics = FontMetrics {},
+    pub font_id: u64 = FONT_BODY,
+    pub font_size: u64 = TEXBOX_DEFAULT_FONT_SIZE,
+    pub hsize: i64 = 22609920,       // 345pt (standard article textwidth)
+    pub vsize: i64 = 36044800,       // 550pt (standard article textheight)
+    pub paperwidth: i64 = 40258431,  // 8.5in in sp
+    pub paperheight: i64 = 52099146, // 11in in sp
+    pub baselineskip: i64 = 786432,  // 12pt in sp
+}
+
+pub struct TexShipoutEvent {
+    pub kind: u64 = 0,
+    pub abspage: u64 = 0,
+    pub box: TexBox = TexBox {},
+    pub log: str = "",
+}
+
+pub struct TexShipoutState {
+    pub count: u64 = 0,
+    pub discarded: bool = false,
+    pub events: Vec<TexShipoutEvent> = [],
+    pub warnings: Vec<str> = [],
+}
+
+pub struct TexBoxPlan {
+    pub handled: bool = false,
+    pub needs_expand: bool = false,
+    pub body: str = "",
+    pub next: u64 = 0,
+    pub error: str = "",
+}
+
+pub struct TexBoxStep {
+    pub handled: bool = false,
+    pub next: u64 = 0,
+    pub text: str = "",
+    pub expand: bool = false,
+    pub log: str = "",
+    pub echo: bool = false,
+    pub warning: str = "",
+    pub error: str = "",
+    pub has_box: bool = false,
+    pub box: TexBox = TexBox {},
+    pub shipout_kind: u64 = 0,
+    pub abspage: u64 = 0,
+}
+
+priv struct TexBoxEval {
+    ok: bool = false,
+    next: u64 = 0,
+    box: TexBox = TexBox {},
+    error: str = "",
+}
+
+priv struct TexBoxFontState {
+    family: u64 = 0, // 0=roman, 1=sans, 2=mono
+    bold: bool = false,
+    italic: bool = false,
+    slanted: bool = false,
+    smallcaps: bool = false,
+    size: u64 = TEXBOX_DEFAULT_FONT_SIZE,
+}
+
+priv struct TexBoxVItem {
+    is_glue: bool = false,
+    wd: i64 = 0,
+    ht: i64 = 0,
+    dp: i64 = 0,
+    shift_x: i64 = 0,
+    text: str = "",
+}
+
+priv struct TexBoxScanState {
+    font: TexBoxFontState = TexBoxFontState {},
+    hsize: i64 = 0,
+    flags: u64 = 0,
+    text_buf: str = "",
+    line_wd: i64 = 0,
+    line_ht: i64 = 0,
+    line_dp: i64 = 0,
+    line_has_item: bool = false,
+    max_ht: i64 = 0,
+    max_dp: i64 = 0,
+    vitems: Vec<TexBoxVItem> = [],
+    out_buf: str = "",
+}
+
+// ---------- Low-level helpers ----------
+
+priv fn texbox_step_len(src: str, i: u64) -> u64 {
+    let step = uni_utf8_len(src, i)
+    if step == 0 { 1 } else { step }
+}
+
+priv fn texbox_max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn texbox_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn texbox_clamp_dim(v: i64) -> i64 {
+    if v > TEXBOX_MAX_DIMEN { return TEXBOX_MAX_DIMEN }
+    if v < -TEXBOX_MAX_DIMEN { return -TEXBOX_MAX_DIMEN }
+    v
+}
+
+priv fn texbox_keyword_word(store: TexStore, src: str, start: u64, key: str) -> bool {
+    if !tex_keyword(src, start, key) { return false }
+    let end = start + key.len()
+    if end >= src.len() { return true }
+    tex_category(store, src.byte(end).to_u64()) != 11
+}
+
+priv fn texbox_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn texbox_slot_key(idx: i64) -> str {
+    "box:$idx"
+}
+
+priv fn texbox_number_error_msg(code: u64, dim: bool) -> str {
+    if code == 2 && dim { return "Dimension too large" }
+    if code == 2 { return "Arithmetic overflow" }
+    if code == 3 { return "Illegal unit of measure (pt inserted)" }
+    if code == 4 { return "Arithmetic overflow (division by zero)" }
+    if code == 5 { return "Missing ) inserted for expression" }
+    if code == 6 { return "TeX capacity exceeded while scanning a number" }
+    "Missing number, treated as zero"
+}
+
+priv fn texbox_err(msg: str) -> TexBoxStep {
+    TexBoxStep { handled: true, error: msg.clone() }
+}
+
+priv fn texbox_eval_err(msg: str, next: u64) -> TexBoxEval {
+    TexBoxEval { ok: false, next, error: msg.clone() }
+}
+
+priv fn texbox_parse_i64(s: str, start: u64) -> (i64, u64) {
+    let i = start
+    let neg = false
+    if i < s.len() && s.byte(i) == '-' {
+        neg = true
+        i += 1
+    }
+    let val: i64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { break }
+        val = val * 10 + (b.to_i64() - 48)
+        i += 1
+    }
+    if neg { val = -val }
+    (val, i)
+}
+
+priv fn texbox_next_csv(s: str, pos: u64) -> u64 {
+    if pos < s.len() && s.byte(pos) == ',' { pos + 1 } else { pos }
+}
+
+priv fn texbox_encode_header(b: TexBox) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_i64(b.wd)
+    out.push_byte(',')
+    out.push_i64(b.ht)
+    out.push_byte(',')
+    out.push_i64(b.dp)
+    out.push_byte(',')
+    out.push_i64(b.hsize)
+    out.push_byte(',')
+    out.push_i64(b.target_h)
+    out.push_byte(',')
+    out.push_i64(b.shift_x)
+    out.push_byte(',')
+    out.push_i64(b.shift_y)
+    out.push_byte(',')
+    out.push_u64(b.font_id)
+    out.push_byte(',')
+    out.push_u64(b.font_size)
+    out.push_byte(',')
+    out.push_u64(b.flags)
+    out.into_str_lossy()
+}
+
+priv fn texbox_decode_binding(reg: TexBinding) -> TexBox {
+    if reg.kind != TEX_BOX || reg.arity != 1 || reg.value == TEXBOX_VOID.to_i64() {
+        return TexBox {}
+    }
+    let mode = reg.value.to_u64()
+    if mode > TEXBOX_VTOP { return TexBox {} }
+    let s = reg.signature
+    let p: u64 = 0
+    let (wd, p1) = texbox_parse_i64(s, p)
+    p = texbox_next_csv(s, p1)
+    let (ht, p2) = texbox_parse_i64(s, p)
+    p = texbox_next_csv(s, p2)
+    let (dp, p3) = texbox_parse_i64(s, p)
+    p = texbox_next_csv(s, p3)
+    let (hsize, p4) = texbox_parse_i64(s, p)
+    p = texbox_next_csv(s, p4)
+    let (target_h, p5) = texbox_parse_i64(s, p)
+    p = texbox_next_csv(s, p5)
+    let (shift_x, p6) = texbox_parse_i64(s, p)
+    p = texbox_next_csv(s, p6)
+    let (shift_y, p7) = texbox_parse_i64(s, p)
+    p = texbox_next_csv(s, p7)
+    let (font_id_i, p8) = texbox_parse_i64(s, p)
+    p = texbox_next_csv(s, p8)
+    let (font_size_i, p9) = texbox_parse_i64(s, p)
+    p = texbox_next_csv(s, p9)
+    let (flags_i, _) = texbox_parse_i64(s, p)
+    TexBox {
+        mode, wd, ht, dp, hsize, target_h, shift_x, shift_y,
+        font_id: if font_id_i > 0 { font_id_i.to_u64() } else { FONT_BODY },
+        font_size: if font_size_i > 0 { font_size_i.to_u64() } else { TEXBOX_DEFAULT_FONT_SIZE },
+        flags: if flags_i > 0 { flags_i.to_u64() } else { 0 },
+        content: reg.body.clone(),
+    }
+}
+
+priv fn texbox_encode_binding(idx: i64, b: TexBox) -> TexBinding {
+    if b.mode == TEXBOX_VOID {
+        return TexBinding { name: texbox_slot_key(idx), kind: TEX_BOX, value: 0, arity: 1 }
+    }
+    TexBinding {
+        name: texbox_slot_key(idx),
+        kind: TEX_BOX,
+        value: b.mode.to_i64(),
+        arity: 1,
+        signature: texbox_encode_header(b),
+        body: b.content.clone(),
+    }
+}
+
+// ---------- Public context & store API ----------
+
+pub fn texbox_context_from_sizes(
+    fonts: FontMetrics,
+    font_id: u64,
+    font_size: u64,
+    textwidth_sp: i64,
+    textheight_sp: i64,
+    paperwidth_sp: i64,
+    paperheight_sp: i64,
+    baselineskip_sp: i64,
+) -> TexBoxContext {
+    TexBoxContext {
+        fonts: fonts.clone(),
+        font_id,
+        font_size: if font_size > 0 { font_size } else { TEXBOX_DEFAULT_FONT_SIZE },
+        hsize: if textwidth_sp > 0 { textwidth_sp } else { 22609920 },
+        vsize: if textheight_sp > 0 { textheight_sp } else { 36044800 },
+        paperwidth: if paperwidth_sp > 0 { paperwidth_sp } else { 40258431 },
+        paperheight: if paperheight_sp > 0 { paperheight_sp } else { 52099146 },
+        baselineskip: if baselineskip_sp > 0 { baselineskip_sp } else { 786432 },
+    }
+}
+
+pub fn texbox_is_command(cmd: str) -> bool {
+    cmd == "newbox" || cmd == "newsavebox" || cmd == "setbox"
+        || cmd == "box" || cmd == "copy" || cmd == "unhbox" || cmd == "unvbox"
+        || cmd == "ifvoid" || cmd == "wd" || cmd == "ht" || cmd == "dp"
+        || cmd == "hbox" || cmd == "vbox" || cmd == "vtop"
+        || cmd == "savebox" || cmd == "sbox" || cmd == "usebox"
+        || cmd == "RawShipout" || cmd == "DiscardShipoutBox"
+        || cmd == "ReadonlyShipoutCounter"
+}
+
+pub fn texbox_is_expandable(cmd: str) -> bool {
+    cmd == "ifvoid" || cmd == "wd" || cmd == "ht" || cmd == "dp" || cmd == "ReadonlyShipoutCounter"
+}
+
+pub fn texbox_alloc(mut store: TexStore, name: str) -> i64 {
+    let cur_idx = tex_binding(store, "box:alloc")
+    let next: i64 = if cur_idx < store.rows.len() && store.rows[cur_idx].kind == TEX_BOX {
+        store.rows[cur_idx].value
+    } else {
+        TEXBOX_ALLOC_START
+    }
+    if next == TEXBOX_REG_SHIPOUT { next += 1 }
+    if next > TEXBOX_REG_MAX { return -1 }
+    tex_assign(mut store, TexBinding { name: "box:alloc", kind: TEX_BOX, value: next + 1, arity: 2 }, true)
+    tex_assign(mut store, TexBinding { name: name.clone(), kind: TEX_BOX, value: next, arity: 0 }, true)
+    tex_assign(mut store, texbox_encode_binding(next, TexBox {}), true)
+    next
+}
+
+pub fn texbox_get(store: TexStore, idx: i64) -> TexBox {
+    if idx < 0 || idx > TEXBOX_REG_MAX { return TexBox {} }
+    let slot = tex_binding(store, texbox_slot_key(idx))
+    if slot >= store.rows.len() { return TexBox {} }
+    texbox_decode_binding(store.rows[slot])
+}
+
+pub fn texbox_set(mut store: TexStore, idx: i64, b: TexBox, global: bool) {
+    if idx < 0 || idx > TEXBOX_REG_MAX { return }
+    tex_assign(mut store, texbox_encode_binding(idx, b), global)
+}
+
+pub fn texbox_void(mut store: TexStore, idx: i64, global: bool) {
+    texbox_set(mut store, idx, TexBox {}, global)
+}
+
+pub fn texbox_take(mut store: TexStore, idx: i64, global: bool) -> TexBox {
+    let b = texbox_get(store, idx)
+    if b.mode != TEXBOX_VOID {
+        // \box consumes the current register in place. Unlike \setbox it
+        // does not create a new local assignment that is undone at group end.
+        let slot = tex_binding(store, texbox_slot_key(idx))
+        if slot < store.rows.len() {
+            let empty = texbox_encode_binding(idx, TexBox {})
+            empty.level = store.rows[slot].level
+            store.rows[slot] = move empty
+        }
+    }
+    b
+}
+
+pub fn texbox_is_void(store: TexStore, idx: i64) -> bool {
+    texbox_get(store, idx).mode == TEXBOX_VOID
+}
+
+pub fn texbox_dimen(store: TexStore, idx: i64, which: u64) -> i64 {
+    let b = texbox_get(store, idx)
+    if b.mode == TEXBOX_VOID { return 0 }
+    if which == TEXBOX_DIM_WD { return b.wd }
+    if which == TEXBOX_DIM_HT { return b.ht }
+    if which == TEXBOX_DIM_DP { return b.dp }
+    0
+}
+
+pub fn texbox_set_dimen(mut store: TexStore, idx: i64, which: u64, value_sp: i64, global: bool) {
+    let b = texbox_get(store, idx)
+    // Per TeXbook Ch. 21, setting \wd/\ht/\dp of a void box is a no-op.
+    if b.mode == TEXBOX_VOID { return }
+    let clamped = texbox_clamp_dim(value_sp)
+    if which == TEXBOX_DIM_WD { b.wd = clamped }
+    else if which == TEXBOX_DIM_HT { b.ht = clamped }
+    else if which == TEXBOX_DIM_DP { b.dp = clamped }
+    else { return }
+    b.flags = b.flags | TEXBOX_FLAG_DIM_OVERRIDE
+    texbox_set(mut store, idx, b, global)
+}
+
+// Optional helper for meaning.blood: returns TeX-style meaning for TEX_BOX
+// handles (or "" if `name` is not a box binding).
+pub fn texbox_format_meaning(store: TexStore, name: str) -> str {
+    if name == "ShipoutBox" && tex_binding(store, name) >= store.rows.len() {
+        return "\\box255"
+    }
+    let idx = tex_resolve(store, name)
+    if idx >= store.rows.len() { return "" }
+    let reg = store.rows[idx]
+    if reg.kind != TEX_BOX || reg.arity != 0 || reg.value < 0 { return "" }
+    "\\box${reg.value}"
+}
+
+// ---------- Register, group, and dimension scanning ----------
+
+priv fn texbox_resolve_handle(store: TexStore, name: str) -> (bool, i64) {
+    let idx = tex_resolve(store, name)
+    if idx < store.rows.len() {
+        let reg = store.rows[idx]
+        if reg.kind == TEX_BOX && reg.arity == 0 && reg.value >= 0 && reg.value <= TEXBOX_REG_MAX {
+            return (true, reg.value)
+        }
+        return (false, -1)
+    }
+    if name == "ShipoutBox" { return (true, TEXBOX_REG_SHIPOUT) }
+    (false, -1)
+}
+
+priv fn texbox_read_reg(store: TexStore, src: str, start: u64, allow_braced: bool) -> (bool, i64, u64, str) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, -1, start, "Missing number, treated as zero") }
+    if allow_braced && tex_category(store, src.byte(p).to_u64()) == 1 {
+        let (ok, inner, after) = texbox_read_group(store, src, p)
+        if !ok { return (false, -1, start, "Runaway argument?") }
+        let (found, reg, _, err) = texbox_read_reg(store, inner, 0, false)
+        if !found { return (false, -1, start, err) }
+        return (true, reg, after, "")
+    }
+    if tex_category(store, src.byte(p).to_u64()) == 0 {
+        let end = tex_command_end(store, src, p)
+        let cs = src[p + 1..end]
+        let (found, idx) = texbox_resolve_handle(store, cs)
+        if found { return (true, idx, end, "") }
+    }
+    let num = tex_read_number(store, src, p, false, 0)
+    if num.error != 0 { return (false, -1, start, texbox_number_error_msg(num.error, false)) }
+    if num.value < 0 || num.value > TEXBOX_REG_MAX { return (false, -1, start, "Bad register code") }
+    (true, num.value, num.next, "")
+}
+
+priv fn texbox_read_group(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let b = src.byte(p)
+    let cat = tex_category(store, b.to_u64())
+    let body_start: u64 = 0
+    if cat == 1 {
+        body_start = p + 1
+    } else if cat == 0 {
+        let end = tex_command_end(store, src, p)
+        let cs = src[p + 1..end]
+        if cs == "bgroup" {
+            body_start = end
+        } else {
+            return (false, "", start)
+        }
+    } else {
+        return (false, "", start)
+    }
+    let i = body_start
+    let depth: u64 = 1
+    while i < src.len() {
+        let c = src.byte(i)
+        let ccat = tex_category(store, c.to_u64())
+        if ccat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if ccat == 0 {
+            let end = tex_command_end(store, src, i)
+            let cs = src[i + 1..end]
+            if cs == "bgroup" {
+                depth += 1
+            } else if cs == "egroup" {
+                depth -= 1
+                if depth == 0 { return (true, src[body_start..i].clone(), end) }
+            }
+            i = end
+            continue
+        }
+        if ccat == 1 {
+            depth += 1
+        } else if ccat == 2 {
+            depth -= 1
+            if depth == 0 { return (true, src[body_start..i].clone(), i + 1) }
+        }
+        i += texbox_step_len(src, i)
+    }
+    (false, "", start)
+}
+
+priv fn texbox_scan_store(store: TexStore, ctx: TexBoxContext) -> TexStore {
+    let scan = store.clone()
+    let names: Vec<str> = ["hsize", "textwidth", "linewidth", "columnwidth", "vsize", "textheight", "paperwidth", "paperheight", "baselineskip"]
+    let vals: Vec<i64> = [ctx.hsize, ctx.hsize, ctx.hsize, ctx.hsize, ctx.vsize, ctx.vsize, ctx.paperwidth, ctx.paperheight, ctx.baselineskip]
+    for i in 0..names.len() {
+        if tex_binding(scan, names[i]) >= scan.rows.len() {
+            tex_assign(mut scan, TexBinding { name: names[i].clone(), kind: TEX_DIMEN, value: vals[i] }, true)
+        }
+    }
+    scan
+}
+
+priv fn texbox_dim_kind(cmd: str) -> u64 {
+    if cmd == "wd" { return TEXBOX_DIM_WD }
+    if cmd == "ht" { return TEXBOX_DIM_HT }
+    if cmd == "dp" { return TEXBOX_DIM_DP }
+    0
+}
+
+// Public hook for registers.blood (tex_internal_number) and meaning.blood (\showthe).
+// Expects `start` to point immediately after \wd, \ht, or \dp; `which` selects the field.
+pub fn texbox_read_dimen_which(store: TexStore, which: u64, src: str, start: u64) -> TexNumber {
+    if which == 0 { return TexNumber { next: start, error: 1 } }
+    let (ok, idx, next, _) = texbox_read_reg(store, src, start, false)
+    if !ok { return TexNumber { next: start, error: 1 } }
+    TexNumber { value: texbox_dimen(store, idx, which), next }
+}
+
+// Expects `start` to point at the leading backslash of \wd, \ht, or \dp.
+pub fn texbox_read_dimen(store: TexStore, src: str, start: u64) -> TexNumber {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || tex_category(store, src.byte(p).to_u64()) != 0 {
+        return TexNumber { next: start, error: 1 }
+    }
+    let end = tex_command_end(store, src, p)
+    let which = texbox_dim_kind(src[p + 1..end])
+    if which == 0 { return TexNumber { next: start, error: 1 } }
+    texbox_read_dimen_which(store, which, src, end)
+}
+
+priv fn texbox_read_dimen_expr(store: TexStore, ctx: TexBoxContext, src: str, start: u64) -> TexNumber {
+    let p = tex_skip(store, src, start)
+    let sign: i64 = 1
+    while p < src.len() && (src.byte(p) == '+' || src.byte(p) == '-') {
+        if src.byte(p) == '-' { sign = -sign }
+        p = tex_skip(store, src, p + 1)
+    }
+    if p < src.len() && tex_category(store, src.byte(p).to_u64()) == 0 {
+        let end = tex_command_end(store, src, p)
+        let cmd = src[p + 1..end]
+        let which = texbox_dim_kind(cmd)
+        if which > 0 {
+            let d = texbox_read_dimen_which(store, which, src, end)
+            if d.error != 0 { return d }
+            return TexNumber { value: texbox_clamp_dim(sign * d.value), next: d.next }
+        }
+    }
+    let scan = texbox_scan_store(store, ctx)
+    let n = tex_read_number(scan, src, p, true, 0)
+    if n.error != 0 { return n }
+    TexNumber { value: texbox_clamp_dim(sign * n.value), next: n.next }
+}
+
+priv fn texbox_read_glue_expr(store: TexStore, ctx: TexBoxContext, src: str, start: u64) -> (TexNumber, TexFlex) {
+    let scan = texbox_scan_store(store, ctx)
+    tex_glue(scan, src, start)
+}
+
+// ---------- Real font metric measurement ----------
+
+priv fn texbox_font_id(st: TexBoxFontState) -> u64 {
+    if st.slanted && st.family == 0 && !st.bold && !st.italic { return FONT_SLANTED }
+    if st.smallcaps && st.family == 0 && !st.bold && !st.italic && !st.slanted { return FONT_SMALLCAPS }
+    if st.family == 2 {
+        return if st.bold { FONT_MONO_BOLD } else { FONT_MONO }
+    }
+    if st.family == 1 {
+        if st.bold && st.italic { return FONT_SANS_BOLD_ITALIC }
+        if st.bold { return FONT_SANS_BOLD }
+        if st.italic { return FONT_SANS_ITALIC }
+        return FONT_SANS
+    }
+    if st.bold && st.italic { return FONT_BOLD_ITALIC }
+    if st.bold { return FONT_BOLD }
+    if st.italic { return FONT_ITALIC }
+    FONT_BODY
+}
+
+priv fn texbox_font_state_from_id(font_id: u64, font_size: u64) -> TexBoxFontState {
+    let st = TexBoxFontState { size: if font_size > 0 { font_size } else { TEXBOX_DEFAULT_FONT_SIZE } }
+    if font_id == FONT_BOLD { st.bold = true }
+    else if font_id == FONT_ITALIC { st.italic = true }
+    else if font_id == FONT_BOLD_ITALIC { st.bold = true; st.italic = true }
+    else if font_id == FONT_MONO { st.family = 2 }
+    else if font_id == FONT_MONO_BOLD { st.family = 2; st.bold = true }
+    else if font_id == FONT_SANS { st.family = 1 }
+    else if font_id == FONT_SANS_BOLD { st.family = 1; st.bold = true }
+    else if font_id == FONT_SANS_ITALIC { st.family = 1; st.italic = true }
+    else if font_id == FONT_SANS_BOLD_ITALIC { st.family = 1; st.bold = true; st.italic = true }
+    else if font_id == FONT_SLANTED { st.slanted = true }
+    else if font_id == FONT_SMALLCAPS { st.smallcaps = true }
+    st
+}
+
+priv fn texbox_apply_font_cmd(mut st: TexBoxFontState, cmd: str, base_size: u64) -> bool {
+    let fsz = layout_font_size_for_cmd("\\$cmd", base_size)
+    if fsz > 0 { st.size = fsz; return true }
+    if cmd == "bfseries" { st.bold = true; return true }
+    if cmd == "mdseries" { st.bold = false; return true }
+    if cmd == "itshape" { st.italic = true; st.slanted = false; return true }
+    if cmd == "slshape" { st.slanted = true; st.italic = false; return true }
+    if cmd == "upshape" { st.italic = false; st.slanted = false; st.smallcaps = false; return true }
+    if cmd == "scshape" { st.smallcaps = true; st.slanted = false; return true }
+    if cmd == "rmfamily" { st.family = 0; return true }
+    if cmd == "sffamily" { st.family = 1; return true }
+    if cmd == "ttfamily" { st.family = 2; return true }
+    if cmd == "normalfont" {
+        st.family = 0
+        st.bold = false
+        st.italic = false
+        st.slanted = false
+        st.smallcaps = false
+        return true
+    }
+    false
+}
+
+priv fn texbox_wrapper_font_cmd(cmd: str) -> bool {
+    cmd == "textbf" || cmd == "textmd" || cmd == "textit" || cmd == "textsl"
+        || cmd == "textup" || cmd == "textsc" || cmd == "textrm"
+        || cmd == "textsf" || cmd == "texttt" || cmd == "textnormal" || cmd == "emph"
+}
+
+priv fn texbox_apply_wrapper_font(st: TexBoxFontState, cmd: str) -> TexBoxFontState {
+    let out = TexBoxFontState {
+        family: st.family, bold: st.bold, italic: st.italic,
+        slanted: st.slanted, smallcaps: st.smallcaps, size: st.size,
+    }
+    if cmd == "textbf" { out.bold = true }
+    else if cmd == "textmd" { out.bold = false }
+    else if cmd == "textit" { out.italic = true; out.slanted = false }
+    else if cmd == "textsl" { out.slanted = true; out.italic = false }
+    else if cmd == "textup" { out.italic = false; out.slanted = false; out.smallcaps = false }
+    else if cmd == "textsc" { out.smallcaps = true; out.slanted = false }
+    else if cmd == "textrm" { out.family = 0 }
+    else if cmd == "textsf" { out.family = 1 }
+    else if cmd == "texttt" { out.family = 2 }
+    else if cmd == "emph" { out.italic = !st.italic }
+    else if cmd == "textnormal" {
+        out.family = 0; out.bold = false; out.italic = false; out.slanted = false; out.smallcaps = false
+    }
+    out
+}
+
+// Measure text width, height, and depth in TeX scaled points (sp) using the
+// real font metrics tables (font_measure + fixed_text_extent + boxlog_bp_to_sp).
+pub fn texbox_measure_text_sp(fonts: FontMetrics, text: str, font_id: u64, font_size: u64) -> (i64, i64, i64) {
+    if text.is_empty() || font_size == 0 { return (0, 0, 0) }
+    let wd_bp = font_measure(fonts, text, font_id, font_size)
+    let sample = PositionedLine {
+        page: 0, x: 0, y: 0,
+        font_id, font_size,
+        text: text.clone(),
+        color_r: 0, color_g: 0, color_b: 0,
+        word_space_x100: 0,
+    }
+    let ht_bp = fixed_text_extent(fonts, sample, true)
+    let dp_bp = fixed_text_extent(fonts, sample, false)
+    (boxlog_bp_to_sp(wd_bp).to_i64(), boxlog_bp_to_sp(ht_bp).to_i64(), boxlog_bp_to_sp(dp_bp).to_i64())
+}
+
+// ---------- Box content builder ----------
+
+priv fn texbox_add_hitem(mut s: TexBoxScanState, wd: i64, ht: i64, dp: i64, text: str) {
+    if s.line_has_item {
+        s.line_wd += wd
+        s.line_ht = texbox_max_i64(s.line_ht, ht)
+        s.line_dp = texbox_max_i64(s.line_dp, dp)
+    } else {
+        s.line_has_item = true
+        s.line_wd = wd
+        s.line_ht = ht
+        s.line_dp = dp
+    }
+    s.max_ht = texbox_max_i64(s.max_ht, s.line_ht)
+    s.max_dp = texbox_max_i64(s.max_dp, s.line_dp)
+    if !text.is_empty() { s.out_buf.push(text) }
+}
+
+priv fn texbox_flush_text(mut s: TexBoxScanState, ctx: TexBoxContext, vertical: bool) {
+    if s.text_buf.is_empty() { return }
+    let raw = s.text_buf.clone()
+    s.text_buf = ""
+    // Trim leading/trailing spaces only in vertical mode when empty line.
+    let fid = texbox_font_id(s.font)
+    let fsz = s.font.size
+    if !vertical {
+        let (wd, ht, dp) = texbox_measure_text_sp(ctx.fonts, raw, fid, fsz)
+        texbox_add_hitem(mut s, wd, ht, dp, raw)
+        return
+    }
+    // In vertical mode, wrap words against local \hsize using real font widths.
+    let start: u64 = 0
+    while start < raw.len() && texbox_is_ws(raw.byte(start)) { start += 1 }
+    let end = raw.len()
+    while end > start && texbox_is_ws(raw.byte(end - 1)) { end -= 1 }
+    if start >= end { return }
+    let trimmed = raw[start..end].clone()
+    let (space_w, _, _) = texbox_measure_text_sp(ctx.fonts, " ", fid, fsz)
+    let cur = std.bytes.Bytes.new()
+    let cur_w: i64 = 0
+    let i: u64 = 0
+    while i < trimmed.len() {
+        while i < trimmed.len() && texbox_is_ws(trimmed.byte(i)) { i += 1 }
+        if i >= trimmed.len() { break }
+        let ws = i
+        while i < trimmed.len() && !texbox_is_ws(trimmed.byte(i)) { i += 1 }
+        let word = trimmed[ws..i].clone()
+        let (ww, _, _) = texbox_measure_text_sp(ctx.fonts, word, fid, fsz)
+        if cur.len() > 0 && s.hsize > 0 && cur_w + space_w + ww > s.hsize {
+            let line = cur.into_str_lossy()
+            cur = std.bytes.Bytes.new()
+            let (lw, lh, ld) = texbox_measure_text_sp(ctx.fonts, line, fid, fsz)
+            s.vitems.push(TexBoxVItem { wd: lw, ht: lh, dp: ld, text: line.clone() })
+            if !s.out_buf.is_empty() { s.out_buf.push("\n") }
+            s.out_buf.push(line)
+            cur_w = 0
+        }
+        if cur.len() > 0 {
+            cur.push_byte(' ')
+            cur_w += space_w
+        }
+        cur.push_str(word)
+        cur_w += ww
+    }
+    if cur.len() > 0 {
+        let line = cur.into_str_lossy()
+        let (lw, lh, ld) = texbox_measure_text_sp(ctx.fonts, line, fid, fsz)
+        s.vitems.push(TexBoxVItem { wd: lw, ht: lh, dp: ld, text: line.clone() })
+        if !s.out_buf.is_empty() { s.out_buf.push("\n") }
+        s.out_buf.push(line)
+    }
+}
+
+priv fn texbox_read_rule_spec(store: TexStore, ctx: TexBoxContext, src: str, start: u64, vertical_rule: bool, cur_hsize: i64) -> (i64, i64, i64, u64, str) {
+    let wd: i64 = if vertical_rule { TEXBOX_DEFAULT_RULE_SP } else { cur_hsize }
+    let ht: i64 = if vertical_rule { 0 } else { TEXBOX_DEFAULT_RULE_SP }
+    let dp: i64 = 0
+    let p = tex_skip(store, src, start)
+    while p < src.len() {
+        if texbox_keyword_word(store, src, p, "width") {
+            let d = texbox_read_dimen_expr(store, ctx, src, p + 5)
+            if d.error != 0 { return (0, 0, 0, start, texbox_number_error_msg(d.error, true)) }
+            wd = d.value
+            p = tex_skip(store, src, d.next)
+        } else if texbox_keyword_word(store, src, p, "height") {
+            let d = texbox_read_dimen_expr(store, ctx, src, p + 6)
+            if d.error != 0 { return (0, 0, 0, start, texbox_number_error_msg(d.error, true)) }
+            ht = d.value
+            p = tex_skip(store, src, d.next)
+        } else if texbox_keyword_word(store, src, p, "depth") {
+            let d = texbox_read_dimen_expr(store, ctx, src, p + 5)
+            if d.error != 0 { return (0, 0, 0, start, texbox_number_error_msg(d.error, true)) }
+            dp = d.value
+            p = tex_skip(store, src, d.next)
+        } else {
+            break
+        }
+    }
+    (wd, ht, dp, p, "")
+}
+
+priv fn texbox_read_spec_size(store: TexStore, ctx: TexBoxContext, src: str, start: u64) -> (u64, i64, u64, str) {
+    // Returns (spec_kind: 0=natural, 1=to, 2=spread, amount_sp, next, error).
+    let p = tex_skip(store, src, start)
+    if texbox_keyword_word(store, src, p, "to") {
+        let d = texbox_read_dimen_expr(store, ctx, src, p + 2)
+        if d.error != 0 { return (0, 0, start, texbox_number_error_msg(d.error, true)) }
+        return (1, d.value, d.next, "")
+    }
+    if texbox_keyword_word(store, src, p, "spread") {
+        let d = texbox_read_dimen_expr(store, ctx, src, p + 6)
+        if d.error != 0 { return (0, 0, start, texbox_number_error_msg(d.error, true)) }
+        return (2, d.value, d.next, "")
+    }
+    (0, 0, p, "")
+}
+
+priv fn texbox_apply_vbox_child(mut s: TexBoxScanState, b: TexBox, shift_x: i64) {
+    if b.mode == TEXBOX_VOID { return }
+    s.vitems.push(TexBoxVItem { wd: b.wd, ht: b.ht, dp: b.dp, shift_x, text: b.content.clone() })
+    if !b.content.is_empty() {
+        if !s.out_buf.is_empty() { s.out_buf.push("\n") }
+        s.out_buf.push(b.content)
+    }
+}
+
+priv fn texbox_apply_hbox_child(mut s: TexBoxScanState, b: TexBox, shift_y: i64) {
+    if b.mode == TEXBOX_VOID { return }
+    let eff_ht = texbox_max_i64(0, b.ht + shift_y)
+    let eff_dp = texbox_max_i64(0, b.dp - shift_y)
+    texbox_add_hitem(mut s, b.wd, eff_ht, eff_dp, b.content)
+}
+
+priv fn texbox_finalize_vlist(s: TexBoxScanState, mode: u64, spec_kind: u64, spec_val: i64, ctx: TexBoxContext) -> TexBox {
+    let max_wd: i64 = 0
+    let total_h: i64 = 0
+    let last_dp: i64 = 0
+    let first_ht: i64 = 0
+    let saw_box = false
+    let prev_dp: i64 = 0
+    for item in s.vitems {
+        if item.is_glue {
+            total_h += item.ht
+            last_dp = 0
+            prev_dp = 0
+            continue
+        }
+        let item_wd = item.wd + item.shift_x
+        if item_wd > max_wd { max_wd = item_wd }
+        if !saw_box {
+            saw_box = true
+            first_ht = item.ht
+            total_h += item.ht + item.dp
+        } else {
+            // Interline baselineskip when natural gap fits; otherwise 1pt lineskip.
+            let natural = prev_dp + item.ht
+            let lead = if ctx.baselineskip > natural { ctx.baselineskip - natural } else { 65536 }
+            total_h += lead + item.ht + item.dp
+        }
+        last_dp = item.dp
+        prev_dp = item.dp
+    }
+    let nat_ht: i64 = 0
+    let nat_dp: i64 = 0
+    if mode == TEXBOX_VTOP {
+        nat_ht = if saw_box { first_ht } else { 0 }
+        nat_dp = texbox_max_i64(0, total_h - nat_ht)
+    } else {
+        nat_dp = if saw_box { last_dp } else { 0 }
+        nat_ht = texbox_max_i64(0, total_h - nat_dp)
+    }
+    let final_ht = nat_ht
+    let final_dp = nat_dp
+    let target_h: i64 = 0
+    let flags = s.flags
+    if spec_kind == 1 {
+        flags = flags | TEXBOX_FLAG_EXPLICIT_SIZE
+        target_h = spec_val
+        if mode == TEXBOX_VTOP {
+            let vtotal = spec_val + last_dp
+            final_ht = if saw_box { first_ht } else { 0 }
+            final_dp = texbox_max_i64(0, vtotal - final_ht)
+        } else {
+            final_ht = spec_val
+            final_dp = nat_dp
+        }
+    } else if spec_kind == 2 {
+        flags = flags | TEXBOX_FLAG_EXPLICIT_SIZE
+        target_h = nat_ht + spec_val
+        final_ht = target_h
+        final_dp = nat_dp
+    }
+    TexBox {
+        mode,
+        wd: texbox_clamp_dim(max_wd),
+        ht: texbox_clamp_dim(final_ht),
+        dp: texbox_clamp_dim(final_dp),
+        hsize: s.hsize,
+        target_h,
+        font_id: texbox_font_id(s.font),
+        font_size: s.font.size,
+        flags,
+        content: s.out_buf.clone(),
+    }
+}
+
+priv fn texbox_scan_body(
+    mut store: TexStore,
+    ctx: TexBoxContext,
+    body: str,
+    vertical: bool,
+    mut s: TexBoxScanState,
+    global: bool,
+    depth: u64,
+) -> str {
+    if depth > TEXBOX_MAX_NESTING { return "TeX capacity exceeded (box nesting)" }
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 14 {
+            while i < body.len() && body.byte(i) != 10 && body.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 1 {
+            texbox_flush_text(mut s, ctx, vertical)
+            let (ok, grp, next) = texbox_read_group(store, body, i)
+            if !ok { return "Missing } inserted." }
+            let saved_font = TexBoxFontState {
+                family: s.font.family, bold: s.font.bold, italic: s.font.italic,
+                slanted: s.font.slanted, smallcaps: s.font.smallcaps, size: s.font.size,
+            }
+            let saved_hsize = s.hsize
+            tex_group_open(mut store)
+            let err = texbox_scan_body(mut store, ctx, grp, vertical, mut s, global, depth + 1)
+            tex_group_close(mut store)
+            s.font = saved_font
+            s.hsize = saved_hsize
+            if !err.is_empty() { return err }
+            i = next
+            continue
+        }
+        if cat == 0 {
+            let end = tex_command_end(store, body, i)
+            let cmd = body[i + 1..end]
+            if cmd == "bgroup" {
+                texbox_flush_text(mut s, ctx, vertical)
+                let (ok, grp, next) = texbox_read_group(store, body, i)
+                if !ok { return "Missing } inserted." }
+                let saved_font = TexBoxFontState {
+                    family: s.font.family, bold: s.font.bold, italic: s.font.italic,
+                    slanted: s.font.slanted, smallcaps: s.font.smallcaps, size: s.font.size,
+                }
+                let saved_hsize = s.hsize
+                tex_group_open(mut store)
+                let err = texbox_scan_body(mut store, ctx, grp, vertical, mut s, global, depth + 1)
+                tex_group_close(mut store)
+                s.font = saved_font
+                s.hsize = saved_hsize
+                if !err.is_empty() { return err }
+                i = next
+                continue
+            }
+            if cmd == "relax" || cmd == "centering" || cmd == "raggedright" || cmd == "raggedleft" || cmd == "noindent" {
+                i = end
+                continue
+            }
+            let changed = s.font.clone()
+            if texbox_apply_font_cmd(mut changed, cmd, ctx.font_size) {
+                texbox_flush_text(mut s, ctx, vertical)
+                s.font = changed
+                i = tex_skip(store, body, end)
+                continue
+            }
+            if texbox_wrapper_font_cmd(cmd) {
+                texbox_flush_text(mut s, ctx, vertical)
+                let (ok, grp, next) = texbox_read_group(store, body, end)
+                if !ok { i = end; continue }
+                let saved_font = TexBoxFontState {
+                    family: s.font.family, bold: s.font.bold, italic: s.font.italic,
+                    slanted: s.font.slanted, smallcaps: s.font.smallcaps, size: s.font.size,
+                }
+                s.font = texbox_apply_wrapper_font(s.font, cmd)
+                let err = texbox_scan_body(mut store, ctx, grp, vertical, mut s, global, depth + 1)
+                texbox_flush_text(mut s, ctx, vertical)
+                s.font = saved_font
+                if !err.is_empty() { return err }
+                i = next
+                continue
+            }
+            if cmd == "par" {
+                texbox_flush_text(mut s, ctx, vertical)
+                i = end
+                continue
+            }
+            if cmd == "hsize" {
+                texbox_flush_text(mut s, ctx, vertical)
+                let rhs = tex_after_equals(store, body, end)
+                let d = texbox_read_dimen_expr(store, ctx, body, rhs)
+                if d.error != 0 { return texbox_number_error_msg(d.error, true) }
+                s.hsize = d.value
+                s.flags = s.flags | TEXBOX_FLAG_HAS_BOX_OPS
+                i = d.next
+                continue
+            }
+            if cmd == "box" || cmd == "copy" {
+                texbox_flush_text(mut s, ctx, vertical)
+                let (ok, idx, next, err) = texbox_read_reg(store, body, end, false)
+                if !ok { return err }
+                let child = if cmd == "box" { texbox_take(mut store, idx, global) } else { texbox_get(store, idx) }
+                s.flags = s.flags | TEXBOX_FLAG_HAS_BOX_OPS
+                if vertical { texbox_apply_vbox_child(mut s, child, 0) }
+                else { texbox_apply_hbox_child(mut s, child, 0) }
+                i = next
+                continue
+            }
+            if cmd == "unhbox" || cmd == "unvbox" {
+                texbox_flush_text(mut s, ctx, vertical)
+                let want_v = cmd == "unvbox"
+                if want_v && !vertical { return "You can't use \\unvbox in restricted horizontal mode." }
+                let (ok, idx, next, err) = texbox_read_reg(store, body, end, false)
+                if !ok { return err }
+                let child = texbox_get(store, idx)
+                s.flags = s.flags | TEXBOX_FLAG_HAS_BOX_OPS
+                if child.mode != TEXBOX_VOID {
+                    if want_v && child.mode == TEXBOX_HBOX { return "Incompatible list can't be unboxed." }
+                    if !want_v && (child.mode == TEXBOX_VBOX || child.mode == TEXBOX_VTOP) { return "Incompatible list can't be unboxed." }
+                    let _ = texbox_take(mut store, idx, global)
+                    if vertical { texbox_apply_vbox_child(mut s, child, 0) }
+                    else { texbox_apply_hbox_child(mut s, child, 0) }
+                }
+                i = next
+                continue
+            }
+            if cmd == "hbox" || cmd == "vbox" || cmd == "vtop" || cmd == "null" {
+                texbox_flush_text(mut s, ctx, vertical)
+                let ev = texbox_eval_spec_at(mut store, ctx, cmd, body, end, global, depth + 1)
+                if !ev.ok { return ev.error }
+                s.flags = s.flags | TEXBOX_FLAG_HAS_BOX_OPS
+                if vertical { texbox_apply_vbox_child(mut s, ev.box, 0) }
+                else { texbox_apply_hbox_child(mut s, ev.box, 0) }
+                i = ev.next
+                continue
+            }
+            if cmd == "moveleft" || cmd == "moveright" || cmd == "raise" || cmd == "lower" {
+                texbox_flush_text(mut s, ctx, vertical)
+                let d = texbox_read_dimen_expr(store, ctx, body, end)
+                if d.error != 0 { return texbox_number_error_msg(d.error, true) }
+                let amt = if cmd == "moveleft" || cmd == "lower" { -d.value } else { d.value }
+                let ev = texbox_eval_spec(mut store, ctx, body, d.next, global, depth + 1)
+                if !ev.ok { return ev.error }
+                s.flags = s.flags | TEXBOX_FLAG_HAS_BOX_OPS
+                if cmd == "moveleft" || cmd == "moveright" {
+                    let shifted = ev.box
+                    shifted.shift_x += amt
+                    texbox_apply_vbox_child(mut s, shifted, amt)
+                } else {
+                    let shifted = ev.box
+                    shifted.shift_y += amt
+                    texbox_apply_hbox_child(mut s, shifted, amt)
+                }
+                i = ev.next
+                continue
+            }
+            if cmd == "vskip" || cmd == "hskip" || cmd == "kern" {
+                texbox_flush_text(mut s, ctx, vertical)
+                s.flags = s.flags | TEXBOX_FLAG_HAS_BOX_OPS
+                if cmd == "kern" {
+                    let d = texbox_read_dimen_expr(store, ctx, body, end)
+                    if d.error != 0 { return texbox_number_error_msg(d.error, true) }
+                    if vertical { s.vitems.push(TexBoxVItem { is_glue: true, ht: d.value }) }
+                    else { texbox_add_hitem(mut s, d.value, 0, 0, "") }
+                    i = d.next
+                } else {
+                    let (g, flex) = texbox_read_glue_expr(store, ctx, body, end)
+                    if g.error != 0 { return texbox_number_error_msg(g.error, true) }
+                    if cmd == "vskip" {
+                        if flex.plus_order > 0 || flex.minus_order > 0 { s.flags = s.flags | TEXBOX_FLAG_HAS_VFILL }
+                        s.vitems.push(TexBoxVItem { is_glue: true, ht: g.value })
+                    } else {
+                        if flex.plus_order > 0 || flex.minus_order > 0 { s.flags = s.flags | TEXBOX_FLAG_HAS_HFILL }
+                        texbox_add_hitem(mut s, g.value, 0, 0, "")
+                    }
+                    i = g.next
+                }
+                continue
+            }
+            if cmd == "vss" || cmd == "vfil" || cmd == "vfill" {
+                texbox_flush_text(mut s, ctx, vertical)
+                s.flags = s.flags | TEXBOX_FLAG_HAS_VFILL | TEXBOX_FLAG_HAS_BOX_OPS
+                s.vitems.push(TexBoxVItem { is_glue: true, ht: 0 })
+                i = end
+                continue
+            }
+            if cmd == "hss" || cmd == "hfil" || cmd == "hfill" {
+                texbox_flush_text(mut s, ctx, vertical)
+                s.flags = s.flags | TEXBOX_FLAG_HAS_HFILL | TEXBOX_FLAG_HAS_BOX_OPS
+                i = end
+                continue
+            }
+            if cmd == "vrule" || cmd == "hrule" {
+                texbox_flush_text(mut s, ctx, vertical)
+                let is_vrule = cmd == "vrule"
+                let (rw, rh, rd, next, err) = texbox_read_rule_spec(store, ctx, body, end, is_vrule, s.hsize)
+                if !err.is_empty() { return err }
+                s.flags = s.flags | TEXBOX_FLAG_HAS_BOX_OPS
+                if vertical {
+                    s.vitems.push(TexBoxVItem { wd: rw, ht: rh, dp: rd })
+                } else {
+                    texbox_add_hitem(mut s, rw, rh, rd, "")
+                }
+                i = next
+                continue
+            }
+            if cmd == "setbox" {
+                texbox_flush_text(mut s, ctx, vertical)
+                let (ok, idx, p, err) = texbox_read_reg(store, body, end, false)
+                if !ok { return err }
+                let rhs = tex_after_equals(store, body, p)
+                let ev = texbox_eval_spec(mut store, ctx, body, rhs, global, depth + 1)
+                if !ev.ok { return ev.error }
+                texbox_set(mut store, idx, ev.box, global)
+                s.flags = s.flags | TEXBOX_FLAG_HAS_BOX_OPS
+                i = ev.next
+                continue
+            }
+            // Literal escaped characters or spaces.
+            if cmd == " " || cmd == "," || cmd == ";" || cmd == "quad" || cmd == "qquad" {
+                let fid = texbox_font_id(s.font)
+                let fsz = s.font.size
+                let (sp_w, _, _) = texbox_measure_text_sp(ctx.fonts, " ", fid, fsz)
+                if cmd == "quad" { texbox_flush_text(mut s, ctx, vertical); texbox_add_hitem(mut s, sp_w * 3, 0, 0, " ") }
+                else if cmd == "qquad" { texbox_flush_text(mut s, ctx, vertical); texbox_add_hitem(mut s, sp_w * 6, 0, 0, "  ") }
+                else { s.text_buf.push(" ") }
+                i = end
+                continue
+            }
+            i = end
+            continue
+        }
+        // Blank line in vertical mode ends the current paragraph.
+        if vertical && (b == '\n' || b == '\r') {
+            let q = i + 1
+            if b == '\r' && q < body.len() && body.byte(q) == '\n' { q += 1 }
+            while q < body.len() && (body.byte(q) == ' ' || body.byte(q) == '\t') { q += 1 }
+            if q < body.len() && (body.byte(q) == '\n' || body.byte(q) == '\r') {
+                texbox_flush_text(mut s, ctx, vertical)
+                i = q + 1
+                continue
+            }
+            s.text_buf.push(" ")
+            i = q
+            continue
+        }
+        let step = texbox_step_len(body, i)
+        s.text_buf.push(body[i..i + step])
+        i += step
+    }
+    texbox_flush_text(mut s, ctx, vertical)
+    ""
+}
+
+priv fn texbox_build_body(
+    mut store: TexStore,
+    ctx: TexBoxContext,
+    mode: u64,
+    spec_kind: u64,
+    spec_val: i64,
+    body: str,
+    global: bool,
+    depth: u64,
+) -> TexBoxEval {
+    let vertical = mode == TEXBOX_VBOX || mode == TEXBOX_VTOP
+    let s = TexBoxScanState {
+        font: texbox_font_state_from_id(ctx.font_id, ctx.font_size),
+        hsize: ctx.hsize,
+    }
+    tex_group_open(mut store)
+    let err = texbox_scan_body(mut store, ctx, body, vertical, mut s, global, depth)
+    tex_group_close(mut store)
+    if !err.is_empty() { return texbox_eval_err(err, 0) }
+    if vertical {
+        let box = texbox_finalize_vlist(s, mode, spec_kind, spec_val, ctx)
+        return TexBoxEval { ok: true, box }
+    }
+    let flags = s.flags
+    let final_wd = s.line_wd
+    let target_h: i64 = 0
+    if spec_kind == 1 {
+        flags = flags | TEXBOX_FLAG_EXPLICIT_SIZE
+        target_h = spec_val
+        final_wd = spec_val
+    } else if spec_kind == 2 {
+        flags = flags | TEXBOX_FLAG_EXPLICIT_SIZE
+        target_h = s.line_wd + spec_val
+        final_wd = target_h
+    }
+    let box = TexBox {
+        mode: TEXBOX_HBOX,
+        wd: texbox_clamp_dim(final_wd),
+        ht: texbox_clamp_dim(s.max_ht),
+        dp: texbox_clamp_dim(s.max_dp),
+        hsize: s.hsize,
+        target_h,
+        font_id: texbox_font_id(s.font),
+        font_size: s.font.size,
+        flags,
+        content: s.out_buf.clone(),
+    }
+    TexBoxEval { ok: true, box }
+}
+
+priv fn texbox_eval_spec_at(
+    mut store: TexStore,
+    ctx: TexBoxContext,
+    cmd: str,
+    src: str,
+    after: u64,
+    global: bool,
+    depth: u64,
+) -> TexBoxEval {
+    if depth > TEXBOX_MAX_NESTING { return texbox_eval_err("TeX capacity exceeded (box nesting)", after) }
+    if cmd == "null" {
+        return TexBoxEval {
+            ok: true, next: after,
+            box: TexBox { mode: TEXBOX_HBOX, font_id: ctx.font_id, font_size: ctx.font_size },
+        }
+    }
+    if cmd == "box" || cmd == "copy" {
+        let (ok, idx, next, err) = texbox_read_reg(store, src, after, false)
+        if !ok { return texbox_eval_err(err, after) }
+        let b = if cmd == "box" { texbox_take(mut store, idx, global) } else { texbox_get(store, idx) }
+        return TexBoxEval { ok: true, next, box: b }
+    }
+    if cmd == "hbox" || cmd == "vbox" || cmd == "vtop" {
+        let mode = if cmd == "hbox" { TEXBOX_HBOX } else if cmd == "vbox" { TEXBOX_VBOX } else { TEXBOX_VTOP }
+        let (spec_kind, spec_val, body_pos, err) = texbox_read_spec_size(store, ctx, src, after)
+        if !err.is_empty() { return texbox_eval_err(err, after) }
+        let (ok, body, next) = texbox_read_group(store, src, body_pos)
+        if !ok { return texbox_eval_err("Missing { inserted.", after) }
+        let ev = texbox_build_body(mut store, ctx, mode, spec_kind, spec_val, body, global, depth)
+        ev.next = next
+        return ev
+    }
+    texbox_eval_err("A <box> was supposed to be here.", after)
+}
+
+priv fn texbox_eval_spec(
+    mut store: TexStore,
+    ctx: TexBoxContext,
+    src: str,
+    start: u64,
+    global: bool,
+    depth: u64,
+) -> TexBoxEval {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || tex_category(store, src.byte(p).to_u64()) != 0 {
+        return texbox_eval_err("A <box> was supposed to be here.", p)
+    }
+    let end = tex_command_end(store, src, p)
+    let cmd = src[p + 1..end]
+    texbox_eval_spec_at(mut store, ctx, cmd, src, end, global, depth)
+}
+
+// ---------- Shipout register lifecycle ----------
+
+pub fn texbox_read_shipout_counter(shipout: TexShipoutState, next: u64) -> TexNumber {
+    TexNumber { value: shipout.count.to_i64(), next }
+}
+
+pub fn texbox_begin_shipout(mut store: TexStore, mut state: TexShipoutState, page_box: TexBox) {
+    state.discarded = false
+    texbox_set(mut store, TEXBOX_REG_SHIPOUT, page_box, true)
+}
+
+pub fn texbox_finalize_shipout(mut store: TexStore, mut state: TexShipoutState, debug_shipouts: bool) -> TexBoxStep {
+    if state.discarded {
+        state.discarded = false
+        texbox_void(mut store, TEXBOX_REG_SHIPOUT, true)
+        return TexBoxStep {
+            handled: true,
+            log: "LaTeX Info: Completed page discarded.",
+            shipout_kind: TEXBOX_SHIPOUT_DISCARD,
+        }
+    }
+    if texbox_is_void(store, TEXBOX_REG_SHIPOUT) {
+        let warn = "LaTeX Warning: Ignoring void shipout box.\n               The shipout box was voided by hook code."
+        state.warnings.push(warn.clone())
+        return TexBoxStep {
+            handled: true,
+            warning: warn,
+            echo: true,
+            shipout_kind: TEXBOX_SHIPOUT_VOID_HOOK,
+        }
+    }
+    let box = texbox_take(mut store, TEXBOX_REG_SHIPOUT, true)
+    state.count += 1
+    let log = if debug_shipouts { "Absolute page = ${state.count}" } else { "" }
+    state.events.push(TexShipoutEvent {
+        kind: TEXBOX_SHIPOUT_PAGE,
+        abspage: state.count,
+        box: TexBox {
+            mode: box.mode, wd: box.wd, ht: box.ht, dp: box.dp,
+            hsize: box.hsize, target_h: box.target_h, shift_x: box.shift_x, shift_y: box.shift_y,
+            font_id: box.font_id, font_size: box.font_size, flags: box.flags, content: box.content.clone(),
+        },
+        log: log.clone(),
+    })
+    TexBoxStep {
+        handled: true,
+        log,
+        has_box: true,
+        box,
+        shipout_kind: TEXBOX_SHIPOUT_PAGE,
+        abspage: state.count,
+    }
+}
+
+pub fn texbox_raw_shipout(mut state: TexShipoutState, box: TexBox, debug_shipouts: bool) -> TexBoxStep {
+    if box.mode == TEXBOX_VOID {
+        let warn = "LaTeX Warning: Ignoring void shipout box."
+        state.warnings.push(warn.clone())
+        return TexBoxStep {
+            handled: true,
+            warning: warn,
+            echo: true,
+            shipout_kind: TEXBOX_SHIPOUT_VOID_RAW,
+        }
+    }
+    state.count += 1
+    let log = if debug_shipouts { "Doing raw shipout ..." } else { "" }
+    state.events.push(TexShipoutEvent {
+        kind: TEXBOX_SHIPOUT_RAW,
+        abspage: state.count,
+        box: TexBox {
+            mode: box.mode, wd: box.wd, ht: box.ht, dp: box.dp,
+            hsize: box.hsize, target_h: box.target_h, shift_x: box.shift_x, shift_y: box.shift_y,
+            font_id: box.font_id, font_size: box.font_size, flags: box.flags, content: box.content.clone(),
+        },
+        log: log.clone(),
+    })
+    TexBoxStep {
+        handled: true,
+        log,
+        has_box: true,
+        box: box.clone(),
+        shipout_kind: TEXBOX_SHIPOUT_RAW,
+        abspage: state.count,
+    }
+}
+
+// ---------- Expandable \ifvoid hook ----------
+
+// Public hook for tex_decide in primitives.blood.
+// Returns (is_void, next, error).
+pub fn texbox_is_void_cmd(store: TexStore, src: str, pos: u64) -> (bool, u64, str) {
+    let (ok, idx, next, err) = texbox_read_reg(store, src, pos, false)
+    if !ok { return (false, pos, err) }
+    (texbox_is_void(store, idx), next, "")
+}
+
+// ---------- Staged dispatch API ----------
+
+priv fn texbox_plan_box_spec(store: TexStore, cmd: str, src: str, after: u64) -> TexBoxPlan {
+    if cmd != "hbox" && cmd != "vbox" && cmd != "vtop" {
+        return TexBoxPlan { handled: true, next: after }
+    }
+    let p = tex_skip(store, src, after)
+    if texbox_keyword_word(store, src, p, "to") || texbox_keyword_word(store, src, p, "spread") {
+        let dummy = TexBoxContext {}
+        let (_, _, next, err) = texbox_read_spec_size(store, dummy, src, p)
+        if !err.is_empty() { return TexBoxPlan { handled: true, error: err } }
+        p = next
+    }
+    let (ok, body, next) = texbox_read_group(store, src, p)
+    if !ok { return TexBoxPlan { handled: true, error: "Missing { inserted." } }
+    TexBoxPlan { handled: true, needs_expand: !body.is_empty(), body, next }
+}
+
+pub fn texbox_plan(store: TexStore, cmd: str, src: str, after: u64) -> TexBoxPlan {
+    if !texbox_is_command(cmd) { return TexBoxPlan {} }
+    if cmd == "hbox" || cmd == "vbox" || cmd == "vtop" {
+        return texbox_plan_box_spec(store, cmd, src, after)
+    }
+    if cmd == "setbox" {
+        let (ok, _, p, err) = texbox_read_reg(store, src, after, false)
+        if !ok { return TexBoxPlan { handled: true, error: err } }
+        let rhs = tex_after_equals(store, src, p)
+        if rhs >= src.len() || tex_category(store, src.byte(rhs).to_u64()) != 0 {
+            return TexBoxPlan { handled: true, error: "A <box> was supposed to be here." }
+        }
+        let end = tex_command_end(store, src, rhs)
+        return texbox_plan_box_spec(store, src[rhs + 1..end], src, end)
+    }
+    if cmd == "RawShipout" {
+        let p = tex_skip(store, src, after)
+        if p >= src.len() || tex_category(store, src.byte(p).to_u64()) != 0 {
+            return TexBoxPlan { handled: true, error: "A <box> was supposed to be here." }
+        }
+        let end = tex_command_end(store, src, p)
+        return texbox_plan_box_spec(store, src[p + 1..end], src, end)
+    }
+    if cmd == "savebox" || cmd == "sbox" {
+        let (ok, _, p, err) = texbox_read_reg(store, src, after, true)
+        if !ok { return TexBoxPlan { handled: true, error: err } }
+        if cmd == "savebox" {
+            let (_, _, p1) = cli_read_opt_bracket(src, p)
+            let (_, _, p2) = cli_read_opt_bracket(src, p1)
+            p = p2
+        }
+        let (ok_b, body, next) = texbox_read_group(store, src, p)
+        if !ok_b { return TexBoxPlan { handled: true, error: "Missing { inserted." } }
+        return TexBoxPlan { handled: true, needs_expand: !body.is_empty(), body, next }
+    }
+    TexBoxPlan { handled: true, next: after }
+}
+
+pub fn texbox_dispatch(
+    mut store: TexStore,
+    mut shipout: TexShipoutState,
+    ctx: TexBoxContext,
+    cmd: str,
+    src: str,
+    after: u64,
+    global: bool,
+    debug_shipouts: bool,
+) -> TexBoxStep {
+    texbox_dispatch_inner(mut store, mut shipout, ctx, cmd, src, after, "", false, global, debug_shipouts)
+}
+
+pub fn texbox_dispatch_expanded(
+    mut store: TexStore,
+    mut shipout: TexShipoutState,
+    ctx: TexBoxContext,
+    cmd: str,
+    src: str,
+    after: u64,
+    expanded_body: str,
+    global: bool,
+    debug_shipouts: bool,
+) -> TexBoxStep {
+    texbox_dispatch_inner(mut store, mut shipout, ctx, cmd, src, after, expanded_body, true, global, debug_shipouts)
+}
+
+priv fn texbox_dispatch_inner(
+    mut store: TexStore,
+    mut shipout: TexShipoutState,
+    ctx: TexBoxContext,
+    cmd: str,
+    src: str,
+    after: u64,
+    expanded_body: str,
+    has_expanded: bool,
+    global: bool,
+    debug_shipouts: bool,
+) -> TexBoxStep {
+    if !texbox_is_command(cmd) { return TexBoxStep {} }
+
+    if cmd == "newbox" || cmd == "newsavebox" {
+        let p = tex_skip(store, src, after)
+        let braced = cmd == "newsavebox" && p < src.len() && tex_category(store, src.byte(p).to_u64()) == 1
+        let target_src = src.clone()
+        let target_pos = p
+        let next = p
+        if braced {
+            let (ok, inner, end) = texbox_read_group(store, src, p)
+            if !ok { return texbox_err("Runaway argument?") }
+            target_src = inner
+            target_pos = 0
+            next = end
+        }
+        let q = tex_skip(store, target_src, target_pos)
+        if q >= target_src.len() || tex_category(store, target_src.byte(q).to_u64()) != 0 {
+            return texbox_err("Missing control sequence inserted.")
+        }
+        let cs_end = tex_command_end(store, target_src, q)
+        let name = target_src[q + 1..cs_end].clone()
+        let idx = texbox_alloc(mut store, name)
+        if idx < 0 { return texbox_err("No room for a new \\box.") }
+        if !braced { next = cs_end }
+        return TexBoxStep { handled: true, next, log: "\\$name=\\box$idx", echo: false }
+    }
+
+    if cmd == "setbox" {
+        let (ok, idx, p, err) = texbox_read_reg(store, src, after, false)
+        if !ok { return texbox_err(err) }
+        let rhs = tex_after_equals(store, src, p)
+        if has_expanded {
+            if rhs >= src.len() || tex_category(store, src.byte(rhs).to_u64()) != 0 {
+                return texbox_err("A <box> was supposed to be here.")
+            }
+            let spec_end = tex_command_end(store, src, rhs)
+            let spec_cmd = src[rhs + 1..spec_end]
+            if spec_cmd == "hbox" || spec_cmd == "vbox" || spec_cmd == "vtop" {
+                let mode = if spec_cmd == "hbox" { TEXBOX_HBOX } else if spec_cmd == "vbox" { TEXBOX_VBOX } else { TEXBOX_VTOP }
+                let (sk, sv, bpos, serr) = texbox_read_spec_size(store, ctx, src, spec_end)
+                if !serr.is_empty() { return texbox_err(serr) }
+                let (bok, _, next) = texbox_read_group(store, src, bpos)
+                if !bok { return texbox_err("Missing { inserted.") }
+                let ev = texbox_build_body(mut store, ctx, mode, sk, sv, expanded_body, global, 0)
+                if !ev.ok { return texbox_err(ev.error) }
+                texbox_set(mut store, idx, ev.box, global)
+                return TexBoxStep { handled: true, next, has_box: true, box: ev.box }
+            }
+        }
+        let ev = texbox_eval_spec(mut store, ctx, src, rhs, global, 0)
+        if !ev.ok { return texbox_err(ev.error) }
+        texbox_set(mut store, idx, ev.box, global)
+        return TexBoxStep { handled: true, next: ev.next, has_box: true, box: ev.box }
+    }
+
+    if cmd == "savebox" || cmd == "sbox" {
+        let (ok, idx, p, err) = texbox_read_reg(store, src, after, true)
+        if !ok { return texbox_err(err) }
+        let spec_kind: u64 = 0
+        let spec_val: i64 = 0
+        if cmd == "savebox" {
+            let (has_w, w_raw, p1) = cli_read_opt_bracket(src, p)
+            if has_w && !cli_trim_reference(w_raw).is_empty() {
+                let d = texbox_read_dimen_expr(store, ctx, w_raw, 0)
+                if d.error != 0 { return texbox_err(texbox_number_error_msg(d.error, true)) }
+                spec_kind = 1
+                spec_val = d.value
+            }
+            let (_, _, p2) = cli_read_opt_bracket(src, p1)
+            p = p2
+        }
+        let (bok, raw_body, next) = texbox_read_group(store, src, p)
+        if !bok { return texbox_err("Missing { inserted.") }
+        let body = if has_expanded { expanded_body } else { raw_body }
+        let ev = texbox_build_body(mut store, ctx, TEXBOX_HBOX, spec_kind, spec_val, body, global, 0)
+        if !ev.ok { return texbox_err(ev.error) }
+        texbox_set(mut store, idx, ev.box, global)
+        return TexBoxStep { handled: true, next, has_box: true, box: ev.box }
+    }
+
+    if cmd == "box" || cmd == "copy" || cmd == "usebox" {
+        let allow_braced = cmd == "usebox"
+        let (ok, idx, next, err) = texbox_read_reg(store, src, after, allow_braced)
+        if !ok { return texbox_err(err) }
+        let b = if cmd == "box" { texbox_take(mut store, idx, global) } else { texbox_get(store, idx) }
+        let text = if b.mode == TEXBOX_VOID { "" } else { b.content.clone() }
+        return TexBoxStep { handled: true, next, text, has_box: true, box: b }
+    }
+
+    if cmd == "unhbox" || cmd == "unvbox" {
+        let want_v = cmd == "unvbox"
+        let (ok, idx, next, err) = texbox_read_reg(store, src, after, false)
+        if !ok { return texbox_err(err) }
+        let b = texbox_get(store, idx)
+        if b.mode == TEXBOX_VOID {
+            return TexBoxStep { handled: true, next, has_box: true, box: b }
+        }
+        if want_v && b.mode == TEXBOX_HBOX {
+            return texbox_err("Incompatible list can't be unboxed.")
+        }
+        if !want_v && (b.mode == TEXBOX_VBOX || b.mode == TEXBOX_VTOP) {
+            return texbox_err("Incompatible list can't be unboxed.")
+        }
+        let _ = texbox_take(mut store, idx, global)
+        return TexBoxStep { handled: true, next, text: b.content.clone(), has_box: true, box: b }
+    }
+
+    if cmd == "wd" || cmd == "ht" || cmd == "dp" {
+        let which = texbox_dim_kind(cmd)
+        let (ok, idx, p, err) = texbox_read_reg(store, src, after, false)
+        if !ok { return texbox_err(err) }
+        let q = tex_skip(store, src, p)
+        if q < src.len() && src.byte(q) == '=' {
+            let d = texbox_read_dimen_expr(store, ctx, src, q + 1)
+            if d.error != 0 { return texbox_err(texbox_number_error_msg(d.error, true)) }
+            texbox_set_dimen(mut store, idx, which, d.value, global)
+            return TexBoxStep { handled: true, next: d.next }
+        }
+        return TexBoxStep { handled: true, next: p, text: tex_format_dimen(texbox_dimen(store, idx, which)) }
+    }
+
+    if cmd == "ReadonlyShipoutCounter" {
+        return TexBoxStep { handled: true, next: after, text: tex_format_counter_val(shipout.count.to_i64(), "arabic") }
+    }
+
+    if cmd == "DiscardShipoutBox" {
+        shipout.discarded = true
+        texbox_void(mut store, TEXBOX_REG_SHIPOUT, true)
+        return TexBoxStep {
+            handled: true,
+            next: after,
+            shipout_kind: TEXBOX_SHIPOUT_DISCARD,
+        }
+    }
+
+    if cmd == "RawShipout" {
+        let p = tex_skip(store, src, after)
+        if has_expanded && p < src.len() && tex_category(store, src.byte(p).to_u64()) == 0 {
+            let spec_end = tex_command_end(store, src, p)
+            let spec_cmd = src[p + 1..spec_end]
+            if spec_cmd == "hbox" || spec_cmd == "vbox" || spec_cmd == "vtop" {
+                let mode = if spec_cmd == "hbox" { TEXBOX_HBOX } else if spec_cmd == "vbox" { TEXBOX_VBOX } else { TEXBOX_VTOP }
+                let (sk, sv, bpos, serr) = texbox_read_spec_size(store, ctx, src, spec_end)
+                if !serr.is_empty() { return texbox_err(serr) }
+                let (bok, _, next) = texbox_read_group(store, src, bpos)
+                if !bok { return texbox_err("Missing { inserted.") }
+                let ev = texbox_build_body(mut store, ctx, mode, sk, sv, expanded_body, global, 0)
+                if !ev.ok { return texbox_err(ev.error) }
+                let res = texbox_raw_shipout(mut shipout, ev.box, debug_shipouts)
+                res.next = next
+                return res
+            }
+        }
+        let ev = texbox_eval_spec(mut store, ctx, src, p, global, 0)
+        if !ev.ok { return texbox_err(ev.error) }
+        let res = texbox_raw_shipout(mut shipout, ev.box, debug_shipouts)
+        res.next = ev.next
+        return res
+    }
+
+    if cmd == "hbox" || cmd == "vbox" || cmd == "vtop" {
+        let mode = if cmd == "hbox" { TEXBOX_HBOX } else if cmd == "vbox" { TEXBOX_VBOX } else { TEXBOX_VTOP }
+        let (sk, sv, bpos, serr) = texbox_read_spec_size(store, ctx, src, after)
+        if !serr.is_empty() { return texbox_err(serr) }
+        let (bok, raw_body, next) = texbox_read_group(store, src, bpos)
+        if !bok { return texbox_err("Missing { inserted.") }
+        let body = if has_expanded { expanded_body } else { raw_body }
+        let ev = texbox_build_body(mut store, ctx, mode, sk, sv, body, global, 0)
+        if !ev.ok { return texbox_err(ev.error) }
+        // Preserve plain \hbox{...} verbatim so existing text-box layout is unbroken.
+        let special_flags = TEXBOX_FLAG_EXPLICIT_SIZE | TEXBOX_FLAG_HAS_BOX_OPS | TEXBOX_FLAG_HAS_HFILL | TEXBOX_FLAG_HAS_VFILL
+        let plain = cmd == "hbox" && (ev.box.flags & special_flags) == 0
+        let text = if plain { "\\hbox{$body}" } else { ev.box.content.clone() }
+        return TexBoxStep { handled: true, next, text, has_box: true, box: ev.box }
+    }
+
+    TexBoxStep {}
+}
+
+// ---------- Focused unit tests ----------
+
+test "newbox, setbox, copy, box, and grouping share live TexStore state" {
+    let store = TexStore {}
+    let shipout = TexShipoutState {}
+    let ctx = TexBoxContext {}
+
+    let alloc = texbox_dispatch(mut store, mut shipout, ctx, "newbox", "\\newbox\\mybox", 7, false, false)
+    assert alloc.error.is_empty() && alloc.log == "\\mybox=\\box10"
+    let (v0, _, e0) = texbox_is_void_cmd(store, "\\mybox", 0)
+    assert e0.is_empty() && v0
+
+    let set1 = texbox_dispatch(mut store, mut shipout, ctx, "setbox", "\\setbox\\mybox=\\hbox{outer}", 7, false, false)
+    assert set1.error.is_empty() && !texbox_is_void(store, 10)
+    let (expected_w, expected_h, expected_d) = texbox_measure_text_sp(ctx.fonts, "outer", FONT_BODY, 10)
+    assert texbox_dimen(store, 10, TEXBOX_DIM_WD) == expected_w
+    assert texbox_dimen(store, 10, TEXBOX_DIM_HT) == expected_h
+    assert texbox_dimen(store, 10, TEXBOX_DIM_DP) == expected_d
+
+    // \copy preserves the register.
+    let cp = texbox_dispatch(mut store, mut shipout, ctx, "copy", "\\copy\\mybox", 5, false, false)
+    assert cp.error.is_empty() && cp.text == "outer" && !texbox_is_void(store, 10)
+
+    // Local override and local \box voiding are restored on group close.
+    tex_group_open(mut store)
+    let set2 = texbox_dispatch(mut store, mut shipout, ctx, "setbox", "\\setbox\\mybox\\hbox{inner}", 7, false, false)
+    assert set2.error.is_empty()
+    let (inner_w, _, _) = texbox_measure_text_sp(ctx.fonts, "inner", FONT_BODY, 10)
+    assert texbox_dimen(store, 10, TEXBOX_DIM_WD) == inner_w
+    let taken = texbox_dispatch(mut store, mut shipout, ctx, "box", "\\box\\mybox", 4, false, false)
+    assert taken.error.is_empty() && taken.text == "inner" && texbox_is_void(store, 10)
+    tex_group_close(mut store)
+
+    assert !texbox_is_void(store, 10)
+    assert texbox_dimen(store, 10, TEXBOX_DIM_WD) == expected_w
+
+    // \global\setbox survives group close.
+    tex_group_open(mut store)
+    let set3 = texbox_dispatch(mut store, mut shipout, ctx, "setbox", "\\setbox\\mybox=\\hbox{g}", 7, true, false)
+    assert set3.error.is_empty()
+    tex_group_close(mut store)
+    let (gw, _, gd) = texbox_measure_text_sp(ctx.fonts, "g", FONT_BODY, 10)
+    assert texbox_dimen(store, 10, TEXBOX_DIM_WD) == gw && gd > 0
+}
+
+test "unhbox and unvbox enforce list compatibility and void registers" {
+    let store = TexStore {}
+    let shipout = TexShipoutState {}
+    let ctx = TexBoxContext {}
+
+    let _ = texbox_dispatch(mut store, mut shipout, ctx, "setbox", "\\setbox0=\\hbox{hi}", 7, false, false)
+    let _ = texbox_dispatch(mut store, mut shipout, ctx, "setbox", "\\setbox1=\\vbox{line}", 7, false, false)
+
+    let bad_v = texbox_dispatch(mut store, mut shipout, ctx, "unvbox", "\\unvbox0", 7, false, false)
+    assert !bad_v.error.is_empty() && !texbox_is_void(store, 0)
+
+    let bad_h = texbox_dispatch(mut store, mut shipout, ctx, "unhbox", "\\unhbox1", 7, false, false)
+    assert !bad_h.error.is_empty() && !texbox_is_void(store, 1)
+
+    let ok_h = texbox_dispatch(mut store, mut shipout, ctx, "unhbox", "\\unhbox0", 7, false, false)
+    assert ok_h.error.is_empty() && ok_h.text == "hi" && texbox_is_void(store, 0)
+
+    let ok_v = texbox_dispatch(mut store, mut shipout, ctx, "unvbox", "\\unvbox1", 7, false, false)
+    assert ok_v.error.is_empty() && ok_v.text == "line" && texbox_is_void(store, 1)
+
+    // Unboxing a void register is a no-op.
+    let noop = texbox_dispatch(mut store, mut shipout, ctx, "unhbox", "\\unhbox0", 7, false, false)
+    assert noop.error.is_empty() && noop.text.is_empty()
+}
+
+test "wd, ht, dp queries and assignments respect void rules and font metrics" {
+    let store = TexStore {}
+    let shipout = TexShipoutState {}
+    let ctx = TexBoxContext {}
+
+    let _ = texbox_dispatch(mut store, mut shipout, ctx, "setbox", "\\setbox2=\\hbox{Z}", 7, false, false)
+    let (zw, zh, zd) = texbox_measure_text_sp(ctx.fonts, "Z", FONT_BODY, 10)
+    assert zw > 0 && zh > 0 && zd == 0
+    assert texbox_read_dimen(store, "\\wd2", 0).value == zw
+    assert texbox_read_dimen(store, "\\ht2", 0).value == zh
+    assert texbox_read_dimen(store, "\\dp2", 0).value == 0
+
+    let ov = texbox_dispatch(mut store, mut shipout, ctx, "wd", "\\wd2=20pt", 3, false, false)
+    assert ov.error.is_empty() && texbox_dimen(store, 2, TEXBOX_DIM_WD) == 20 * 65536
+
+    // Void boxes ignore \wd/\ht/\dp assignments.
+    let _ = texbox_dispatch(mut store, mut shipout, ctx, "wd", "\\wd9=10pt", 3, false, false)
+    assert texbox_is_void(store, 9) && texbox_dimen(store, 9, TEXBOX_DIM_WD) == 0
+
+    // Real \Huge sizing changes measured height and width.
+    let _ = texbox_dispatch(mut store, mut shipout, ctx, "setbox", "\\setbox3=\\hbox{\\Huge Z}", 7, false, false)
+    let (hw, hh, _) = texbox_measure_text_sp(ctx.fonts, "Z", FONT_BODY, 25)
+    assert texbox_dimen(store, 3, TEXBOX_DIM_WD) == hw
+    assert texbox_dimen(store, 3, TEXBOX_DIM_HT) == hh
+    assert hh > zh
+}
+
+test "shipout register lifecycle matches shipout2-008, 009, and 012 semantics" {
+    let store = TexStore {}
+    let shipout = TexShipoutState {}
+    let ctx = TexBoxContext {}
+
+    let _ = texbox_dispatch(mut store, mut shipout, ctx, "newbox", "\\newbox\\testbox", 7, false, true)
+    assert texbox_read_shipout_counter(shipout, 0).value == 0
+
+    // Void \RawShipout emits warning and leaves counter unchanged (shipout2-012).
+    let r1 = texbox_dispatch(mut store, mut shipout, ctx, "RawShipout", "\\RawShipout\\box\\testbox", 11, false, true)
+    assert r1.error.is_empty() && r1.shipout_kind == TEXBOX_SHIPOUT_VOID_RAW
+    assert r1.warning == "LaTeX Warning: Ignoring void shipout box."
+    assert shipout.count == 0
+
+    // \savebox populates \testbox; \RawShipout\box ships it, increments counter, and voids it.
+    let sv = texbox_dispatch(mut store, mut shipout, ctx, "savebox", "\\savebox\\testbox{Z}", 8, false, true)
+    assert sv.error.is_empty() && !texbox_is_void(store, 10)
+    let r2 = texbox_dispatch(mut store, mut shipout, ctx, "RawShipout", "\\RawShipout\\box\\testbox", 11, false, true)
+    assert r2.error.is_empty() && r2.shipout_kind == TEXBOX_SHIPOUT_RAW
+    assert r2.log == "Doing raw shipout ..." && r2.abspage == 1 && shipout.count == 1
+    assert texbox_is_void(store, 10)
+
+    // Hook voiding \ShipoutBox via \setbox\ShipoutBox\box\testbox warns and skips page.
+    let page_box = TexBox { mode: TEXBOX_VBOX, wd: ctx.paperwidth, ht: ctx.paperheight, content: "X4" }
+    texbox_begin_shipout(mut store, mut shipout, page_box)
+    assert !texbox_is_void(store, TEXBOX_REG_SHIPOUT)
+    let hook = texbox_dispatch(mut store, mut shipout, ctx, "setbox", "\\setbox\\ShipoutBox\\box\\testbox", 7, false, true)
+    assert hook.error.is_empty() && texbox_is_void(store, TEXBOX_REG_SHIPOUT)
+    let f1 = texbox_finalize_shipout(mut store, mut shipout, true)
+    assert f1.shipout_kind == TEXBOX_SHIPOUT_VOID_HOOK && shipout.count == 1
+    assert f1.warning.contains("voided by hook code")
+
+    // \DiscardShipoutBox discards without warning and without incrementing counter.
+    let page_box2 = TexBox { mode: TEXBOX_VBOX, wd: ctx.paperwidth, ht: ctx.paperheight, content: "X6" }
+    texbox_begin_shipout(mut store, mut shipout, page_box2)
+    let d1 = texbox_dispatch(mut store, mut shipout, ctx, "DiscardShipoutBox", "\\DiscardShipoutBox", 18, false, true)
+    assert d1.error.is_empty() && d1.shipout_kind == TEXBOX_SHIPOUT_DISCARD && shipout.discarded
+    let f2 = texbox_finalize_shipout(mut store, mut shipout, true)
+    assert f2.shipout_kind == TEXBOX_SHIPOUT_DISCARD && f2.log == "LaTeX Info: Completed page discarded."
+    assert shipout.count == 1
+
+    // Nested \RawShipout\vbox to\paperheight{...\moveleft -1in \box\chapteropeningbox \vss} (shipout2-008/009).
+    let _ = texbox_dispatch(mut store, mut shipout, ctx, "newbox", "\\newbox\\chapteropeningbox", 7, false, true)
+    let _ = texbox_dispatch(mut store, mut shipout, ctx, "setbox", "\\setbox\\chapteropeningbox\\vbox{\\hsize\\textwidth FOO1}", 7, false, true)
+    assert !texbox_is_void(store, 11)
+    let r3 = texbox_dispatch(mut store, mut shipout, ctx, "RawShipout", "\\RawShipout\\vbox to\\paperheight{\\vskip -1in \\vss \\moveleft -1in \\box\\chapteropeningbox \\vss}", 11, false, true)
+    assert r3.error.is_empty() && r3.shipout_kind == TEXBOX_SHIPOUT_RAW
+    assert r3.box.ht == ctx.paperheight && r3.box.content.contains("FOO1")
+    assert texbox_is_void(store, 11) && shipout.count == 2
+
+    // Plain \hbox{Hello} is preserved verbatim to avoid breaking existing text-box layout.
+    let plain = texbox_dispatch(mut store, mut shipout, ctx, "hbox", "\\hbox{Hello}", 5, false, false)
+    assert plain.error.is_empty() && plain.text == "\\hbox{Hello}" && plain.box.wd > 0
+}

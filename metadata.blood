@@ -1,0 +1,1147 @@
+namespace bloodtex
+
+// Upstream LaTeX2e \DocumentMetadata and \SetKeys[document/metadata] support
+// modeled on ltmeta.dtx, documentmetadata-support.dtx, pdfmanagement-init.sty,
+// and pdfmanagement.ltx.
+//
+// Real BloodTex capabilities:
+//   - Recording document properties (\GetDocumentProperty equivalents)
+//   - Setting PDF Catalog /Lang (via `lang` or `language=[pdf-lang]{doc-lang}`)
+//   - Selecting PDF header version via `pdfversion` (for content-compatible
+//     1.4-1.7 output; 2.0 and <1.4 emit explicit capability warnings)
+//   - Uncompress flag tracking (BloodTex content streams are already
+//     uncompressed; embedded PNG/JPEG image streams stay compressed)
+//   - Validating known PDF standards and min/max PDF version conflicts
+//
+// Unsupported capabilities (never falsely claimed as implemented):
+//   - PDF/A, PDF/X, and PDF/UA compliance, validation, XMP packets, WTPDF
+//     declarations, ICC /OutputIntent embedding, and /Info omission for A-4*
+//   - Tagged PDF generation (`tagging=on|draft`, `tagging-setup`, `testphase`,
+//     `check-tagging-status`, `/StructTreeRoot`, `/MarkInfo`, marked content)
+//   - External backend switching (`dvipdfmx`, `dvips`, `dvisvgm`, `xetex`, etc.)
+//   - Automatic babel/polyglossia language or hyphenation switching
+
+pub struct TexDocumentProperty {
+    pub key: str,
+    pub value: str,
+}
+
+priv struct TexPdfStandardSpec {
+    found: bool = false,
+    family: str = "",
+    canonical: str = "",
+    label: str = "",
+    min_major: u64 = 0,
+    min_minor: u64 = 0,
+    max_major: u64 = 0,
+    max_minor: u64 = 0,
+    requires_tagged: bool = false,
+    requires_unicode: bool = false,
+    requires_no_info: bool = false,
+    requires_output_intent: bool = false,
+    requires_embedded_files: bool = false,
+}
+
+pub struct TexDocumentMetadata {
+    pub active: bool = false,
+    pub document_metadata_called: bool = false,
+    pub documentclass_seen: bool = false,
+    pub backend: str = "",
+    pub pdf_version: str = "",
+    pub pdf_version_major: u64 = 0,
+    pub pdf_version_minor: u64 = 0,
+    pub has_pdf_version: bool = false,
+    pub pdf_version_explicit: bool = false,
+    pub uncompress: bool = false,
+    pub lang: str = "",
+    pub has_lang: bool = false,
+    pub language: str = "",
+    pub other_languages_raw: str = "",
+    pub other_languages: Vec<str> = [],
+    pub pdf_standards: Vec<str> = [],
+    pub pdf_standard_a: str = "",
+    pub pdf_standard_x: str = "",
+    pub pdf_standard_ua: str = "",
+    pub xmp: bool = true,
+    pub xmp_explicit: bool = false,
+    pub xmp_wtpdf_reuse: bool = false,
+    pub xmp_wtpdf_accessibility: bool = false,
+    pub xmp_export: bool = false,
+    pub xmp_export_name: str = "",
+    pub colorprofiles: str = "",
+    pub tagging_mode: str = "off",
+    pub tagging_requested: bool = false,
+    pub tagging_active: bool = false,
+    pub tagging_setup_enables: bool = true,
+    pub tagging_setup: str = "",
+    pub check_tagging_status: str = "off",
+    pub testphase_modules: Vec<str> = [],
+    pub debug_para: bool = false,
+    pub debug_log: str = "",
+    pub debug_tagpdf: bool = false,
+    pub debug_pdfmanagement: bool = true,
+    pub debug_firstaidoff: str = "",
+    pub debug_bbox: bool = false,
+    pub properties: Vec<TexDocumentProperty> = [],
+    pub warnings: Vec<str> = [],
+    pub errors: Vec<str> = [],
+}
+
+priv fn meta_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn meta_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn meta_is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn meta_push_unique(mut list: Vec<str>, item: str) {
+    if item.is_empty() { return }
+    for i in 0..list.len() {
+        if list[i] == item { return }
+    }
+    list.push(item.clone())
+}
+
+priv fn meta_warn(mut state: TexDocumentMetadata, msg: str) {
+    meta_push_unique(mut state.warnings, msg)
+}
+
+priv fn meta_record_error(mut state: TexDocumentMetadata, msg: str) -> str {
+    meta_push_unique(mut state.errors, msg.clone())
+    msg.clone()
+}
+
+priv fn meta_strip_comments(raw: str) -> str {
+    if !raw.contains("%") { return raw.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < raw.len() {
+            out.push_byte(b)
+            out.push_byte(raw.byte(i + 1))
+            i += 2
+            continue
+        }
+        if b == '%' {
+            while i < raw.len() && raw.byte(i) != '\n' && raw.byte(i) != '\r' {
+                i += 1
+            }
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn meta_strip_outer_braces(raw: str) -> str {
+    let s = cli_trim_reference(raw)
+    if s.len() >= 2 && s.byte(0) == '{' && s.byte(s.len() - 1) == '}' {
+        let depth: u64 = 0
+        let wraps_all = true
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if b == '{' {
+                depth += 1
+            } else if b == '}' {
+                if depth == 0 { wraps_all = false; break }
+                depth -= 1
+                if depth == 0 && i + 1 < s.len() {
+                    wraps_all = false
+                    break
+                }
+            }
+        }
+        if wraps_all && depth == 0 {
+            return cli_trim_reference(s[1..s.len() - 1])
+        }
+    }
+    s
+}
+
+priv fn meta_split_list(raw: str) -> Vec<str> {
+    let items: Vec<str> = []
+    let n = raw.len()
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || (depth == 0 && raw.byte(i) == ',') {
+            let item = cli_trim_reference(raw[start..i])
+            if !item.is_empty() {
+                items.push(item)
+            }
+            start = i + 1
+        } else {
+            let b = raw.byte(i)
+            if b == '{' { depth += 1 }
+            else if b == '}' && depth > 0 { depth -= 1 }
+        }
+        i += 1
+    }
+    items
+}
+
+priv fn meta_parse_uint(s: str) -> (bool, u64) {
+    if s.is_empty() || s.len() > 4 { return (false, 0) }
+    let value: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !meta_is_ascii_digit(b) { return (false, 0) }
+        value = value * 10 + (b.to_u64() - 48)
+    }
+    (true, value)
+}
+
+priv fn meta_version_cmp(a_maj: u64, a_min: u64, b_maj: u64, b_min: u64) -> i64 {
+    if a_maj < b_maj { return -1 }
+    if a_maj > b_maj { return 1 }
+    if a_min < b_min { return -1 }
+    if a_min > b_min { return 1 }
+    0
+}
+
+priv fn meta_format_version(major: u64, minor: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(major)
+    out.push_byte('.')
+    out.push_u64(minor)
+    out.into_str_lossy()
+}
+
+priv fn meta_parse_pdf_version(raw: str) -> (bool, u64, u64, str) {
+    let s = meta_strip_outer_braces(raw)
+    if s.is_empty() { return (false, 0, 0, "") }
+    let dot = s.len()
+    for i in 0..s.len() {
+        if s.byte(i) == '.' {
+            if dot < s.len() { return (false, 0, 0, "") }
+            dot = i
+        }
+    }
+    if dot == s.len() {
+        let (ok, major) = meta_parse_uint(s)
+        if !ok || major == 0 { return (false, 0, 0, "") }
+        return (true, major, 0, meta_format_version(major, 0))
+    }
+    if dot == 0 || dot + 1 >= s.len() { return (false, 0, 0, "") }
+    let (ok_maj, major) = meta_parse_uint(s[0..dot])
+    let (ok_min, minor) = meta_parse_uint(s[dot + 1..s.len()])
+    if !ok_maj || !ok_min || major == 0 { return (false, 0, 0, "") }
+    (true, major, minor, meta_format_version(major, minor))
+}
+
+priv fn meta_valid_bcp47_basic(tag: str) -> bool {
+    if tag.is_empty() { return false }
+    if !meta_is_ascii_alpha(tag.byte(0)) { return false }
+    let prev_dash = false
+    for i in 0..tag.len() {
+        let b = tag.byte(i)
+        if b == '-' {
+            if prev_dash { return false }
+            prev_dash = true
+        } else if meta_is_ascii_alpha(b) || meta_is_ascii_digit(b) {
+            prev_dash = false
+        } else {
+            return false
+        }
+    }
+    !prev_dash
+}
+
+priv fn meta_parse_language(raw: str) -> (bool, str, str, str) {
+    let s = meta_strip_outer_braces(raw)
+    if s.is_empty() {
+        return (false, "", "", "Empty value for 'language' in \\DocumentMetadata")
+    }
+    if s.byte(0) == '[' {
+        let close = s.len()
+        for i in 1..s.len() {
+            if s.byte(i) == ']' {
+                close = i
+                break
+            }
+        }
+        if close >= s.len() {
+            return (false, "", "", "Missing ']' in 'language' option")
+        }
+        let pdf_lang = meta_strip_outer_braces(s[1..close])
+        let doc_lang = meta_strip_outer_braces(s[close + 1..s.len()])
+        if doc_lang.is_empty() {
+            return (false, "", "", "Missing BCP 47 language tag after ']' in 'language' option")
+        }
+        return (true, pdf_lang, doc_lang, "")
+    }
+    (true, s.clone(), s, "")
+}
+
+priv fn meta_lookup_standard(raw: str) -> TexPdfStandardSpec {
+    let upper = meta_ascii_upper(meta_strip_outer_braces(raw))
+    if upper == "A-1B" {
+        return TexPdfStandardSpec {
+            found: true, family: "A", canonical: "A-1B", label: "PDF/A-1b",
+            min_major: 1, min_minor: 4, max_major: 1, max_minor: 4,
+            requires_output_intent: true,
+        }
+    }
+    if upper == "A-2B" {
+        return TexPdfStandardSpec {
+            found: true, family: "A", canonical: "A-2B", label: "PDF/A-2b",
+            min_major: 1, min_minor: 4, max_major: 1, max_minor: 7,
+            requires_output_intent: true,
+        }
+    }
+    if upper == "A-2U" {
+        return TexPdfStandardSpec {
+            found: true, family: "A", canonical: "A-2U", label: "PDF/A-2u",
+            min_major: 1, min_minor: 4, max_major: 1, max_minor: 7,
+            requires_unicode: true, requires_output_intent: true,
+        }
+    }
+    if upper == "A-2A" {
+        return TexPdfStandardSpec {
+            found: true, family: "A", canonical: "A-2A", label: "PDF/A-2a",
+            min_major: 1, min_minor: 4, max_major: 1, max_minor: 7,
+            requires_tagged: true, requires_output_intent: true,
+        }
+    }
+    if upper == "A-3B" {
+        return TexPdfStandardSpec {
+            found: true, family: "A", canonical: "A-3B", label: "PDF/A-3b",
+            min_major: 1, min_minor: 4, max_major: 1, max_minor: 7,
+            requires_output_intent: true,
+        }
+    }
+    if upper == "A-3U" {
+        return TexPdfStandardSpec {
+            found: true, family: "A", canonical: "A-3U", label: "PDF/A-3u",
+            min_major: 1, min_minor: 4, max_major: 1, max_minor: 7,
+            requires_unicode: true, requires_output_intent: true,
+        }
+    }
+    if upper == "A-3A" {
+        return TexPdfStandardSpec {
+            found: true, family: "A", canonical: "A-3A", label: "PDF/A-3a",
+            min_major: 1, min_minor: 4, max_major: 1, max_minor: 7,
+            requires_tagged: true, requires_output_intent: true,
+        }
+    }
+    if upper == "A-4" {
+        return TexPdfStandardSpec {
+            found: true, family: "A", canonical: "A-4", label: "PDF/A-4",
+            min_major: 2, min_minor: 0,
+            requires_unicode: true, requires_no_info: true, requires_output_intent: true,
+        }
+    }
+    if upper == "A-4E" {
+        return TexPdfStandardSpec {
+            found: true, family: "A", canonical: "A-4E", label: "PDF/A-4e",
+            min_major: 2, min_minor: 0,
+            requires_unicode: true, requires_no_info: true, requires_output_intent: true,
+        }
+    }
+    if upper == "A-4F" {
+        return TexPdfStandardSpec {
+            found: true, family: "A", canonical: "A-4F", label: "PDF/A-4f",
+            min_major: 2, min_minor: 0,
+            requires_unicode: true, requires_no_info: true,
+            requires_output_intent: true, requires_embedded_files: true,
+        }
+    }
+    if upper == "UA-1" {
+        return TexPdfStandardSpec {
+            found: true, family: "UA", canonical: "UA-1", label: "PDF/UA-1",
+            min_major: 1, min_minor: 4, max_major: 1, max_minor: 7,
+            requires_tagged: true,
+        }
+    }
+    if upper == "UA-2" {
+        return TexPdfStandardSpec {
+            found: true, family: "UA", canonical: "UA-2", label: "PDF/UA-2",
+            min_major: 2, min_minor: 0,
+            requires_tagged: true,
+        }
+    }
+    if upper == "X-4" {
+        return TexPdfStandardSpec { found: true, family: "X", canonical: "PDF/X-4", label: "PDF/X-4", requires_output_intent: true }
+    }
+    if upper == "X-4P" {
+        return TexPdfStandardSpec { found: true, family: "X", canonical: "PDF/X-4p", label: "PDF/X-4p", requires_output_intent: true }
+    }
+    if upper == "X-5G" {
+        return TexPdfStandardSpec { found: true, family: "X", canonical: "PDF/X-5g", label: "PDF/X-5g", requires_output_intent: true }
+    }
+    if upper == "X-5N" {
+        return TexPdfStandardSpec { found: true, family: "X", canonical: "PDF/X-5n", label: "PDF/X-5n", requires_output_intent: true }
+    }
+    if upper == "X-5PG" {
+        return TexPdfStandardSpec { found: true, family: "X", canonical: "PDF/X-5pg", label: "PDF/X-5pg", requires_output_intent: true }
+    }
+    if upper == "X-6" {
+        return TexPdfStandardSpec { found: true, family: "X", canonical: "PDF/X-6", label: "PDF/X-6", requires_output_intent: true }
+    }
+    if upper == "X-6N" {
+        return TexPdfStandardSpec { found: true, family: "X", canonical: "PDF/X-6n", label: "PDF/X-6n", requires_output_intent: true }
+    }
+    if upper == "X-6P" {
+        return TexPdfStandardSpec { found: true, family: "X", canonical: "PDF/X-6p", label: "PDF/X-6p", requires_output_intent: true }
+    }
+    TexPdfStandardSpec {}
+}
+
+priv fn meta_is_known_backend(name: str) -> bool {
+    name == "dvipdfmx" || name == "dvips" || name == "dvisvgm"
+        || name == "luatex" || name == "pdftex" || name == "pdfmode"
+        || name == "xdvipdfmx" || name == "xetex"
+}
+
+priv fn meta_is_testphase_activator(name: str) -> bool {
+    name == "latest" || name == "tagpdf"
+        || name == "phase-I" || name == "phase-II" || name == "phase-III"
+}
+
+priv fn meta_is_testphase_standard_module(name: str) -> bool {
+    name == "math" || name == "new-or" || name == "sec" || name == "sec-template"
+        || name == "template" || name == "toc" || name == "graphic" || name == "block"
+        || name == "minipage" || name == "float" || name == "bib" || name == "context"
+        || name == "text" || name == "firstaid" || name == "table" || name == "title"
+        || name == "marginpar" || name == "tikz"
+}
+
+priv fn meta_set_pdf_version_state(mut state: TexDocumentMetadata, major: u64, minor: u64, explicit: bool) {
+    let formatted = meta_format_version(major, minor)
+    state.pdf_version = formatted.clone()
+    state.pdf_version_major = major
+    state.pdf_version_minor = minor
+    state.has_pdf_version = true
+    if explicit {
+        state.pdf_version_explicit = true
+    }
+    tex_metadata_set_property(mut state, "document/pdfversion", formatted)
+    if meta_version_cmp(major, minor, 1, 4) < 0 {
+        meta_warn(mut state, "BloodTex Warning: requested pdfversion=$formatted is below BloodTex's minimum output version 1.4; PDF output will be at least 1.4.")
+    } else if major == 2 && minor == 0 {
+        meta_warn(mut state, "BloodTex Warning: pdfversion=2.0 requested; BloodTex does not implement PDF 2.0-specific features (XMP-only metadata, /Info deprecation, or tagged structure trees).")
+    } else if meta_version_cmp(major, minor, 2, 0) > 0 {
+        meta_warn(mut state, "BloodTex Warning: pdfversion=$formatted is newer than PDF 2.0; BloodTex cannot guarantee compliance with it.")
+    }
+}
+
+priv fn meta_apply_lang(mut state: TexDocumentMetadata, raw: str) {
+    let lang = meta_strip_outer_braces(raw)
+    state.lang = lang.clone()
+    state.has_lang = true
+    tex_metadata_set_property(mut state, "document/lang", lang.clone())
+    if lang.is_empty() {
+        meta_warn(mut state, "BloodTex Warning: empty 'lang' value in document metadata; Catalog /Lang will be omitted.")
+    } else if !meta_valid_bcp47_basic(lang) {
+        meta_warn(mut state, "BloodTex Warning: 'lang=$lang' is not a standard BCP 47 tag.")
+    }
+}
+
+priv fn meta_apply_tagging(mut state: TexDocumentMetadata, mode_raw: str) -> str {
+    let mode = meta_strip_outer_braces(mode_raw)
+    if mode != "on" && mode != "off" && mode != "draft" {
+        return meta_record_error(mut state, "Unknown value '$mode' for key 'document/metadata/tagging' (expected on, off, or draft)")
+    }
+    state.tagging_mode = mode.clone()
+    // BloodTex never sets tagging_active or document/tagging="active" because
+    // it does not emit a PDF structure tree or marked content streams.
+    state.tagging_active = false
+    tex_metadata_set_property(mut state, "document/tagging", "inactive")
+    if mode == "off" {
+        state.tagging_requested = false
+        state.tagging_setup_enables = false
+        return ""
+    }
+    state.tagging_requested = true
+    if mode == "draft" {
+        meta_warn(mut state, "BloodTex Warning: tagging=draft requested, but BloodTex does not implement tagged PDF or tagpdf diagnostics; output remains untagged.")
+    } else {
+        meta_warn(mut state, "BloodTex Warning: tagging=on requested, but BloodTex does not implement tagged PDF (/StructTreeRoot, /MarkInfo, or marked content); output remains untagged.")
+    }
+    ""
+}
+
+priv fn meta_apply_testphase(mut state: TexDocumentMetadata, raw: str) -> str {
+    let items = meta_split_list(raw)
+    for i in 0..items.len() {
+        let name = meta_strip_outer_braces(items[i])
+        if name.is_empty() { continue }
+        meta_push_unique(mut state.testphase_modules, name.clone())
+        if meta_is_testphase_activator(name) {
+            let err = meta_apply_tagging(mut state, "on")
+            if !err.is_empty() { return err }
+            meta_warn(mut state, "BloodTex Warning: testphase=$name is recognized as a tagging activator, but BloodTex does not load latex-lab testphase modules.")
+        } else if meta_is_testphase_standard_module(name) {
+            meta_warn(mut state, "BloodTex Warning: testphase=$name is a standard latex-lab module; BloodTex does not load latex-lab tagging modules.")
+        } else {
+            tex_metadata_set_property(mut state, "document/testphase/$name", "missing")
+            meta_warn(mut state, "LaTeX-lab package '$name' not found (unsupported in BloodTex).")
+        }
+    }
+    ""
+}
+
+priv fn meta_apply_standard(mut state: TexDocumentMetadata, raw: str) -> str {
+    let items = meta_split_list(raw)
+    if items.is_empty() {
+        return meta_record_error(mut state, "Empty value for key 'document/metadata/pdfstandard'")
+    }
+    for i in 0..items.len() {
+        let token = meta_strip_outer_braces(items[i])
+        if token.is_empty() { continue }
+        let spec = meta_lookup_standard(token)
+        if !spec.found {
+            return meta_record_error(mut state, "The standard '$token' is unknown and has been ignored")
+        }
+        meta_push_unique(mut state.pdf_standards, spec.canonical.clone())
+        if spec.family == "A" {
+            state.pdf_standard_a = spec.canonical.clone()
+            tex_metadata_set_property(mut state, "document/pdfstandard", spec.canonical.clone())
+        } else if spec.family == "X" {
+            state.pdf_standard_x = spec.canonical.clone()
+            tex_metadata_set_property(mut state, "document/pdfstandard-X", spec.canonical.clone())
+        } else if spec.family == "UA" {
+            state.pdf_standard_ua = spec.canonical.clone()
+            if spec.canonical == "UA-1" {
+                tex_metadata_set_property(mut state, "document/pdfstandard-UA", "{1}{}")
+            } else {
+                tex_metadata_set_property(mut state, "document/pdfstandard-UA", "{2}{2024}")
+            }
+        }
+
+        // Mirror upstream __pdfmeta_force_standard_pdfversion adjustment rules.
+        if spec.min_major > 0 || spec.max_major > 0 {
+            let cur_maj: u64 = if state.has_pdf_version { state.pdf_version_major } else { 1 }
+            let cur_min: u64 = if state.has_pdf_version { state.pdf_version_minor } else { 4 }
+            let prev_explicit = state.pdf_version_explicit
+            let prev_ver = meta_format_version(cur_maj, cur_min)
+            let new_maj = cur_maj
+            let new_min = cur_min
+            let changed = false
+
+            if spec.min_major > 0 && meta_version_cmp(new_maj, new_min, spec.min_major, spec.min_minor) < 0 {
+                if spec.max_major > 0 {
+                    new_maj = spec.max_major
+                    new_min = spec.max_minor
+                } else {
+                    new_maj = 2
+                    new_min = 0
+                }
+                changed = true
+            }
+            if spec.max_major > 0 && meta_version_cmp(new_maj, new_min, spec.max_major, spec.max_minor) > 0 {
+                new_maj = spec.max_major
+                new_min = spec.max_minor
+                changed = true
+            }
+            if changed || !state.has_pdf_version {
+                let next_ver = meta_format_version(new_maj, new_min)
+                meta_set_pdf_version_state(mut state, new_maj, new_min, false)
+                if changed && prev_explicit {
+                    meta_warn(mut state, "BloodTex Warning: pdfversion adjusted from $prev_ver to $next_ver for standard '${spec.label}'.")
+                }
+            }
+        }
+
+        // Always report honestly that BloodTex does not implement compliance.
+        let missing = std.bytes.Bytes.new()
+        missing.push_str("XMP metadata packet")
+        if spec.requires_output_intent {
+            missing.push_str(", ICC /OutputIntent")
+        }
+        if spec.requires_tagged {
+            missing.push_str(", tagged PDF structure tree")
+        }
+        if spec.requires_unicode {
+            missing.push_str(", full Unicode conformance checks")
+        }
+        if spec.requires_no_info {
+            missing.push_str(", omitting trailer /Info")
+        }
+        if spec.requires_embedded_files {
+            missing.push_str(", embedded file declarations")
+        }
+        let missing_text = missing.into_str_lossy()
+        meta_warn(mut state, "BloodTex Warning: pdfstandard=${spec.label} is not enforced; BloodTex does not implement ${spec.label} compliance (missing: $missing_text).")
+    }
+    ""
+}
+
+priv fn meta_apply_debug(mut state: TexDocumentMetadata, raw: str) -> str {
+    let inner = meta_strip_outer_braces(raw)
+    if inner.is_empty() { return "" }
+    let opts = pkg_parse_options(inner)
+    for i in 0..opts.len() {
+        let opt = opts[i]
+        let key = cli_trim_reference(opt.key)
+        let val = meta_strip_outer_braces(opt.value)
+        if key == "uncompress" {
+            if opt.has_value && val != "true" && val != "false" {
+                return meta_record_error(mut state, "Invalid value '$val' for 'debug/uncompress'")
+            }
+            state.uncompress = !opt.has_value || val != "false"
+            if state.uncompress {
+                meta_warn(mut state, "BloodTex Warning: debug/uncompress set; BloodTex content streams are already uncompressed, while embedded PNG/JPEG image streams remain compressed.")
+            }
+        } else if key == "para" {
+            state.debug_para = true
+            meta_warn(mut state, "BloodTex Warning: debug/para is unsupported in BloodTex (no tagged paragraph debug output).")
+        } else if key == "log" {
+            state.debug_log = val
+            meta_warn(mut state, "BloodTex Warning: debug/log is unsupported in BloodTex (no tagpdf logger).")
+        } else if key == "tagpdf" {
+            state.debug_tagpdf = true
+            meta_warn(mut state, "BloodTex Warning: debug/tagpdf is unsupported in BloodTex (no tagpdf-debug package).")
+        } else if key == "pdfmanagement" {
+            if opt.has_value && val != "true" && val != "false" {
+                return meta_record_error(mut state, "Invalid value '$val' for 'debug/pdfmanagement' (expected true or false)")
+            }
+            state.debug_pdfmanagement = !opt.has_value || val != "false"
+            if !state.debug_pdfmanagement {
+                meta_warn(mut state, "BloodTex Warning: debug/pdfmanagement=false is deprecated upstream and has no runtime effect in BloodTex.")
+            }
+        } else if key == "firstaidoff" {
+            state.debug_firstaidoff = val
+            meta_warn(mut state, "BloodTex Warning: debug/firstaidoff is unsupported in BloodTex (no pdfmanagement-firstaid patches).")
+        } else if key == "xmp-export" {
+            if !opt.has_value || val == "true" {
+                state.xmp_export = true
+                state.xmp_export_name = ""
+                meta_warn(mut state, "BloodTex Warning: debug/xmp-export is unsupported in BloodTex (no XMP packet generated).")
+            } else if val == "false" {
+                state.xmp_export = false
+                state.xmp_export_name = ""
+            } else {
+                state.xmp_export = true
+                state.xmp_export_name = val
+                meta_warn(mut state, "BloodTex Warning: debug/xmp-export is unsupported in BloodTex (no XMP packet generated).")
+            }
+        } else if key == "BBox" {
+            state.debug_bbox = true
+            meta_warn(mut state, "BloodTex Warning: debug/BBox is unsupported in BloodTex.")
+        } else {
+            meta_warn(mut state, "BloodTex Warning: unknown document metadata debug key '$key' ignored.")
+        }
+    }
+    ""
+}
+
+priv fn meta_apply_option(mut state: TexDocumentMetadata, key: str, raw_val: str, has_value: bool) -> str {
+    let val = meta_strip_outer_braces(raw_val)
+    if key == "lang" {
+        if !has_value {
+            return meta_record_error(mut state, "Missing value for key 'document/metadata/lang'")
+        }
+        meta_apply_lang(mut state, val)
+        return ""
+    }
+    if key == "language" {
+        if !has_value {
+            return meta_record_error(mut state, "Missing value for key 'document/metadata/language'")
+        }
+        let (ok, pdf_lang, doc_lang, err) = meta_parse_language(raw_val)
+        if !ok {
+            return meta_record_error(mut state, err)
+        }
+        state.language = doc_lang.clone()
+        tex_metadata_set_property(mut state, "document/language", doc_lang.clone())
+        if !meta_valid_bcp47_basic(doc_lang) {
+            meta_warn(mut state, "BloodTex Warning: 'language=$doc_lang' is not a standard BCP 47 tag.")
+        }
+        meta_apply_lang(mut state, pdf_lang)
+        meta_warn(mut state, "BloodTex Warning: 'language' records document/language and sets PDF /Lang, but does not switch babel or hyphenation patterns.")
+        return ""
+    }
+    if key == "other-languages" {
+        if !has_value {
+            return meta_record_error(mut state, "Missing value for key 'document/metadata/other-languages'")
+        }
+        state.other_languages_raw = val.clone()
+        state.other_languages = []
+        tex_metadata_set_property(mut state, "document/other-languages", val.clone())
+        let items = meta_split_list(val)
+        for i in 0..items.len() {
+            let tag = meta_strip_outer_braces(items[i])
+            if tag.is_empty() { continue }
+            meta_push_unique(mut state.other_languages, tag.clone())
+            if !meta_valid_bcp47_basic(tag) {
+                meta_warn(mut state, "BloodTex Warning: other-languages entry '$tag' is not a standard BCP 47 tag.")
+            }
+        }
+        return ""
+    }
+    if key == "pdfversion" {
+        if !has_value {
+            return meta_record_error(mut state, "Missing value for key 'document/metadata/pdfversion'")
+        }
+        let (ok, major, minor, _) = meta_parse_pdf_version(val)
+        if !ok {
+            return meta_record_error(mut state, "Invalid PDF version '$val' in key 'document/metadata/pdfversion'")
+        }
+        meta_set_pdf_version_state(mut state, major, minor, true)
+        return ""
+    }
+    if key == "pdfstandard" {
+        if !has_value {
+            return meta_record_error(mut state, "Missing value for key 'document/metadata/pdfstandard'")
+        }
+        return meta_apply_standard(mut state, raw_val)
+    }
+    if key == "uncompress" {
+        if has_value {
+            return meta_record_error(mut state, "Key 'document/metadata/uncompress' does not accept a value")
+        }
+        state.uncompress = true
+        meta_warn(mut state, "BloodTex Warning: uncompress set; BloodTex content streams are already uncompressed, while embedded PNG/JPEG image streams remain compressed.")
+        return ""
+    }
+    if key == "backend" {
+        if !has_value {
+            return meta_record_error(mut state, "Missing value for key 'document/metadata/backend'")
+        }
+        if !meta_is_known_backend(val) {
+            return meta_record_error(mut state, "Unknown value '$val' for key 'document/metadata/backend'")
+        }
+        state.backend = val.clone()
+        meta_warn(mut state, "BloodTex Warning: backend=$val recorded; BloodTex always uses its built-in PDF backend.")
+        return ""
+    }
+    if key == "tagging" {
+        if !has_value {
+            return meta_record_error(mut state, "Missing value for key 'document/metadata/tagging'")
+        }
+        return meta_apply_tagging(mut state, val)
+    }
+    if key == "tagging-setup" {
+        if !has_value {
+            return meta_record_error(mut state, "Missing value for key 'document/metadata/tagging-setup'")
+        }
+        state.tagging_setup = val.clone()
+        // Match upstream v1.1f: tagging-setup must not re-enable tagging after tagging=off.
+        if state.tagging_setup_enables {
+            let err = meta_apply_tagging(mut state, "on")
+            if !err.is_empty() { return err }
+        }
+        let setup_opts = pkg_parse_options(val)
+        for i in 0..setup_opts.len() {
+            let sk = cli_trim_reference(setup_opts[i].key)
+            if sk == "modules" || sk == "extra-modules" {
+                let err = meta_apply_testphase(mut state, setup_opts[i].value)
+                if !err.is_empty() { return err }
+            }
+        }
+        meta_warn(mut state, "BloodTex Warning: tagging-setup options are not implemented in BloodTex; output remains untagged.")
+        return ""
+    }
+    if key == "testphase" {
+        if !has_value {
+            return meta_record_error(mut state, "Missing value for key 'document/metadata/testphase'")
+        }
+        return meta_apply_testphase(mut state, raw_val)
+    }
+    if key == "xmp" {
+        state.xmp_explicit = true
+        if !has_value || val == "true" {
+            state.xmp = true
+            meta_warn(mut state, "BloodTex Warning: xmp=true requested, but BloodTex does not emit XMP metadata packets.")
+            return ""
+        }
+        if val == "false" {
+            state.xmp = false
+            return ""
+        }
+        if val == "wtpdf" || val.starts_with("wtpdf=") || val.starts_with("wtpdf ") {
+            let eq = val.len()
+            for i in 0..val.len() {
+                if val.byte(i) == '=' { eq = i; break }
+            }
+            if eq < val.len() {
+                let wt_opts = pkg_parse_options(meta_strip_outer_braces(val[eq + 1..val.len()]))
+                for i in 0..wt_opts.len() {
+                    let wk = cli_trim_reference(wt_opts[i].key)
+                    let wv = meta_strip_outer_braces(wt_opts[i].value)
+                    if wk == "reuse" {
+                        if wt_opts[i].has_value && wv != "true" && wv != "false" {
+                            return meta_record_error(mut state, "Invalid value '$wv' for 'xmp/wtpdf/reuse'")
+                        }
+                        state.xmp_wtpdf_reuse = !wt_opts[i].has_value || wv != "false"
+                    } else if wk == "accessibility" {
+                        if wt_opts[i].has_value && wv != "true" && wv != "false" {
+                            return meta_record_error(mut state, "Invalid value '$wv' for 'xmp/wtpdf/accessibility'")
+                        }
+                        state.xmp_wtpdf_accessibility = !wt_opts[i].has_value || wv != "false"
+                    } else {
+                        return meta_record_error(mut state, "Unknown key '$wk' in 'xmp=wtpdf'")
+                    }
+                }
+            }
+            meta_warn(mut state, "BloodTex Warning: xmp=wtpdf declarations are not emitted by BloodTex.")
+            return ""
+        }
+        return meta_record_error(mut state, "Unknown value '$val' for key 'document/metadata/xmp'")
+    }
+    if key == "colorprofiles" {
+        if !has_value {
+            return meta_record_error(mut state, "Missing value for key 'document/metadata/colorprofiles'")
+        }
+        state.colorprofiles = val
+        meta_warn(mut state, "BloodTex Warning: colorprofiles is unsupported in BloodTex (no ICC color profile or /OutputIntent embedding).")
+        return ""
+    }
+    if key == "check-tagging-status" {
+        if !has_value || val == "listfiles" {
+            state.check_tagging_status = "listfiles"
+            meta_warn(mut state, "BloodTex Warning: check-tagging-status is unsupported in BloodTex (latex-tagging-status.ltx is not bundled).")
+            return ""
+        }
+        if val == "off" {
+            state.check_tagging_status = "off"
+            return ""
+        }
+        return meta_record_error(mut state, "Unknown value '$val' for key 'document/metadata/check-tagging-status' (expected listfiles or off)")
+    }
+    if key == "debug" {
+        if !has_value {
+            return meta_record_error(mut state, "Missing value for key 'document/metadata/debug'")
+        }
+        return meta_apply_debug(mut state, raw_val)
+    }
+    meta_record_error(mut state, "The key 'document/metadata/$key' is unknown and is being ignored")
+}
+
+priv fn meta_apply_keyvals(mut state: TexDocumentMetadata, raw: str) -> str {
+    let cleaned = meta_strip_comments(raw)
+    let opts = pkg_parse_options(cleaned)
+    let first_err = ""
+    for i in 0..opts.len() {
+        let opt = opts[i]
+        let key = cli_trim_reference(opt.key)
+        if key.is_empty() { continue }
+        let err = meta_apply_option(mut state, key, opt.value, opt.has_value)
+        if !err.is_empty() && first_err.is_empty() {
+            first_err = err
+        }
+    }
+    let conflicts = tex_metadata_validate(state)
+    for i in 0..conflicts.len() {
+        meta_warn(mut state, conflicts[i].clone())
+    }
+    first_err
+}
+
+/// Process a LaTeX `\DocumentMetadata{...}` declaration.
+/// Returns an empty string on success, or an error message describing the first failure.
+/// Non-fatal capability gaps and version conflicts are recorded in `state.warnings`.
+pub fn tex_document_metadata(mut state: TexDocumentMetadata, raw: str) -> str {
+    if state.documentclass_seen {
+        return meta_record_error(mut state, "\\DocumentMetadata should be used only before \\documentclass")
+    }
+    if state.document_metadata_called {
+        return meta_record_error(mut state, "Two \\DocumentMetadata declarations")
+    }
+    state.document_metadata_called = true
+    state.active = true
+    if state.properties.is_empty() || tex_metadata_property(state, "document/tagging").is_empty() {
+        tex_metadata_set_property(mut state, "document/tagging", "inactive")
+    }
+    meta_apply_keyvals(mut state, raw)
+}
+
+/// Process a `\SetKeys[document/metadata]{...}` declaration.
+/// Unlike `\DocumentMetadata`, this may be called multiple times.
+pub fn tex_document_metadata_setkeys(mut state: TexDocumentMetadata, raw: str) -> str {
+    state.active = true
+    meta_apply_keyvals(mut state, raw)
+}
+
+/// Record that `\documentclass` has been seen so later `\DocumentMetadata` calls error.
+pub fn tex_metadata_note_documentclass(mut state: TexDocumentMetadata) {
+    state.documentclass_seen = true
+}
+
+/// Check declared PDF standards against a concrete PDF version `(major, minor)`.
+/// Mirrors upstream `__pdfmeta_check_standard_pdfversion` conflict diagnostics.
+pub fn tex_metadata_validate_version(state: TexDocumentMetadata, major: u64, minor: u64) -> Vec<str> {
+    let issues: Vec<str> = []
+    let ver = meta_format_version(major, minor)
+    for i in 0..state.pdf_standards.len() {
+        let std_name = state.pdf_standards[i]
+        let spec = meta_lookup_standard(std_name)
+        if !spec.found { continue }
+        if spec.min_major > 0 && meta_version_cmp(major, minor, spec.min_major, spec.min_minor) < 0 {
+            meta_push_unique(mut issues, "PDF version $ver is too low for standard '${spec.label}'. Check if there are conflicting PDF standard and PDF version settings!")
+        }
+        if spec.max_major > 0 && meta_version_cmp(major, minor, spec.max_major, spec.max_minor) > 0 {
+            meta_push_unique(mut issues, "PDF version $ver is too high for standard '${spec.label}'. Check if there are conflicting PDF standard and PDF version settings!")
+        }
+    }
+    issues
+}
+
+/// Validate declared PDF standards against the currently recorded PDF version.
+pub fn tex_metadata_validate(state: TexDocumentMetadata) -> Vec<str> {
+    if state.pdf_standards.is_empty() { return [] }
+    let major: u64 = if state.has_pdf_version { state.pdf_version_major } else { 1 }
+    let minor: u64 = if state.has_pdf_version { state.pdf_version_minor } else { 4 }
+    tex_metadata_validate_version(state, major, minor)
+}
+
+/// True after `\DocumentMetadata` or `\SetKeys[document/metadata]` has been processed.
+pub fn tex_metadata_is_active(state: TexDocumentMetadata) -> bool {
+    state.active
+}
+
+/// Return the stored value for a document property key such as `"document/lang"`,
+/// or an empty string if unset (matching `\GetDocumentProperty`).
+pub fn tex_metadata_property(state: TexDocumentMetadata, key: str) -> str {
+    for i in 0..state.properties.len() {
+        if state.properties[i].key == key {
+            return state.properties[i].value.clone()
+        }
+    }
+    ""
+}
+
+/// Store or overwrite a document property (matching `\AddToDocumentProperties`).
+pub fn tex_metadata_set_property(mut state: TexDocumentMetadata, key: str, value: str) {
+    for i in 0..state.properties.len() {
+        if state.properties[i].key == key {
+            state.properties[i].value = value.clone()
+            return
+        }
+    }
+    state.properties.push(TexDocumentProperty { key: key.clone(), value: value.clone() })
+}
+
+/// Return the PDF Catalog `/Lang` string, or empty when unset.
+pub fn tex_metadata_lang(state: TexDocumentMetadata) -> str {
+    state.lang.clone()
+}
+
+/// Return the BCP 47 document language string (`document/language`), or empty when unset.
+pub fn tex_metadata_language(state: TexDocumentMetadata) -> str {
+    state.language.clone()
+}
+
+/// Extract the primary language subtag from a BCP 47 tag (e.g. `"de-AT"` -> `"de"`).
+pub fn tex_metadata_bcp_primary(tag: str) -> str {
+    let s = cli_trim_reference(tag)
+    for i in 0..s.len() {
+        if s.byte(i) == '-' {
+            return s[0..i].clone()
+        }
+    }
+    s
+}
+
+/// Return the effective PDF version string `M.N` taking the maximum of the
+/// requested metadata version (if any) and the content-required minimum `(min_major, min_minor)`.
+pub fn tex_metadata_effective_pdf_version(state: TexDocumentMetadata, min_major: u64, min_minor: u64) -> str {
+    let major = min_major
+    let minor = min_minor
+    if state.has_pdf_version && meta_version_cmp(state.pdf_version_major, state.pdf_version_minor, major, minor) > 0 {
+        major = state.pdf_version_major
+        minor = state.pdf_version_minor
+    }
+    meta_format_version(major, minor)
+}
+
+/// Return the full PDF header prefix (`"%PDF-M.N\n%"`) for `pdf.blood`.
+pub fn tex_metadata_pdf_header(state: TexDocumentMetadata, min_major: u64, min_minor: u64) -> str {
+    let ver = tex_metadata_effective_pdf_version(state, min_major, min_minor)
+    "%PDF-$ver\n%"
+}
+
+/// Return whether `uncompress` was requested.
+pub fn tex_metadata_uncompress(state: TexDocumentMetadata) -> bool {
+    state.uncompress
+}
+
+/// Case-insensitive check for whether a standard (e.g. `"A-2b"`, `"UA-2"`, `"X-4p"`) was declared.
+pub fn tex_metadata_has_standard(state: TexDocumentMetadata, raw: str) -> bool {
+    let trimmed = meta_strip_outer_braces(raw)
+    let upper = meta_ascii_upper(trimmed)
+    let lookup = if upper.starts_with("PDF/") { upper[4..upper.len()].clone() } else { upper }
+    let spec = meta_lookup_standard(lookup)
+    if !spec.found { return false }
+    for i in 0..state.pdf_standards.len() {
+        if state.pdf_standards[i] == spec.canonical {
+            return true
+        }
+    }
+    false
+}
+
+/// Return whether BloodTex actually implements compliance for the named PDF standard.
+/// Currently always false: BloodTex does not emit XMP packets, ICC /OutputIntent,
+/// or tagged structure trees.
+pub fn tex_metadata_compliance_supported(raw: str) -> bool {
+    let _ = raw
+    false
+}
+
+/// Return whether BloodTex implements tagged PDF generation. Currently always false.
+pub fn tex_metadata_tagging_supported() -> bool {
+    false
+}
+
+/// Format all recorded warnings as newline-terminated log lines.
+pub fn tex_metadata_warnings_text(state: TexDocumentMetadata) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..state.warnings.len() {
+        out.push_str(state.warnings[i])
+        out.push_byte('\n')
+    }
+    out.into_str_lossy()
+}
+
+/// Format stored document properties for `\ShowDocumentProperties` / `\LogDocumentProperties`.
+pub fn tex_metadata_format_properties(state: TexDocumentMetadata) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("The following document properties have been stored:\n")
+    for i in 0..state.properties.len() {
+        out.push_str("    ")
+        out.push_str(state.properties[i].key)
+        out.push_str(" => ")
+        out.push_str(state.properties[i].value)
+        out.push_byte('\n')
+    }
+    out.into_str_lossy()
+}
+
+test "DocumentMetadata parses lang, language, other-languages, and comments" {
+    let state = TexDocumentMetadata {}
+    let err = tex_document_metadata(mut state, "% primary settings\nlanguage=[de]{de-AT}, other-languages={fr,en-US}")
+    assert err.is_empty()
+    assert tex_metadata_is_active(state)
+    assert tex_metadata_property(state, "document/language") == "de-AT"
+    assert tex_metadata_property(state, "document/other-languages") == "fr,en-US"
+    assert tex_metadata_property(state, "document/lang") == "de"
+    assert tex_metadata_lang(state) == "de"
+    assert tex_metadata_bcp_primary("de-AT") == "de"
+    assert state.other_languages.len() == 2
+    assert state.other_languages[0] == "fr" && state.other_languages[1] == "en-US"
+    assert tex_metadata_property(state, "document/tagging") == "inactive"
+    assert tex_metadata_warnings_text(state).contains("hyphenation")
+}
+
+test "DocumentMetadata enforces lifecycle rules while SetKeys allows updates" {
+    let late = TexDocumentMetadata {}
+    tex_metadata_note_documentclass(mut late)
+    let late_err = tex_document_metadata(mut late, "lang=en")
+    assert late_err.contains("before \\documentclass")
+
+    let state = TexDocumentMetadata {}
+    assert tex_document_metadata(mut state, "lang=en").is_empty()
+    let dup_err = tex_document_metadata(mut state, "lang=fr")
+    assert dup_err.contains("Two \\DocumentMetadata")
+    assert tex_document_metadata_setkeys(mut state, "lang=fr,pdfversion=1.7").is_empty()
+    assert tex_metadata_lang(state) == "fr"
+    assert tex_metadata_effective_pdf_version(state, 1, 4) == "1.7"
+}
+
+test "DocumentMetadata handles pdfversion negotiation and invalid values" {
+    let state = TexDocumentMetadata {}
+    assert tex_document_metadata(mut state, "pdfversion=1.6").is_empty()
+    assert tex_metadata_effective_pdf_version(state, 1, 4) == "1.6"
+    assert tex_metadata_effective_pdf_version(state, 1, 7) == "1.7"
+    assert tex_metadata_pdf_header(state, 1, 4) == "%PDF-1.6\n%"
+
+    let v2 = TexDocumentMetadata {}
+    assert tex_document_metadata(mut v2, "pdfversion=2.0").is_empty()
+    assert tex_metadata_effective_pdf_version(v2, 1, 4) == "2.0"
+    assert tex_metadata_warnings_text(v2).contains("PDF 2.0")
+
+    let bad = TexDocumentMetadata {}
+    assert !tex_document_metadata(mut bad, "pdfversion=1.2.3").is_empty()
+}
+
+test "DocumentMetadata warns honestly on pdfstandard and detects version conflicts" {
+    let state = TexDocumentMetadata {}
+    assert tex_document_metadata(mut state, "pdfstandard={UA-2, a-4f}").is_empty()
+    assert tex_metadata_has_standard(state, "ua-2")
+    assert tex_metadata_has_standard(state, "A-4F")
+    assert tex_metadata_property(state, "document/pdfstandard") == "A-4F"
+    assert tex_metadata_property(state, "document/pdfstandard-UA") == "{2}{2024}"
+    assert tex_metadata_effective_pdf_version(state, 1, 4) == "2.0"
+    assert !tex_metadata_compliance_supported("A-4F")
+    assert !tex_metadata_compliance_supported("UA-2")
+    let warns = tex_metadata_warnings_text(state)
+    assert warns.contains("PDF/UA-2 compliance")
+    assert warns.contains("PDF/A-4f compliance")
+    assert warns.contains("ICC /OutputIntent")
+    assert warns.contains("tagged PDF structure tree")
+
+    let conflict = TexDocumentMetadata {}
+    assert tex_document_metadata(mut conflict, "pdfstandard={A-1b, UA-2}").is_empty()
+    let cwarns = tex_metadata_warnings_text(conflict)
+    assert cwarns.contains("too high for standard 'PDF/A-1b'")
+
+    let eff_conflict = TexDocumentMetadata {}
+    assert tex_document_metadata(mut eff_conflict, "pdfstandard=A-1b").is_empty()
+    assert tex_metadata_validate_version(eff_conflict, 1, 7).len() == 1
+
+    let unknown = TexDocumentMetadata {}
+    assert tex_document_metadata(mut unknown, "pdfstandard=A-9z").contains("unknown")
+
+    let xstd = TexDocumentMetadata {}
+    assert tex_document_metadata(mut xstd, "pdfstandard=X-4p").is_empty()
+    assert tex_metadata_property(xstd, "document/pdfstandard-X") == "PDF/X-4p"
+    assert tex_metadata_has_standard(xstd, "x-4p")
+    assert tex_metadata_has_standard(xstd, "PDF/X-4p")
+    assert tex_metadata_warnings_text(xstd).contains("PDF/X-4p compliance")
+}
+
+test "DocumentMetadata tagging, tagging-setup, and testphase never fake active tagging" {
+    let state = TexDocumentMetadata {}
+    assert tex_document_metadata(mut state, "tagging=on,testphase={phase-III,math,custom}").is_empty()
+    assert state.tagging_requested
+    assert !state.tagging_active
+    assert !tex_metadata_tagging_supported()
+    assert tex_metadata_property(state, "document/tagging") == "inactive"
+    assert tex_metadata_property(state, "document/testphase/custom") == "missing"
+    let warns = tex_metadata_warnings_text(state)
+    assert warns.contains("output remains untagged")
+    assert warns.contains("LaTeX-lab package 'custom' not found")
+
+    let off = TexDocumentMetadata {}
+    assert tex_document_metadata(mut off, "tagging=off,tagging-setup={para/tagging=true}").is_empty()
+    assert !off.tagging_requested
+    assert !off.tagging_active
+
+    let bad = TexDocumentMetadata {}
+    assert !tex_document_metadata(mut bad, "tagging=maybe").is_empty()
+}
+
+test "DocumentMetadata handles uncompress, backend, xmp, debug, and unknown keys" {
+    let state = TexDocumentMetadata {}
+    assert tex_document_metadata(mut state, "uncompress,backend=luatex,xmp=false,debug={xmp-export=out}").is_empty()
+    assert tex_metadata_uncompress(state)
+    assert state.backend == "luatex"
+    assert !state.xmp
+    assert state.xmp_export && state.xmp_export_name == "out"
+    assert tex_metadata_warnings_text(state).contains("built-in PDF backend")
+
+    let bad_uncompress = TexDocumentMetadata {}
+    assert !tex_document_metadata(mut bad_uncompress, "uncompress=true").is_empty()
+
+    let bad_key = TexDocumentMetadata {}
+    assert tex_document_metadata(mut bad_key, "nonsense=1").contains("unknown")
+}

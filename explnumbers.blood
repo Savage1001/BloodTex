@@ -1,0 +1,1227 @@
+namespace bloodtex
+
+// Native expl3 integer arithmetic, stepping, loops, and boolean primitives
+// backed by TexStore. Integers live as TEX_COUNT bindings and booleans as
+// TEX_BOOL bindings so TeX scoping, global updates, \numexpr, and \ifx share
+// one source of truth. Reuses TexExplResult from expltokens.blood.
+priv const EXPLN_INT_MAX: i64 = 2147483647
+priv const EXPLN_MAX_STEPS: u64 = 65536
+
+priv fn expln_err(msg: str) -> TexExplResult {
+    TexExplResult { error: msg.clone() }
+}
+
+priv fn expln_ok(next: u64) -> TexExplResult {
+    TexExplResult { next }
+}
+
+priv fn expln_out(next: u64, text: str, expand: bool) -> TexExplResult {
+    TexExplResult { next, text: text.clone(), expand }
+}
+
+priv fn expln_number_error_msg(code: u64) -> str {
+    if code == 2 { return "Arithmetic overflow" }
+    if code == 3 { return "Illegal unit of measure (pt inserted)" }
+    if code == 4 { return "Arithmetic overflow (division by zero)" }
+    if code == 5 { return "Missing ) inserted for expression" }
+    if code == 6 { return "TeX capacity exceeded while scanning a number" }
+    "Missing number, treated as zero"
+}
+
+priv fn expln_step_len(src: str, i: u64) -> u64 {
+    let step = uni_utf8_len(src, i)
+    if step == 0 { 1 } else { step }
+}
+
+priv fn expln_split_cmd(cmd: str) -> (str, str) {
+    let i: u64 = 0
+    while i < cmd.len() {
+        if cmd.byte(i) == ':' {
+            return (cmd[0..i].clone(), cmd[i + 1..cmd.len()].clone())
+        }
+        i += 1
+    }
+    (cmd.clone(), "")
+}
+
+priv fn expln_split_branch(sig: str) -> (str, str) {
+    if sig.ends_with("TF") && sig.len() >= 2 {
+        return (sig[0..sig.len() - 2].clone(), "TF")
+    }
+    if sig.ends_with("T") && sig.len() >= 1 {
+        return (sig[0..sig.len() - 1].clone(), "T")
+    }
+    if sig.ends_with("F") && sig.len() >= 1 {
+        return (sig[0..sig.len() - 1].clone(), "F")
+    }
+    ("", "")
+}
+
+priv fn expln_is_cs_spec(b: u8) -> bool {
+    b == 'N' || b == 'c'
+}
+
+priv fn expln_is_int_const(name: str) -> bool {
+    name == "c_zero_int" || name == "c_one_int" || name == "c_minus_one_int" || name == "c_max_int"
+}
+
+priv fn expln_int_const_value(name: str) -> (bool, i64) {
+    if name == "c_zero_int" { return (true, 0) }
+    if name == "c_one_int" { return (true, 1) }
+    if name == "c_minus_one_int" { return (true, -1) }
+    if name == "c_max_int" { return (true, EXPLN_INT_MAX) }
+    (false, 0)
+}
+
+priv fn expln_is_bool_const(name: str) -> bool {
+    name == "c_true_bool" || name == "c_false_bool"
+}
+
+priv fn expln_bool_const_value(name: str) -> (bool, bool) {
+    if name == "c_true_bool" { return (true, true) }
+    if name == "c_false_bool" { return (true, false) }
+    (false, false)
+}
+
+priv fn expln_cs_exists(store: TexStore, name: str) -> bool {
+    if name.is_empty() { return false }
+    if tex_resolve(store, name) < store.rows.len() { return true }
+    expln_is_int_const(name) || expln_is_bool_const(name)
+}
+
+priv fn expln_get_int(store: TexStore, name: str) -> (bool, i64) {
+    let k = tex_resolve(store, name)
+    if k < store.rows.len() {
+        let reg = store.rows[k]
+        if reg.kind == TEX_COUNT || reg.kind == TEX_COUNTER || reg.kind == TEX_CHAR {
+            return (true, reg.value)
+        }
+        return (false, 0)
+    }
+    expln_int_const_value(name)
+}
+
+priv fn expln_get_bool(store: TexStore, name: str) -> (bool, bool) {
+    let k = tex_resolve(store, name)
+    if k < store.rows.len() {
+        let reg = store.rows[k]
+        if reg.kind == TEX_BOOL {
+            return (true, reg.value != 0)
+        }
+        return (false, false)
+    }
+    expln_bool_const_value(name)
+}
+
+priv fn expln_checked_add(a: i64, b: i64) -> (i64, u64) {
+    if b > 0 && a > EXPLN_INT_MAX - b { return (0, 2) }
+    if b < 0 && a < -EXPLN_INT_MAX - b { return (0, 2) }
+    (a + b, 0)
+}
+
+priv fn expln_checked_sub(a: i64, b: i64) -> (i64, u64) {
+    if b < 0 && a > EXPLN_INT_MAX + b { return (0, 2) }
+    if b > 0 && a < -EXPLN_INT_MAX + b { return (0, 2) }
+    (a - b, 0)
+}
+
+priv fn expln_div_truncate(a: i64, b: i64) -> (i64, u64) {
+    if b == 0 { return (0, 4) }
+    let x = if a < 0 { -a } else { a }
+    let y = if b < 0 { -b } else { b }
+    let q = x / y
+    if (a < 0) != (b < 0) && q != 0 { return (-q, 0) }
+    (q, 0)
+}
+
+priv fn expln_div_round(a: i64, b: i64) -> (i64, u64) {
+    if b == 0 { return (0, 4) }
+    let x = if a < 0 { -a } else { a }
+    let y = if b < 0 { -b } else { b }
+    let q = (x + y / 2) / y
+    if (a < 0) != (b < 0) && q != 0 { return (-q, 0) }
+    (q, 0)
+}
+
+priv fn expln_mod(a: i64, b: i64) -> (i64, u64) {
+    let (q, err) = expln_div_truncate(a, b)
+    if err != 0 { return (0, err) }
+    (a - q * b, 0)
+}
+
+priv fn expln_format_i64(val: i64) -> str {
+    tex_format_counter_val(val, "arabic")
+}
+
+priv fn expln_to_alph(val: i64, upper: bool) -> str {
+    if val == 0 { return "" }
+    if val < 0 {
+        let pos = expln_to_alph(-val, upper)
+        return "-${pos}"
+    }
+    if val <= 26 {
+        return tex_format_counter_val(val, if upper { "Alph" } else { "alph" })
+    }
+    let digits: Vec<u64> = []
+    let n = val.to_u64()
+    while n > 0 {
+        n -= 1
+        digits.push(n % 26)
+        n /= 26
+    }
+    let base: u64 = if upper { 0x41 } else { 0x61 }
+    let out = std.bytes.Bytes.new()
+    let k = digits.len()
+    while k > 0 {
+        k -= 1
+        out.push_str(uni_encode_codepoint(base + digits[k]))
+    }
+    out.into_str_lossy()
+}
+
+priv fn expln_to_roman(val: i64, upper: bool) -> str {
+    if val == 0 { return "" }
+    let fmt = if upper { "Roman" } else { "roman" }
+    if val < 0 {
+        let pos = tex_format_counter_val(-val, fmt)
+        return "-${pos}"
+    }
+    tex_format_counter_val(val, fmt)
+}
+
+priv fn expln_read_group(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    if !store.special_codes { return cli_read_braced(src, start) }
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || tex_category(store, src.byte(p).to_u64()) != 1 { return (false, "", start) }
+    let i = p + 1
+    let depth: u64 = 1
+    while i < src.len() {
+        let cat = tex_category(store, src.byte(i).to_u64())
+        if cat == 0 { i = tex_command_end(store, src, i); continue }
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 1 { depth += 1 }
+        if cat == 2 {
+            depth -= 1
+            if depth == 0 { return (true, src[p + 1..i].clone(), i + 1) }
+        }
+        i += expln_step_len(src, i)
+    }
+    (false, "", start)
+}
+
+priv fn expln_read_arg(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 { return expln_read_group(store, src, p) }
+    let end = if cat == 0 { tex_command_end(store, src, p) } else { p + expln_step_len(src, p) }
+    (true, src[p..end].clone(), end)
+}
+
+priv fn expln_read_n(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat != 0 { return (false, "", start) }
+    let end = tex_command_end(store, src, p)
+    (true, src[p + 1..end].clone(), end)
+}
+
+priv fn expln_csname_into(store: TexStore, raw: str, mut out: std.bytes.Bytes, mut skip_space: bool, depth: u64) {
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 14 {
+            while i < raw.len() && raw.byte(i) != 10 && raw.byte(i) != 13 { i += 1 }
+            skip_space = true
+        } else if cat == 9 {
+            i += 1
+        } else if cat == 10 || b == 10 || b == 13 {
+            if !skip_space { out.push_byte(' ') }
+            skip_space = true
+            i += 1
+        } else if cat == 0 {
+            let end = tex_command_end(store, raw, i)
+            let name = raw[i + 1..end].clone()
+            let idx = tex_resolve(store, name)
+            if depth < 16 && idx < store.rows.len() && store.rows[idx].kind == TEX_MACRO && store.rows[idx].arity == 0 {
+                expln_csname_into(store, store.rows[idx].body, mut out, mut skip_space, depth + 1)
+            } else {
+                out.push_str(raw[i..end])
+                skip_space = i + 1 < end && tex_category(store, raw.byte(i + 1).to_u64()) == 11
+            }
+            i = end
+        } else {
+            let step = expln_step_len(raw, i)
+            out.push_str(raw[i..i + step])
+            skip_space = false
+            i += step
+        }
+    }
+}
+
+priv fn expln_read_c(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let (ok, raw, next) = expln_read_arg(store, src, start)
+    if !ok { return (false, "", start) }
+    let out = std.bytes.Bytes.new()
+    let skip_space = false
+    expln_csname_into(store, raw, mut out, mut skip_space, 0)
+    (true, out.into_str_lossy(), next)
+}
+
+priv fn expln_read_cs_name(store: TexStore, spec: u8, src: str, start: u64) -> (bool, str, u64) {
+    if spec == 'c' { return expln_read_c(store, src, start) }
+    if spec == 'N' { return expln_read_n(store, src, start) }
+    (false, "", start)
+}
+
+priv fn expln_read_rel(store: TexStore, src: str, start: u64) -> (bool, u8, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, 0, start) }
+    let b = src.byte(p)
+    if b == '<' || b == '=' || b == '>' {
+        return (true, b, p + 1)
+    }
+    (false, 0, start)
+}
+
+priv fn expln_compare(a: i64, rel: u8, b: i64) -> bool {
+    if rel == '<' { return a < b }
+    if rel == '>' { return a > b }
+    a == b
+}
+
+priv fn expln_branch(store: TexStore, src: str, pos: u64, branch: str, yes: bool) -> TexExplResult {
+    if branch == "TF" {
+        let (ok1, t_body, p1) = expln_read_arg(store, src, pos)
+        let (ok2, f_body, p2) = expln_read_arg(store, src, p1)
+        if !ok1 || !ok2 { return expln_err("Expected two branches for expl3 conditional") }
+        return expln_out(p2, if yes { t_body } else { f_body }, true)
+    }
+    let (ok, body, next) = expln_read_arg(store, src, pos)
+    if !ok { return expln_err("Expected a branch for expl3 conditional") }
+    let take = if branch == "T" { yes } else { !yes }
+    expln_out(next, if take { body } else { "" }, take)
+}
+
+priv fn expln_eval_int_cs(store: TexStore, name: str, src: str, after: u64, depth: u64) -> (bool, i64, u64, u64, str) {
+    if name == "int_use:N" || name == "int_use:c" {
+        let spec: u8 = if name == "int_use:c" { 'c' } else { 'N' }
+        let (ok, var_name, next) = expln_read_cs_name(store, spec, src, after)
+        if !ok { return (true, 0, after, 1, "Expected integer variable for $name") }
+        let (found, val) = expln_get_int(store, var_name)
+        if !found { return (true, 0, after, 1, "Integer variable '\\$var_name' is not defined") }
+        return (true, val, next, 0, "")
+    }
+    if name == "int_eval:n" || name == "int_to_arabic:n" {
+        let (ok, arg, next) = expln_read_arg(store, src, after)
+        if !ok { return (true, 0, after, 1, "Expected integer expression for $name") }
+        let (val, code, err) = expln_eval_int(store, arg, depth + 1)
+        return (true, val, next, code, err)
+    }
+    if name == "int_abs:n" || name == "int_sign:n" {
+        let (ok, arg, next) = expln_read_arg(store, src, after)
+        if !ok { return (true, 0, after, 1, "Expected integer expression for $name") }
+        let (val, code, err) = expln_eval_int(store, arg, depth + 1)
+        if code != 0 { return (true, 0, next, code, err) }
+        let res = if name == "int_abs:n" {
+            if val < 0 { -val } else { val }
+        } else if val < 0 {
+            -1
+        } else if val > 0 {
+            1
+        } else {
+            0
+        }
+        return (true, res, next, 0, "")
+    }
+    if name == "int_max:nn" || name == "int_min:nn"
+            || name == "int_div_truncate:nn" || name == "int_div_round:nn" || name == "int_mod:nn" {
+        let (ok1, a_raw, p1) = expln_read_arg(store, src, after)
+        let (ok2, b_raw, p2) = expln_read_arg(store, src, p1)
+        if !ok1 || !ok2 { return (true, 0, after, 1, "Expected two integer expressions for $name") }
+        let (a, code1, err1) = expln_eval_int(store, a_raw, depth + 1)
+        if code1 != 0 { return (true, 0, p2, code1, err1) }
+        let (b, code2, err2) = expln_eval_int(store, b_raw, depth + 1)
+        if code2 != 0 { return (true, 0, p2, code2, err2) }
+        if name == "int_max:nn" { return (true, if a >= b { a } else { b }, p2, 0, "") }
+        if name == "int_min:nn" { return (true, if a <= b { a } else { b }, p2, 0, "") }
+        let (res, code) = if name == "int_div_truncate:nn" { expln_div_truncate(a, b) }
+            else if name == "int_div_round:nn" { expln_div_round(a, b) }
+            else { expln_mod(a, b) }
+        if code != 0 { return (true, 0, p2, code, expln_number_error_msg(code)) }
+        return (true, res, p2, 0, "")
+    }
+    (false, 0, after, 0, "")
+}
+
+priv fn expln_expand_int_expr(store: TexStore, raw: str, depth: u64) -> (bool, str, u64, str) {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 14 {
+            while i < raw.len() && raw.byte(i) != 10 && raw.byte(i) != 13 { i += 1 }
+        } else if cat == 9 {
+            i += 1
+        } else if cat == 10 || b == 10 || b == 13 {
+            out.push_byte(' ')
+            i += 1
+        } else if b == 96 {
+            out.push_byte(b)
+            i += 1
+            if i < raw.len() {
+                let nc = tex_category(store, raw.byte(i).to_u64())
+                if nc == 0 {
+                    let end = tex_command_end(store, raw, i)
+                    out.push_str(raw[i..end])
+                    i = end
+                } else {
+                    let step = expln_step_len(raw, i)
+                    out.push_str(raw[i..i + step])
+                    i += step
+                }
+            }
+        } else if cat == 0 {
+            let end = tex_command_end(store, raw, i)
+            let name = raw[i + 1..end].clone()
+            let (handled, val, next, code, err) = expln_eval_int_cs(store, name, raw, end, depth)
+            if handled {
+                if code != 0 { return (false, "", code, err) }
+                out.push_byte('(')
+                out.push_str(expln_format_i64(val))
+                out.push_byte(')')
+                i = next
+            } else if tex_resolve(store, name) >= store.rows.len() && expln_is_int_const(name) {
+                let (_, cval) = expln_int_const_value(name)
+                out.push_byte('(')
+                out.push_str(expln_format_i64(cval))
+                out.push_byte(')')
+                i = end
+            } else {
+                out.push_str(raw[i..end])
+                i = end
+            }
+        } else {
+            let step = expln_step_len(raw, i)
+            out.push_str(raw[i..i + step])
+            i += step
+        }
+    }
+    (true, out.into_str_lossy(), 0, "")
+}
+
+priv fn expln_eval_int(store: TexStore, raw: str, depth: u64) -> (i64, u64, str) {
+    if depth > 32 {
+        return (0, 6, "TeX capacity exceeded while scanning a number")
+    }
+    let (ok, expanded, code, err) = expln_expand_int_expr(store, raw, depth)
+    if !ok {
+        return (0, code, err.clone())
+    }
+    let p = tex_skip(store, expanded, 0)
+    if p >= expanded.len() {
+        return (0, 1, "Missing number, treated as zero")
+    }
+    let wrapped = "\\numexpr ${expanded}\\relax"
+    let num = tex_read_number(store, wrapped, 0, false, depth)
+    if num.error != 0 {
+        return (0, num.error, expln_number_error_msg(num.error))
+    }
+    let tail = tex_skip(store, wrapped, num.next)
+    if tail < wrapped.len() && wrapped.byte(tail) == '\\' {
+        let tend = tex_command_end(store, wrapped, tail)
+        if wrapped[tail + 1..tend] == "relax" {
+            tail = tex_skip(store, wrapped, tend)
+        }
+    }
+    if tail != wrapped.len() {
+        return (0, 1, "Invalid integer expression")
+    }
+    (num.value, 0, "")
+}
+
+priv struct ExplnBoolParser {
+    src: str,
+    pos: u64 = 0,
+    error: str = "",
+}
+
+priv fn expln_parse_bool_atom(store: TexStore, mut p: ExplnBoolParser, depth: u64) -> bool {
+    if depth > 32 {
+        p.error = "TeX capacity exceeded in boolean expression"
+        return false
+    }
+    p.pos = tex_skip(store, p.src, p.pos)
+    if p.pos >= p.src.len() {
+        p.error = "Invalid boolean expression"
+        return false
+    }
+    let b = p.src.byte(p.pos)
+    if b == '(' {
+        p.pos += 1
+        let val = expln_parse_bool_or(store, mut p, depth + 1)
+        if !p.error.is_empty() { return false }
+        p.pos = tex_skip(store, p.src, p.pos)
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != ')' {
+            p.error = "Missing ) in boolean expression"
+            return false
+        }
+        p.pos += 1
+        return val
+    }
+    if tex_category(store, b.to_u64()) != 0 {
+        p.error = "Invalid boolean expression"
+        return false
+    }
+    let end = tex_command_end(store, p.src, p.pos)
+    let name = p.src[p.pos + 1..end].clone()
+    p.pos = end
+    if name == "bool_if_p:N" || name == "bool_if_p:c" {
+        let spec: u8 = if name == "bool_if_p:c" { 'c' } else { 'N' }
+        let (ok, var_name, next) = expln_read_cs_name(store, spec, p.src, p.pos)
+        if !ok { p.error = "Expected boolean variable for $name"; return false }
+        let (found, val) = expln_get_bool(store, var_name)
+        if !found { p.error = "Boolean variable '\\$var_name' is not defined"; return false }
+        p.pos = next
+        return val
+    }
+    if name == "bool_if_p:n" || name == "bool_not_p:n" {
+        let (ok, arg, next) = expln_read_arg(store, p.src, p.pos)
+        if !ok { p.error = "Expected boolean expression for $name"; return false }
+        let (val, err) = expln_eval_bool(store, arg, depth + 1)
+        if !err.is_empty() { p.error = err.clone(); return false }
+        p.pos = next
+        return if name == "bool_not_p:n" { !val } else { val }
+    }
+    if name == "bool_if_exist_p:N" || name == "bool_if_exist_p:c"
+            || name == "int_if_exist_p:N" || name == "int_if_exist_p:c" {
+        let spec: u8 = if name.ends_with(":c") { 'c' } else { 'N' }
+        let (ok, var_name, next) = expln_read_cs_name(store, spec, p.src, p.pos)
+        if !ok { p.error = "Expected variable name for $name"; return false }
+        p.pos = next
+        return expln_cs_exists(store, var_name)
+    }
+    if name == "int_compare_p:nNn" {
+        let (ok1, lhs_raw, p1) = expln_read_arg(store, p.src, p.pos)
+        let (okr, rel, p2) = expln_read_rel(store, p.src, p1)
+        let (ok2, rhs_raw, p3) = expln_read_arg(store, p.src, p2)
+        if !ok1 || !okr || !ok2 { p.error = "Invalid arguments for int_compare_p:nNn"; return false }
+        let (lhs, c1, e1) = expln_eval_int(store, lhs_raw, depth + 1)
+        if c1 != 0 { p.error = e1.clone(); return false }
+        let (rhs, c2, e2) = expln_eval_int(store, rhs_raw, depth + 1)
+        if c2 != 0 { p.error = e2.clone(); return false }
+        p.pos = p3
+        return expln_compare(lhs, rel, rhs)
+    }
+    if name == "int_if_odd_p:n" || name == "int_if_even_p:n" {
+        let (ok, arg, next) = expln_read_arg(store, p.src, p.pos)
+        if !ok { p.error = "Expected integer expression for $name"; return false }
+        let (val, code, err) = expln_eval_int(store, arg, depth + 1)
+        if code != 0 { p.error = err.clone(); return false }
+        p.pos = next
+        let odd = val % 2 != 0
+        return if name == "int_if_odd_p:n" { odd } else { !odd }
+    }
+    let (found, val) = expln_get_bool(store, name)
+    if found { return val }
+    p.error = "Undefined boolean or predicate '\\$name'"
+    false
+}
+
+priv fn expln_parse_bool_unary(store: TexStore, mut p: ExplnBoolParser, depth: u64) -> bool {
+    p.pos = tex_skip(store, p.src, p.pos)
+    if p.pos < p.src.len() && p.src.byte(p.pos) == '!' {
+        p.pos += 1
+        let inner = expln_parse_bool_unary(store, mut p, depth + 1)
+        return !inner
+    }
+    expln_parse_bool_atom(store, mut p, depth)
+}
+
+priv fn expln_parse_bool_and(store: TexStore, mut p: ExplnBoolParser, depth: u64) -> bool {
+    let val = expln_parse_bool_unary(store, mut p, depth)
+    while p.error.is_empty() {
+        let q = tex_skip(store, p.src, p.pos)
+        if q + 1 >= p.src.len() || p.src.byte(q) != '&' || p.src.byte(q + 1) != '&' {
+            p.pos = q
+            break
+        }
+        p.pos = q + 2
+        let rhs = expln_parse_bool_unary(store, mut p, depth)
+        val = val && rhs
+    }
+    val
+}
+
+priv fn expln_parse_bool_or(store: TexStore, mut p: ExplnBoolParser, depth: u64) -> bool {
+    let val = expln_parse_bool_and(store, mut p, depth)
+    while p.error.is_empty() {
+        let q = tex_skip(store, p.src, p.pos)
+        if q + 1 >= p.src.len() || p.src.byte(q) != '|' || p.src.byte(q + 1) != '|' {
+            p.pos = q
+            break
+        }
+        p.pos = q + 2
+        let rhs = expln_parse_bool_and(store, mut p, depth)
+        val = val || rhs
+    }
+    val
+}
+
+priv fn expln_eval_bool(store: TexStore, raw: str, depth: u64) -> (bool, str) {
+    let p = ExplnBoolParser { src: raw.clone() }
+    let val = expln_parse_bool_or(store, mut p, depth)
+    if !p.error.is_empty() {
+        return (false, p.error.clone())
+    }
+    let tail = tex_skip(store, p.src, p.pos)
+    if tail != p.src.len() {
+        return (false, "Invalid boolean expression")
+    }
+    (val, "")
+}
+
+priv fn expln_assign_int(mut store: TexStore, name: str, val: i64, global: bool) {
+    tex_assign(mut store, TexBinding { name: name.clone(), kind: TEX_COUNT, value: val }, global)
+}
+
+priv fn expln_assign_bool(mut store: TexStore, name: str, val: bool, global: bool) {
+    tex_assign(mut store, TexBinding { name: name.clone(), kind: TEX_BOOL, value: if val { 1 } else { 0 } }, global)
+}
+
+priv fn expln_int_delta(mut store: TexStore, sig: str, src: str, after: u64,
+        global: bool, add: bool, fixed_one: bool) -> TexExplResult {
+    if fixed_one {
+        if sig.len() != 1 || !expln_is_cs_spec(sig.byte(0)) { return TexExplResult {} }
+    } else if sig.len() != 2 || !expln_is_cs_spec(sig.byte(0)) || sig.byte(1) != 'n' {
+        return TexExplResult {}
+    }
+    let (ok, name, p1) = expln_read_cs_name(store, sig.byte(0), src, after)
+    if !ok { return expln_err("Expected integer variable name") }
+    if expln_is_int_const(name) && tex_resolve(store, name) >= store.rows.len() {
+        return expln_err("Cannot modify integer constant '\\$name'")
+    }
+    let (found, cur) = expln_get_int(store, name)
+    if !found { return expln_err("Integer variable '\\$name' is not defined") }
+    let delta: i64 = 1
+    let next = p1
+    if !fixed_one {
+        let (ok2, raw, p2) = expln_read_arg(store, src, p1)
+        if !ok2 { return expln_err("Expected integer expression") }
+        let (v, code, err) = expln_eval_int(store, raw, 0)
+        if code != 0 { return expln_err(err) }
+        delta = v
+        next = p2
+    }
+    let (res, code) = if add { expln_checked_add(cur, delta) } else { expln_checked_sub(cur, delta) }
+    if code != 0 { return expln_err(expln_number_error_msg(code)) }
+    expln_assign_int(mut store, name, res, global)
+    expln_ok(next)
+}
+
+priv fn expln_step_inline(store: TexStore, start_val: i64, step_val: i64, end_val: i64,
+        body: str, next: u64) -> TexExplResult {
+    if step_val == 0 {
+        return expln_err("Step must not be zero in int_step_inline")
+    }
+    if (step_val > 0 && start_val > end_val) || (step_val < 0 && start_val < end_val) {
+        return expln_ok(next)
+    }
+    let out = std.bytes.Bytes.new()
+    let cur = start_val
+    let count: u64 = 0
+    while true {
+        if count >= EXPLN_MAX_STEPS {
+            return expln_err("TeX capacity exceeded in int_step_inline")
+        }
+        let args: Vec<str> = [expln_format_i64(cur)]
+        out.push_str(tex_substitute(body, args))
+        count += 1
+        if step_val > 0 {
+            if end_val - cur < step_val { break }
+        } else {
+            if cur - end_val < -step_val { break }
+        }
+        cur += step_val
+    }
+    expln_out(next, out.into_str_lossy(), true)
+}
+
+priv fn expln_handle_int(mut store: TexStore, base: str, sig: str, cmd: str, src: str, after: u64) -> TexExplResult {
+    // --- Allocation / clearing ---
+    if base == "int_new" && sig.len() == 1 && expln_is_cs_spec(sig.byte(0)) {
+        let (ok, name, next) = expln_read_cs_name(store, sig.byte(0), src, after)
+        if !ok || name.is_empty() { return expln_err("Expected integer variable name for $cmd") }
+        if expln_cs_exists(store, name) { return expln_err("Integer variable '\\$name' already defined") }
+        expln_assign_int(mut store, name, 0, true)
+        return expln_ok(next)
+    }
+    if (base == "int_zero" || base == "int_gzero" || base == "int_zero_new" || base == "int_gzero_new")
+            && sig.len() == 1 && expln_is_cs_spec(sig.byte(0)) {
+        let (ok, name, next) = expln_read_cs_name(store, sig.byte(0), src, after)
+        if !ok || name.is_empty() { return expln_err("Expected integer variable name for $cmd") }
+        if expln_is_int_const(name) && tex_resolve(store, name) >= store.rows.len() {
+            return expln_err("Cannot modify integer constant '\\$name'")
+        }
+        let is_new = base.ends_with("zero_new")
+        let exists = expln_cs_exists(store, name)
+        if !is_new && !exists { return expln_err("Integer variable '\\$name' is not defined") }
+        let global = base.contains("_gzero") || (is_new && !exists)
+        expln_assign_int(mut store, name, 0, global)
+        return expln_ok(next)
+    }
+
+    // --- Assignment / copy ---
+    if (base == "int_set" || base == "int_gset" || base == "int_const")
+            && sig.len() == 2 && expln_is_cs_spec(sig.byte(0)) && sig.byte(1) == 'n' {
+        let (ok1, name, p1) = expln_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, raw, p2) = expln_read_arg(store, src, p1)
+        if !ok1 || !ok2 || name.is_empty() { return expln_err("Expected variable and integer expression for $cmd") }
+        if base == "int_const" {
+            if expln_cs_exists(store, name) { return expln_err("Integer constant '\\$name' already defined") }
+        } else {
+            if expln_is_int_const(name) && tex_resolve(store, name) >= store.rows.len() {
+                return expln_err("Cannot modify integer constant '\\$name'")
+            }
+            if !expln_cs_exists(store, name) { return expln_err("Integer variable '\\$name' is not defined") }
+        }
+        let (val, code, err) = expln_eval_int(store, raw, 0)
+        if code != 0 { return expln_err(err) }
+        expln_assign_int(mut store, name, val, base != "int_set")
+        return expln_ok(p2)
+    }
+    if (base == "int_set_eq" || base == "int_gset_eq")
+            && sig.len() == 2 && expln_is_cs_spec(sig.byte(0)) && expln_is_cs_spec(sig.byte(1)) {
+        let (ok1, lhs, p1) = expln_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, rhs, p2) = expln_read_cs_name(store, sig.byte(1), src, p1)
+        if !ok1 || !ok2 || lhs.is_empty() || rhs.is_empty() { return expln_err("Expected two integer variables for $cmd") }
+        if expln_is_int_const(lhs) && tex_resolve(store, lhs) >= store.rows.len() {
+            return expln_err("Cannot modify integer constant '\\$lhs'")
+        }
+        let (found, val) = expln_get_int(store, rhs)
+        if !found { return expln_err("Integer variable '\\$rhs' is not defined") }
+        expln_assign_int(mut store, lhs, val, base == "int_gset_eq")
+        return expln_ok(p2)
+    }
+
+    // --- Checked increment / decrement / add / sub ---
+    if base == "int_incr" || base == "int_gincr" {
+        return expln_int_delta(mut store, sig, src, after, base == "int_gincr", true, true)
+    }
+    if base == "int_decr" || base == "int_gdecr" {
+        return expln_int_delta(mut store, sig, src, after, base == "int_gdecr", false, true)
+    }
+    if base == "int_add" || base == "int_gadd" {
+        return expln_int_delta(mut store, sig, src, after, base == "int_gadd", true, false)
+    }
+    if base == "int_sub" || base == "int_gsub" {
+        return expln_int_delta(mut store, sig, src, after, base == "int_gsub", false, false)
+    }
+
+    // --- Expandable evaluation and formatting ---
+    let (handled, val, next, code, err) = expln_eval_int_cs(store, cmd, src, after, 0)
+    if handled {
+        if code != 0 { return expln_err(err) }
+        return expln_out(next, expln_format_i64(val), false)
+    }
+    if (base == "int_to_alph" || base == "int_to_Alph"
+            || base == "int_to_roman" || base == "int_to_Roman") && sig == "n" {
+        let (ok, raw, p1) = expln_read_arg(store, src, after)
+        if !ok { return expln_err("Expected integer expression for $cmd") }
+        let (v, c, e) = expln_eval_int(store, raw, 0)
+        if c != 0 { return expln_err(e) }
+        let formatted = if base == "int_to_alph" { expln_to_alph(v, false) }
+            else if base == "int_to_Alph" { expln_to_alph(v, true) }
+            else if base == "int_to_roman" { expln_to_roman(v, false) }
+            else { expln_to_roman(v, true) }
+        return expln_out(p1, formatted, false)
+    }
+
+    // --- Loops ---
+    if (base == "int_while_do" || base == "int_until_do"
+            || base == "int_do_while" || base == "int_do_until") && sig == "nNnn" {
+        let (ok1, lhs_raw, p1) = expln_read_arg(store, src, after)
+        let (okr, rel, p2) = expln_read_rel(store, src, p1)
+        let (ok2, rhs_raw, p3) = expln_read_arg(store, src, p2)
+        let (okb, body, p4) = expln_read_arg(store, src, p3)
+        if !ok1 || !ok2 || !okb { return expln_err("Expected arguments for $cmd") }
+        if !okr { return expln_err("Expected comparison relation (<, =, or >) for $cmd") }
+        let (lhs, c1, e1) = expln_eval_int(store, lhs_raw, 0)
+        if c1 != 0 { return expln_err(e1) }
+        let (rhs, c2, e2) = expln_eval_int(store, rhs_raw, 0)
+        if c2 != 0 { return expln_err(e2) }
+        let cond = expln_compare(lhs, rel, rhs)
+        if (base == "int_while_do" && !cond) || (base == "int_until_do" && cond) {
+            return expln_ok(p4)
+        }
+        let repeat_cmd = if base == "int_do_while" { "int_while_do:nNnn" }
+            else if base == "int_do_until" { "int_until_do:nNnn" } else { cmd.clone() }
+        return TexExplResult { next: p4, text: body, expand: true, repeat_cmd }
+    }
+
+    // --- Inline stepping ---
+    if base == "int_step_inline" && sig == "nn" {
+        let (ok1, end_raw, p1) = expln_read_arg(store, src, after)
+        let (ok2, body, p2) = expln_read_arg(store, src, p1)
+        if !ok1 || !ok2 { return expln_err("Expected end bound and body for $cmd") }
+        let (end_val, c, e) = expln_eval_int(store, end_raw, 0)
+        if c != 0 { return expln_err(e) }
+        return expln_step_inline(store, 1, 1, end_val, body, p2)
+    }
+    if base == "int_step_inline" && sig == "nnn" {
+        let (ok1, start_raw, p1) = expln_read_arg(store, src, after)
+        let (ok2, end_raw, p2) = expln_read_arg(store, src, p1)
+        let (ok3, body, p3) = expln_read_arg(store, src, p2)
+        if !ok1 || !ok2 || !ok3 { return expln_err("Expected start, end, and body for $cmd") }
+        let (start_val, c1, e1) = expln_eval_int(store, start_raw, 0)
+        if c1 != 0 { return expln_err(e1) }
+        let (end_val, c2, e2) = expln_eval_int(store, end_raw, 0)
+        if c2 != 0 { return expln_err(e2) }
+        return expln_step_inline(store, start_val, 1, end_val, body, p3)
+    }
+    if base == "int_step_inline" && sig == "nnnn" {
+        let (ok1, start_raw, p1) = expln_read_arg(store, src, after)
+        let (ok2, step_raw, p2) = expln_read_arg(store, src, p1)
+        let (ok3, end_raw, p3) = expln_read_arg(store, src, p2)
+        let (ok4, body, p4) = expln_read_arg(store, src, p3)
+        if !ok1 || !ok2 || !ok3 || !ok4 { return expln_err("Expected start, step, end, and body for $cmd") }
+        let (start_val, c1, e1) = expln_eval_int(store, start_raw, 0)
+        if c1 != 0 { return expln_err(e1) }
+        let (step_val, c2, e2) = expln_eval_int(store, step_raw, 0)
+        if c2 != 0 { return expln_err(e2) }
+        let (end_val, c3, e3) = expln_eval_int(store, end_raw, 0)
+        if c3 != 0 { return expln_err(e3) }
+        return expln_step_inline(store, start_val, step_val, end_val, body, p4)
+    }
+
+    // --- Predicates ---
+    if cmd == "int_compare_p:nNn" {
+        let (ok1, lhs_raw, p1) = expln_read_arg(store, src, after)
+        let (okr, rel, p2) = expln_read_rel(store, src, p1)
+        let (ok2, rhs_raw, p3) = expln_read_arg(store, src, p2)
+        if !ok1 || !ok2 { return expln_err("Expected arguments for $cmd") }
+        if !okr { return expln_err("Expected comparison relation (<, =, or >) for $cmd") }
+        let (lhs, c1, e1) = expln_eval_int(store, lhs_raw, 0)
+        if c1 != 0 { return expln_err(e1) }
+        let (rhs, c2, e2) = expln_eval_int(store, rhs_raw, 0)
+        if c2 != 0 { return expln_err(e2) }
+        let yes = expln_compare(lhs, rel, rhs)
+        return expln_out(p3, if yes { "\\c_true_bool" } else { "\\c_false_bool" }, false)
+    }
+    if cmd == "int_if_odd_p:n" || cmd == "int_if_even_p:n" {
+        let (ok, raw, p1) = expln_read_arg(store, src, after)
+        if !ok { return expln_err("Expected integer expression for $cmd") }
+        let (v, c, e) = expln_eval_int(store, raw, 0)
+        if c != 0 { return expln_err(e) }
+        let odd = v % 2 != 0
+        let yes = if cmd == "int_if_odd_p:n" { odd } else { !odd }
+        return expln_out(p1, if yes { "\\c_true_bool" } else { "\\c_false_bool" }, false)
+    }
+    if base == "int_if_exist_p" && sig.len() == 1 && expln_is_cs_spec(sig.byte(0)) {
+        let (ok, name, p1) = expln_read_cs_name(store, sig.byte(0), src, after)
+        if !ok { return expln_err("Expected variable name for $cmd") }
+        let yes = expln_cs_exists(store, name)
+        return expln_out(p1, if yes { "\\c_true_bool" } else { "\\c_false_bool" }, false)
+    }
+
+    // --- Conditionals (T / F / TF) ---
+    let (arg_sig, branch) = expln_split_branch(sig)
+    if branch.is_empty() { return TexExplResult {} }
+    if base == "int_compare" && arg_sig == "nNn" {
+        let (ok1, lhs_raw, p1) = expln_read_arg(store, src, after)
+        let (okr, rel, p2) = expln_read_rel(store, src, p1)
+        let (ok2, rhs_raw, p3) = expln_read_arg(store, src, p2)
+        if !ok1 || !ok2 { return expln_err("Expected arguments for $cmd") }
+        if !okr { return expln_err("Expected comparison relation (<, =, or >) for $cmd") }
+        let (lhs, c1, e1) = expln_eval_int(store, lhs_raw, 0)
+        if c1 != 0 { return expln_err(e1) }
+        let (rhs, c2, e2) = expln_eval_int(store, rhs_raw, 0)
+        if c2 != 0 { return expln_err(e2) }
+        return expln_branch(store, src, p3, branch, expln_compare(lhs, rel, rhs))
+    }
+    if (base == "int_if_odd" || base == "int_if_even") && arg_sig == "n" {
+        let (ok, raw, p1) = expln_read_arg(store, src, after)
+        if !ok { return expln_err("Expected integer expression for $cmd") }
+        let (v, c, e) = expln_eval_int(store, raw, 0)
+        if c != 0 { return expln_err(e) }
+        let odd = v % 2 != 0
+        let yes = if base == "int_if_odd" { odd } else { !odd }
+        return expln_branch(store, src, p1, branch, yes)
+    }
+    if base == "int_if_exist" && arg_sig.len() == 1 && expln_is_cs_spec(arg_sig.byte(0)) {
+        let (ok, name, p1) = expln_read_cs_name(store, arg_sig.byte(0), src, after)
+        if !ok { return expln_err("Expected variable name for $cmd") }
+        return expln_branch(store, src, p1, branch, expln_cs_exists(store, name))
+    }
+
+    TexExplResult {}
+}
+
+priv fn expln_handle_bool(mut store: TexStore, base: str, sig: str, cmd: str, src: str, after: u64) -> TexExplResult {
+    // --- Allocation / setting ---
+    if base == "bool_new" && sig.len() == 1 && expln_is_cs_spec(sig.byte(0)) {
+        let (ok, name, next) = expln_read_cs_name(store, sig.byte(0), src, after)
+        if !ok || name.is_empty() { return expln_err("Expected boolean variable name for $cmd") }
+        if expln_cs_exists(store, name) { return expln_err("Boolean variable '\\$name' already defined") }
+        expln_assign_bool(mut store, name, false, true)
+        return expln_ok(next)
+    }
+    if (base == "bool_set_true" || base == "bool_gset_true"
+            || base == "bool_set_false" || base == "bool_gset_false"
+            || base == "bool_set_inverse" || base == "bool_gset_inverse")
+            && sig.len() == 1 && expln_is_cs_spec(sig.byte(0)) {
+        let (ok, name, next) = expln_read_cs_name(store, sig.byte(0), src, after)
+        if !ok || name.is_empty() { return expln_err("Expected boolean variable name for $cmd") }
+        if expln_is_bool_const(name) && tex_resolve(store, name) >= store.rows.len() {
+            return expln_err("Cannot modify boolean constant '\\$name'")
+        }
+        let (found, cur) = expln_get_bool(store, name)
+        if !found { return expln_err("Boolean variable '\\$name' is not defined") }
+        let val = if base.ends_with("_true") { true }
+            else if base.ends_with("_false") { false }
+            else { !cur }
+        expln_assign_bool(mut store, name, val, base.contains("_gset_"))
+        return expln_ok(next)
+    }
+    if (base == "bool_set" || base == "bool_gset" || base == "bool_const")
+            && sig.len() == 2 && expln_is_cs_spec(sig.byte(0)) && sig.byte(1) == 'n' {
+        let (ok1, name, p1) = expln_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, raw, p2) = expln_read_arg(store, src, p1)
+        if !ok1 || !ok2 || name.is_empty() { return expln_err("Expected variable and boolean expression for $cmd") }
+        if base == "bool_const" {
+            if expln_cs_exists(store, name) { return expln_err("Boolean constant '\\$name' already defined") }
+        } else {
+            if expln_is_bool_const(name) && tex_resolve(store, name) >= store.rows.len() {
+                return expln_err("Cannot modify boolean constant '\\$name'")
+            }
+            if !expln_cs_exists(store, name) { return expln_err("Boolean variable '\\$name' is not defined") }
+        }
+        let (val, err) = expln_eval_bool(store, raw, 0)
+        if !err.is_empty() { return expln_err(err) }
+        expln_assign_bool(mut store, name, val, base != "bool_set")
+        return expln_ok(p2)
+    }
+    if (base == "bool_set_eq" || base == "bool_gset_eq")
+            && sig.len() == 2 && expln_is_cs_spec(sig.byte(0)) && expln_is_cs_spec(sig.byte(1)) {
+        let (ok1, lhs, p1) = expln_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, rhs, p2) = expln_read_cs_name(store, sig.byte(1), src, p1)
+        if !ok1 || !ok2 || lhs.is_empty() || rhs.is_empty() { return expln_err("Expected two boolean variables for $cmd") }
+        if expln_is_bool_const(lhs) && tex_resolve(store, lhs) >= store.rows.len() {
+            return expln_err("Cannot modify boolean constant '\\$lhs'")
+        }
+        let (found, val) = expln_get_bool(store, rhs)
+        if !found { return expln_err("Boolean variable '\\$rhs' is not defined") }
+        expln_assign_bool(mut store, lhs, val, base == "bool_gset_eq")
+        return expln_ok(p2)
+    }
+
+    // --- Formatting ---
+    if base == "bool_to_str" && sig.len() == 1 {
+        let s0 = sig.byte(0)
+        if expln_is_cs_spec(s0) {
+            let (ok, name, p1) = expln_read_cs_name(store, s0, src, after)
+            if !ok { return expln_err("Expected boolean variable for $cmd") }
+            let (found, val) = expln_get_bool(store, name)
+            if !found { return expln_err("Boolean variable '\\$name' is not defined") }
+            return expln_out(p1, if val { "true" } else { "false" }, false)
+        }
+        if s0 == 'n' {
+            let (ok, raw, p1) = expln_read_arg(store, src, after)
+            if !ok { return expln_err("Expected boolean expression for $cmd") }
+            let (val, err) = expln_eval_bool(store, raw, 0)
+            if !err.is_empty() { return expln_err(err) }
+            return expln_out(p1, if val { "true" } else { "false" }, false)
+        }
+    }
+
+    // --- Loops ---
+    if (base == "bool_while_do" || base == "bool_until_do"
+            || base == "bool_do_while" || base == "bool_do_until")
+            && sig.len() == 2 && (expln_is_cs_spec(sig.byte(0)) || sig.byte(0) == 'n') && sig.byte(1) == 'n' {
+        let s0 = sig.byte(0)
+        let cond = false
+        let cond_arg = ""
+        let p1: u64 = after
+        if s0 == 'n' {
+            let (ok, raw, next) = expln_read_arg(store, src, after)
+            if !ok { return expln_err("Expected boolean expression for $cmd") }
+            let (v, err) = expln_eval_bool(store, raw, 0)
+            if !err.is_empty() { return expln_err(err) }
+            cond = v
+            cond_arg = "{${raw}}"
+            p1 = next
+        } else {
+            let (ok, name, next) = expln_read_cs_name(store, s0, src, after)
+            if !ok { return expln_err("Expected boolean variable for $cmd") }
+            let (found, v) = expln_get_bool(store, name)
+            if !found { return expln_err("Boolean variable '\\$name' is not defined") }
+            cond = v
+            cond_arg = if s0 == 'c' { "{${name}}" } else { "\\${name}" }
+            p1 = next
+        }
+        let (okb, body, p2) = expln_read_arg(store, src, p1)
+        if !okb { return expln_err("Expected body for $cmd") }
+        let spec_str = if s0 == 'n' { "nn" } else if s0 == 'c' { "cn" } else { "Nn" }
+        if base == "bool_do_while" {
+            return expln_out(p2, "${body}\\bool_while_do:${spec_str} ${cond_arg} {${body}}", true)
+        }
+        if base == "bool_do_until" {
+            return expln_out(p2, "${body}\\bool_until_do:${spec_str} ${cond_arg} {${body}}", true)
+        }
+        let go = if base == "bool_while_do" { cond } else { !cond }
+        if !go { return expln_ok(p2) }
+        return expln_out(p2, "${body}\\${cmd} ${cond_arg} {${body}}", true)
+    }
+
+    // --- Predicates ---
+    if base == "bool_if_p" && sig.len() == 1 {
+        let s0 = sig.byte(0)
+        if expln_is_cs_spec(s0) {
+            let (ok, name, p1) = expln_read_cs_name(store, s0, src, after)
+            if !ok { return expln_err("Expected boolean variable for $cmd") }
+            let (found, val) = expln_get_bool(store, name)
+            if !found { return expln_err("Boolean variable '\\$name' is not defined") }
+            return expln_out(p1, if val { "\\c_true_bool" } else { "\\c_false_bool" }, false)
+        }
+        if s0 == 'n' {
+            let (ok, raw, p1) = expln_read_arg(store, src, after)
+            if !ok { return expln_err("Expected boolean expression for $cmd") }
+            let (val, err) = expln_eval_bool(store, raw, 0)
+            if !err.is_empty() { return expln_err(err) }
+            return expln_out(p1, if val { "\\c_true_bool" } else { "\\c_false_bool" }, false)
+        }
+    }
+    if cmd == "bool_not_p:n" {
+        let (ok, raw, p1) = expln_read_arg(store, src, after)
+        if !ok { return expln_err("Expected boolean expression for $cmd") }
+        let (val, err) = expln_eval_bool(store, raw, 0)
+        if !err.is_empty() { return expln_err(err) }
+        return expln_out(p1, if !val { "\\c_true_bool" } else { "\\c_false_bool" }, false)
+    }
+    if base == "bool_if_exist_p" && sig.len() == 1 && expln_is_cs_spec(sig.byte(0)) {
+        let (ok, name, p1) = expln_read_cs_name(store, sig.byte(0), src, after)
+        if !ok { return expln_err("Expected variable name for $cmd") }
+        let yes = expln_cs_exists(store, name)
+        return expln_out(p1, if yes { "\\c_true_bool" } else { "\\c_false_bool" }, false)
+    }
+
+    // --- Conditionals (T / F / TF) ---
+    let (arg_sig, branch) = expln_split_branch(sig)
+    if branch.is_empty() { return TexExplResult {} }
+    if base == "bool_if" && arg_sig.len() == 1 {
+        let s0 = arg_sig.byte(0)
+        if expln_is_cs_spec(s0) {
+            let (ok, name, p1) = expln_read_cs_name(store, s0, src, after)
+            if !ok { return expln_err("Expected boolean variable for $cmd") }
+            let (found, val) = expln_get_bool(store, name)
+            if !found { return expln_err("Boolean variable '\\$name' is not defined") }
+            return expln_branch(store, src, p1, branch, val)
+        }
+        if s0 == 'n' {
+            let (ok, raw, p1) = expln_read_arg(store, src, after)
+            if !ok { return expln_err("Expected boolean expression for $cmd") }
+            let (val, err) = expln_eval_bool(store, raw, 0)
+            if !err.is_empty() { return expln_err(err) }
+            return expln_branch(store, src, p1, branch, val)
+        }
+    }
+    if base == "bool_if_exist" && arg_sig.len() == 1 && expln_is_cs_spec(arg_sig.byte(0)) {
+        let (ok, name, p1) = expln_read_cs_name(store, arg_sig.byte(0), src, after)
+        if !ok { return expln_err("Expected variable name for $cmd") }
+        return expln_branch(store, src, p1, branch, expln_cs_exists(store, name))
+    }
+    if (base == "bool_lazy_and" || base == "bool_lazy_or") && arg_sig == "nn" {
+        let (ok1, a_raw, p1) = expln_read_arg(store, src, after)
+        let (ok2, b_raw, p2) = expln_read_arg(store, src, p1)
+        if !ok1 || !ok2 { return expln_err("Expected two boolean expressions for $cmd") }
+        let (a_val, err1) = expln_eval_bool(store, a_raw, 0)
+        if !err1.is_empty() { return expln_err(err1) }
+        let yes = if base == "bool_lazy_and" {
+            if !a_val { false } else {
+                let (b_val, err2) = expln_eval_bool(store, b_raw, 0)
+                if !err2.is_empty() { return expln_err(err2) }
+                b_val
+            }
+        } else {
+            if a_val { true } else {
+                let (b_val, err2) = expln_eval_bool(store, b_raw, 0)
+                if !err2.is_empty() { return expln_err(err2) }
+                b_val
+            }
+        }
+        return expln_branch(store, src, p2, branch, yes)
+    }
+
+    TexExplResult {}
+}
+
+pub fn tex_expl_numbers(mut store: TexStore, cmd: str, src: str, after: u64) -> TexExplResult {
+    let (base, sig) = expln_split_cmd(cmd)
+    if sig.is_empty() { return TexExplResult {} }
+    if base.starts_with("int_") {
+        return expln_handle_int(mut store, base, sig, cmd, src, after)
+    }
+    if base.starts_with("bool_") {
+        return expln_handle_bool(mut store, base, sig, cmd, src, after)
+    }
+    TexExplResult {}
+}
+
+priv fn expln_test_call(mut store: TexStore, cmd: str, args: str) -> TexExplResult {
+    let source = "\\$cmd$args"
+    tex_expl_numbers(mut store, cmd, source, cmd.len() + 1)
+}
+
+priv fn expln_test_enable_syntax(mut store: TexStore) {
+    let chars: Vec<u64> = [9, 10, 13, 32, 34, 58, 94, 95, 124, 126]
+    let cats: Vec<i64> = [9, 9, 9, 9, 12, 11, 7, 11, 12, 10]
+    for i in 0..chars.len() {
+        let cp = chars[i]
+        tex_assign(mut store, TexBinding { name: "cat:$cp", kind: TEX_CATCODE, value: cats[i] }, true)
+    }
+    store.special_codes = true
+}
+
+test "explnumbers respects local and global scopes for integers" {
+    let store = TexStore {}
+    expln_test_enable_syntax(mut store)
+    let r_new = expln_test_call(mut store, "int_new:N", " \\l_a_int")
+    assert r_new.error.is_empty() && r_new.next == 19
+    let r_dup = expln_test_call(mut store, "int_new:N", " \\l_a_int")
+    assert !r_dup.error.is_empty()
+    let r_set = expln_test_call(mut store, "int_set:Nn", " \\l_a_int { 10 }")
+    assert r_set.error.is_empty()
+    tex_group_open(mut store)
+    let _ = expln_test_call(mut store, "int_incr:N", " \\l_a_int")
+    let _ = expln_test_call(mut store, "int_add:Nn", " \\l_a_int { 4 }")
+    let u_in = expln_test_call(mut store, "int_use:N", " \\l_a_int")
+    assert u_in.text == "15" && !u_in.expand
+    let _ = expln_test_call(mut store, "int_new:N", " \\g_b_int")
+    let _ = expln_test_call(mut store, "int_gset:Nn", " \\g_b_int { 7 }")
+    let _ = expln_test_call(mut store, "int_gincr:N", " \\g_b_int")
+    let _ = expln_test_call(mut store, "int_gdecr:N", " \\g_b_int")
+    tex_group_close(mut store)
+    assert expln_test_call(mut store, "int_use:N", " \\l_a_int").text == "10"
+    assert expln_test_call(mut store, "int_use:c", " { g_b_int }").text == "7"
+    let _ = expln_test_call(mut store, "int_zero:N", " \\l_a_int")
+    assert expln_test_call(mut store, "int_use:N", " \\l_a_int").text == "0"
+    let _ = expln_test_call(mut store, "int_zero_new:N", " \\l_c_int")
+    assert expln_test_call(mut store, "int_use:N", " \\l_c_int").text == "0"
+    let _ = expln_test_call(mut store, "int_const:Nn", " \\c_k_int { 42 }")
+    let _ = expln_test_call(mut store, "int_set_eq:NN", " \\l_a_int \\c_k_int")
+    assert expln_test_call(mut store, "int_use:N", " \\l_a_int").text == "42"
+    assert !expln_test_call(mut store, "int_set:Nn", " \\c_zero_int { 1 }").error.is_empty()
+}
+
+test "explnumbers evaluates arithmetic, formatting, zero, and overflow cases" {
+    let store = TexStore {}
+    expln_test_enable_syntax(mut store)
+    let _ = expln_test_call(mut store, "int_new:N", " \\l_x_int")
+    let _ = expln_test_call(mut store, "int_set:Nn", " \\l_x_int { 2 + 3 * (4 - 1) }")
+    assert expln_test_call(mut store, "int_eval:n", " { \\l_x_int + \\c_one_int }").text == "12"
+    assert expln_test_call(mut store, "int_eval:n", " { \\int_abs:n { -9 } + \\c_minus_one_int }").text == "8"
+    assert expln_test_call(mut store, "int_eval:n", " { \\int_use:N \\l_x_int * 2 }").text == "22"
+    assert expln_test_call(mut store, "int_div_truncate:nn", " { -7 } { 2 }").text == "-3"
+    assert expln_test_call(mut store, "int_div_round:nn", " { -7 } { 2 }").text == "-4"
+    assert expln_test_call(mut store, "int_mod:nn", " { -7 } { 3 }").text == "-1"
+    assert expln_test_call(mut store, "int_max:nn", " { -3 } { 5 }").text == "5"
+    assert expln_test_call(mut store, "int_min:nn", " { -3 } { 5 }").text == "-3"
+    assert expln_test_call(mut store, "int_sign:n", " { 0 }").text == "0"
+    assert expln_test_call(mut store, "int_sign:n", " { -8 }").text == "-1"
+    assert expln_test_call(mut store, "int_to_alph:n", " { 0 }").text == ""
+    assert expln_test_call(mut store, "int_to_alph:n", " { 1 }").text == "a"
+    assert expln_test_call(mut store, "int_to_alph:n", " { 27 }").text == "aa"
+    assert expln_test_call(mut store, "int_to_Alph:n", " { 26 }").text == "Z"
+    assert expln_test_call(mut store, "int_to_roman:n", " { 14 }").text == "xiv"
+    assert expln_test_call(mut store, "int_to_Roman:n", " { 0 }").text == ""
+    assert expln_test_call(mut store, "int_to_arabic:n", " { -5 }").text == "-5"
+    // Error cases: zero divisor, overflow, underflow, empty, trailing tokens
+    assert !expln_test_call(mut store, "int_div_truncate:nn", " { 5 } { 0 }").error.is_empty()
+    assert !expln_test_call(mut store, "int_div_round:nn", " { 5 } { 0 }").error.is_empty()
+    assert !expln_test_call(mut store, "int_mod:nn", " { 5 } { 0 }").error.is_empty()
+    assert !expln_test_call(mut store, "int_eval:n", " { 4 / 0 }").error.is_empty()
+    assert !expln_test_call(mut store, "int_eval:n", " { }").error.is_empty()
+    // ExplSyntaxOn gives spaces category 9. They disappear before scanning.
+    assert expln_test_call(mut store, "int_eval:n", " { 1 2 }").text == "12"
+    assert !expln_test_call(mut store, "int_eval:n", " { 1q }").error.is_empty()
+    let _ = expln_test_call(mut store, "int_set:Nn", " \\l_x_int { 2147483647 }")
+    assert !expln_test_call(mut store, "int_incr:N", " \\l_x_int").error.is_empty()
+    assert !expln_test_call(mut store, "int_add:Nn", " \\l_x_int { 1 }").error.is_empty()
+    let _ = expln_test_call(mut store, "int_set:Nn", " \\l_x_int { -2147483647 }")
+    assert !expln_test_call(mut store, "int_decr:N", " \\l_x_int").error.is_empty()
+    assert !expln_test_call(mut store, "int_sub:Nn", " \\l_x_int { 1 }").error.is_empty()
+}
+
+test "explnumbers handles lthooks-012 loops, comparisons, and step_inline" {
+    let store = TexStore {}
+    expln_test_enable_syntax(mut store)
+    let _ = expln_test_call(mut store, "int_new:N", " \\l_test_int")
+    let _ = expln_test_call(mut store, "int_set:Nn", " \\l_test_int { 1 }")
+    let w_on = expln_test_call(mut store, "int_while_do:nNnn", " \\l_test_int < {2000} {BODY}")
+    assert w_on.error.is_empty() && w_on.expand
+    assert w_on.text == "BODY" && w_on.repeat_cmd == "int_while_do:nNnn"
+    let _ = expln_test_call(mut store, "int_set:Nn", " \\l_test_int { 2000 }")
+    let w_off = expln_test_call(mut store, "int_while_do:nNnn", " \\l_test_int < {2000} {BODY}")
+    assert w_off.error.is_empty() && w_off.text.is_empty() && !w_off.expand
+    let u_on = expln_test_call(mut store, "int_until_do:nNnn", " \\l_test_int < {2000} {BODY}")
+    assert u_on.expand && u_on.text == "BODY" && u_on.repeat_cmd == "int_until_do:nNnn"
+    let cmp_t = expln_test_call(mut store, "int_compare:nNnTF", " { 3 } = { 3 } {Y} {N}")
+    assert cmp_t.text == "Y" && cmp_t.expand
+    let cmp_f = expln_test_call(mut store, "int_compare:nNnF", " { 1 } = { 2 } {DIFF}")
+    assert cmp_f.text == "DIFF" && cmp_f.expand
+    let cmp_bad = expln_test_call(mut store, "int_compare:nNnTF", " { 1 } ? { 2 } {Y} {N}")
+    assert !cmp_bad.error.is_empty()
+    assert expln_test_call(mut store, "int_if_odd:nTF", " { 3 } {Y} {N}").text == "Y"
+    assert expln_test_call(mut store, "int_if_even:nTF", " { 4 } {Y} {N}").text == "Y"
+    assert expln_test_call(mut store, "int_if_exist:NTF", " \\l_test_int {Y} {N}").text == "Y"
+    assert expln_test_call(mut store, "int_if_exist:NTF", " \\l_missing_int {Y} {N}").text == "N"
+    let s1 = expln_test_call(mut store, "int_step_inline:nn", " { 3 } {[#1]}")
+    assert s1.text == "[1][2][3]" && s1.expand
+    let s0 = expln_test_call(mut store, "int_step_inline:nn", " { 0 } {[#1]}")
+    assert s0.error.is_empty() && s0.text.is_empty() && !s0.expand
+    let sn = expln_test_call(mut store, "int_step_inline:nnnn", " { 3 } { -1 } { 1 } {#1}")
+    assert sn.text == "321" && sn.expand
+    let sz = expln_test_call(mut store, "int_step_inline:nnnn", " { 1 } { 0 } { 3 } {#1}")
+    assert !sz.error.is_empty()
+}
+
+test "explnumbers handles boolean operations, expressions, scoping, and unhandled commands" {
+    let store = TexStore {}
+    expln_test_enable_syntax(mut store)
+    let _ = expln_test_call(mut store, "bool_new:N", " \\l_a_bool")
+    let _ = expln_test_call(mut store, "bool_new:N", " \\l_b_bool")
+    assert expln_test_call(mut store, "bool_if:NTF", " \\l_a_bool {T} {F}").text == "F"
+    tex_group_open(mut store)
+    let _ = expln_test_call(mut store, "bool_set_true:N", " \\l_a_bool")
+    let _ = expln_test_call(mut store, "bool_gset_true:N", " \\l_b_bool")
+    assert expln_test_call(mut store, "bool_to_str:N", " \\l_a_bool").text == "true"
+    tex_group_close(mut store)
+    assert expln_test_call(mut store, "bool_to_str:N", " \\l_a_bool").text == "false"
+    assert expln_test_call(mut store, "bool_to_str:N", " \\l_b_bool").text == "true"
+    let _ = expln_test_call(mut store, "bool_set_inverse:N", " \\l_a_bool")
+    assert expln_test_call(mut store, "bool_if:NTF", " \\l_a_bool {T} {F}").text == "T"
+    let expr = tex_expl_numbers(mut store, "bool_if:nTF",
+        "\\bool_if:nTF { !\\c_false_bool && (\\int_compare_p:nNn { 2 } < { 5 } || \\c_false_bool) } {Y} {N}", 12)
+    assert expr.error.is_empty() && expr.text == "Y" && expr.expand
+    let lazy_and = tex_expl_numbers(mut store, "bool_lazy_and:nnTF",
+        "\\bool_lazy_and:nnTF { \\c_false_bool } { \\int_compare_p:nNn { 1 / 0 } = { 0 } } {Y} {N}", 19)
+    assert lazy_and.error.is_empty() && lazy_and.text == "N" && lazy_and.expand
+    let lazy_or = tex_expl_numbers(mut store, "bool_lazy_or:nnTF",
+        "\\bool_lazy_or:nnTF { \\c_true_bool } { \\int_compare_p:nNn { 1 / 0 } = { 0 } } {Y} {N}", 18)
+    assert lazy_or.error.is_empty() && lazy_or.text == "Y" && lazy_or.expand
+    let bw = expln_test_call(mut store, "bool_while_do:Nn", " \\l_b_bool {X}")
+    assert bw.expand && bw.text == "X\\bool_while_do:Nn \\l_b_bool {X}"
+    assert !expln_test_call(mut store, "bool_if:nTF", " { } {Y} {N}").error.is_empty()
+    assert !expln_test_call(mut store, "bool_if:NTF", " \\l_undef_bool {Y} {N}").error.is_empty()
+    assert !expln_test_call(mut store, "bool_set_true:N", " \\c_false_bool").error.is_empty()
+    let unhandled_show = expln_test_call(mut store, "int_show:N", " \\l_a_int")
+    assert unhandled_show.next == 0 && unhandled_show.error.is_empty()
+    let unhandled_tl = expln_test_call(mut store, "tl_new:N", " \\l_a_tl")
+    assert unhandled_tl.next == 0 && unhandled_tl.error.is_empty()
+}

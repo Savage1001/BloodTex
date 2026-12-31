@@ -1,0 +1,1461 @@
+namespace bloodtex
+
+// Native LaTeX2e property recording, labelling, and expandable reference
+// primitives (base/ltproperties.dtx) backed by explicit state plus TexStore
+// for clist variable lookups.
+//
+// Design:
+//   - Properties (global declarations) and labels (recorded property lists)
+//     share independent single namespaces. Standard \label / \newlabel entries
+//     register into the same r@<label> namespace (known_labels) so
+//     \IfLabelExistsTF, \property_if_recorded:nTF, and multiply-defined
+//     warnings match upstream ltproperties.dtx.
+//   - Local flag l__property_ref_flag is group-scoped via
+//     tex_property_group_open / tex_property_group_close.
+//   - primitives.blood owns TexMachine / tex_expand_run, so this module exposes
+//     a small staged API:
+//       1. tex_property_arg_plan(store, cmd, src, after) identifies which
+//          arguments require e- or o-expansion before dispatch.
+//       2. tex_property_dispatch / tex_property_dispatch_expanded execute the
+//          primitive and return expansion text, logs, warnings, errors, and
+//          (for custom "now" properties with macros) eval_items to expand and
+//          commit via tex_property_commit_values.
+//       3. tex_property_finalize_shipout resolves deferred "shipout"
+//          properties once layout assigns physical page state and coordinates.
+//       4. Aux helpers serialize/parse real \new@label@record{label}{{k}{v}...}
+//          records and run \@kernel@new@label@record@testdef change detection
+//          across compilation passes.
+
+pub struct TexPropertyDef {
+    pub name: str,
+    pub shipout: bool = false,
+    pub default_val: str = "",
+    pub code: str = "",
+}
+
+pub struct TexPropertyValue {
+    pub prop: str,
+    pub value: str,
+}
+
+pub struct TexPropertyRecord {
+    pub label: str,
+    pub items: Vec<TexPropertyValue> = [],
+    // Exact serialized "{k1}{v1}{k2}{v2}..." (r@<label>). On duplicate labels,
+    // raw_data keeps the first definition while items merge per property.
+    pub raw_data: str = "",
+    pub offset: u64 = 0,
+    pub page: u64 = 0,
+    pub pending_shipout: bool = false,
+    pub from_aux: bool = false,
+}
+
+pub struct TexPropertyContext {
+    pub page: u64 = 1,
+    pub abspage: u64 = 1,
+    pub thepage: str = "1",
+    pub pagenum: str = "1",
+    pub current_label: str = "",
+    pub current_title: str = "",
+    pub current_href: str = "",
+    pub current_hpage: str = "",
+    pub current_counter: str = "",
+    pub last_xpos: i64 = 0,
+    pub last_ypos: i64 = 0,
+}
+
+pub struct TexProperties {
+    pub initialized: bool = false,
+    pub defs: Vec<TexPropertyDef> = [],
+    pub aux_records: Vec<TexPropertyRecord> = [],
+    pub written_records: Vec<TexPropertyRecord> = [],
+    pub known_labels: Vec<str> = [],
+    pub ref_flag_raised: bool = false,
+    pub ref_flag_stack: Vec<bool> = [],
+    pub ref_undefined: bool = false,
+    pub labels_changed: bool = false,
+    pub multiple_labels: bool = false,
+    pub warnings: Vec<str> = [],
+}
+
+pub const PROP_EXPAND_NONE: u8 = 0
+pub const PROP_EXPAND_FULL: u8 = 1
+pub const PROP_EXPAND_ONCE: u8 = 2
+pub const PROP_EXPAND_VAR: u8 = 3
+
+pub struct TexPropertyArgPlan {
+    pub handled: bool = false,
+    pub next: u64 = 0,
+    pub has_opt: bool = false,
+    pub args: Vec<str> = [],
+    pub modes: Vec<u8> = [],
+    pub error: str = "",
+}
+
+pub struct TexPropertyEvalItem {
+    pub prop: str,
+    pub code: str,
+    pub shipout: bool = false,
+    pub value: str = "",
+}
+
+pub struct TexPropertyStep {
+    pub next: u64 = 0,
+    pub text: str = "",
+    pub expand: bool = false,
+    pub log: str = "",
+    pub echo: bool = false,
+    pub error: str = "",
+    pub warning: str = "",
+    // True for document-level \RecordProperties (\@bsphack/\@esphack).
+    pub space_hack: bool = false,
+    pub has_record: bool = false,
+    pub record_index: u64 = 0,
+    pub eval_items: Vec<TexPropertyEvalItem> = [],
+}
+
+// ---------- Low-level character, brace, clist, and formatting helpers ----------
+
+priv fn prop_step_len(src: str, i: u64) -> u64 {
+    let step = uni_utf8_len(src, i)
+    if step == 0 { 1 } else { step }
+}
+
+priv fn prop_trim_ws(s: str) -> str {
+    let lo: u64 = 0
+    let hi = s.len()
+    while lo < hi && uni_is_ascii_ws(s.byte(lo)) { lo += 1 }
+    while hi > lo && uni_is_ascii_ws(s.byte(hi - 1)) { hi -= 1 }
+    if lo >= hi { return "" }
+    s[lo..hi].clone()
+}
+
+priv fn prop_is_aux_cmd_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '@'
+}
+
+priv fn prop_format_i64(val: i64) -> str {
+    if val == 0 { return "0" }
+    if val == -9223372036854775807 - 1 { return "-9223372036854775808" }
+    let out = std.bytes.Bytes.new()
+    if val < 0 {
+        out.push_byte('-')
+        out.push_u64((-val).to_u64())
+    } else {
+        out.push_u64(val.to_u64())
+    }
+    out.into_str_lossy()
+}
+
+priv fn prop_skip_aux_ws_comments(src: str, start: u64) -> u64 {
+    let i = start
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '%' {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+        } else if uni_is_ascii_ws(b) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+// Read a balanced {...} group using standard LaTeX catcodes (used for .aux
+// files where spaces inside values like "\textbf  {1}" are significant).
+priv fn prop_read_aux_braced(src: str, start: u64) -> (bool, str, u64) {
+    let p = prop_skip_aux_ws_comments(src, start)
+    if p >= src.len() || src.byte(p) != '{' { return (false, "", start) }
+    let i = p + 1
+    let depth: u64 = 1
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '\\' && i + 1 < src.len() {
+            i += 1 + prop_step_len(src, i + 1)
+            continue
+        }
+        if b == '%' {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            depth -= 1
+            if depth == 0 { return (true, src[p + 1..i].clone(), i + 1) }
+        }
+        i += prop_step_len(src, i)
+    }
+    (false, "", start)
+}
+
+// Read a balanced {...} group honoring active TexStore catcodes (so
+// \ExplSyntaxOn / custom catcodes work accurately).
+priv fn prop_read_group(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    if !store.special_codes { return prop_read_aux_braced(src, start) }
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || tex_category(store, src.byte(p).to_u64()) != 1 {
+        return (false, "", start)
+    }
+    let i = p + 1
+    let depth: u64 = 1
+    while i < src.len() {
+        let cat = tex_category(store, src.byte(i).to_u64())
+        if cat == 0 {
+            i = tex_command_end(store, src, i)
+            continue
+        }
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 1 {
+            depth += 1
+        } else if cat == 2 {
+            depth -= 1
+            if depth == 0 { return (true, src[p + 1..i].clone(), i + 1) }
+        }
+        i += prop_step_len(src, i)
+    }
+    (false, "", start)
+}
+
+priv fn prop_read_arg(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 { return prop_read_group(store, src, p) }
+    if cat == 2 { return (false, "", start) }
+    let end = if cat == 0 { tex_command_end(store, src, p) } else { p + prop_step_len(src, p) }
+    (true, src[p..end].clone(), end)
+}
+
+priv fn prop_read_opt_bracket(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || src.byte(p) != '[' { return (false, "", start) }
+    let i = p + 1
+    let depth: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 0 {
+            i = tex_command_end(store, src, i)
+            continue
+        }
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 1 {
+            depth += 1
+        } else if cat == 2 && depth > 0 {
+            depth -= 1
+        } else if b == ']' && depth == 0 {
+            return (true, src[p + 1..i].clone(), i + 1)
+        }
+        i += prop_step_len(src, i)
+    }
+    (false, "", start)
+}
+
+// Read a variable control sequence name (for :nN / :nV). Accepts either \var
+// or a braced {\var}.
+priv fn prop_read_var_name(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 {
+        let (ok, inner, after) = prop_read_group(store, src, p)
+        if !ok { return (false, "", start) }
+        let q = tex_skip(store, inner, 0)
+        if q >= inner.len() || tex_category(store, inner.byte(q).to_u64()) != 0 {
+            return (false, "", start)
+        }
+        let end = tex_command_end(store, inner, q)
+        return (true, inner[q + 1..end].clone(), after)
+    }
+    if cat != 0 { return (false, "", start) }
+    let end = tex_command_end(store, src, p)
+    (true, src[p + 1..end].clone(), end)
+}
+
+priv fn prop_read_var_body(store: TexStore, raw_ref: str) -> (bool, str) {
+    let p = tex_skip(store, raw_ref, 0)
+    if p >= raw_ref.len() { return (false, "") }
+    let name = raw_ref.clone()
+    if tex_category(store, raw_ref.byte(p).to_u64()) == 0 {
+        let end = tex_command_end(store, raw_ref, p)
+        name = raw_ref[p + 1..end].clone()
+    } else {
+        name = prop_trim_ws(raw_ref)
+    }
+    if name.is_empty() { return (false, "") }
+    let idx = tex_resolve(store, name)
+    if idx >= store.rows.len() { return (false, "") }
+    let row = store.rows[idx]
+    if row.kind == TEX_MACRO && row.arity == 0 { return (true, row.body.clone()) }
+    if row.kind == TEX_TOKS { return (true, row.body.clone()) }
+    (false, "")
+}
+
+priv fn prop_split_clist(raw: str) -> Vec<str> {
+    let items: Vec<str> = []
+    let i: u64 = 0
+    let from: u64 = 0
+    let depth: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < raw.len() {
+            i += 1 + prop_step_len(raw, i + 1)
+            continue
+        }
+        if b == '{' {
+            depth += 1
+        } else if b == '}' && depth > 0 {
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            let item = prop_trim_ws(raw[from..i])
+            if !item.is_empty() { items.push(item) }
+            from = i + 1
+        }
+        i += prop_step_len(raw, i)
+    }
+    if from < raw.len() {
+        let tail = prop_trim_ws(raw[from..raw.len()])
+        if !tail.is_empty() { items.push(tail) }
+    }
+    items
+}
+
+priv fn prop_err(msg: str) -> TexPropertyStep {
+    TexPropertyStep { error: msg.clone() }
+}
+
+priv fn prop_out(next: u64, text: str, expand: bool) -> TexPropertyStep {
+    TexPropertyStep { next, text: text.clone(), expand }
+}
+
+priv fn prop_warn(mut state: TexProperties, msg: str) {
+    state.warnings.push(msg.clone())
+}
+
+// ---------- State lookup, initialization, and group scoping ----------
+
+priv fn prop_def_index(state: TexProperties, name: str) -> u64 {
+    for i in 0..state.defs.len() {
+        if state.defs[i].name == name { return i }
+    }
+    state.defs.len()
+}
+
+priv fn prop_aux_record_index(state: TexProperties, label: str) -> u64 {
+    for i in 0..state.aux_records.len() {
+        if state.aux_records[i].label == label { return i }
+    }
+    state.aux_records.len()
+}
+
+priv fn prop_item_index(items: Vec<TexPropertyValue>, prop: str) -> u64 {
+    for i in 0..items.len() {
+        if items[i].prop == prop { return i }
+    }
+    items.len()
+}
+
+priv fn prop_label_known(state: TexProperties, label: str) -> bool {
+    for existing in state.known_labels {
+        if existing == label { return true }
+    }
+    false
+}
+
+priv fn prop_register_known_label(mut state: TexProperties, label: str) -> bool {
+    if prop_label_known(state, label) { return true }
+    state.known_labels.push(label.clone())
+    false
+}
+
+priv fn prop_upsert_item(mut items: Vec<TexPropertyValue>, prop: str, value: str) {
+    let idx = prop_item_index(items, prop)
+    if idx < items.len() {
+        items[idx].value = value.clone()
+    } else {
+        items.push(TexPropertyValue { prop: prop.clone(), value: value.clone() })
+    }
+}
+
+priv fn prop_add_predeclared(mut state: TexProperties, name: str, shipout: bool, default_val: str, code: str) {
+    if prop_def_index(state, name) < state.defs.len() { return }
+    state.defs.push(TexPropertyDef { name: name.clone(), shipout, default_val: default_val.clone(), code: code.clone() })
+}
+
+// Register the 10 predeclared LaTeX2e kernel properties (ltproperties.dtx).
+pub fn tex_property_init(mut state: TexProperties) {
+    if state.initialized { return }
+    state.initialized = true
+    prop_add_predeclared(mut state, "abspage", true, "0", "\\int_use:N \\g_shipout_readonly_int")
+    prop_add_predeclared(mut state, "page", true, "0", "\\thepage")
+    prop_add_predeclared(mut state, "pagenum", true, "0", "\\the \\value { page }")
+    prop_add_predeclared(mut state, "label", false, "??", "\\@currentlabel")
+    prop_add_predeclared(mut state, "title", false, "\\exp_not:n { \\textbf { ?? } }", "\\@currentlabelname")
+    prop_add_predeclared(mut state, "target", false, "", "\\@currentHref")
+    prop_add_predeclared(mut state, "pagetarget", true, "", "\\@currentHpage")
+    prop_add_predeclared(mut state, "counter", false, "", "\\@currentcounter")
+    prop_add_predeclared(mut state, "xpos", true, "0", "\\int_use:N \\tex_lastxpos:D")
+    prop_add_predeclared(mut state, "ypos", true, "0", "\\int_use:N \\tex_lastypos:D")
+}
+
+// Local flag scoping for l__property_ref_flag.
+pub fn tex_property_group_open(mut state: TexProperties) {
+    state.ref_flag_stack.push(state.ref_flag_raised)
+}
+
+pub fn tex_property_group_close(mut state: TexProperties) {
+    if state.ref_flag_stack.is_empty() { return }
+    let idx = state.ref_flag_stack.len() - 1
+    state.ref_flag_raised = state.ref_flag_stack[idx]
+    state.ref_flag_stack.truncate(idx)
+}
+
+pub fn tex_property_exists(mut state: TexProperties, name: str) -> bool {
+    tex_property_init(mut state)
+    prop_def_index(state, name) < state.defs.len()
+}
+
+pub fn tex_property_label_exists(state: TexProperties, label: str) -> bool {
+    prop_label_known(state, label)
+}
+
+pub fn tex_property_is_recorded(state: TexProperties, label: str, prop: str) -> bool {
+    let idx = prop_aux_record_index(state, label)
+    if idx >= state.aux_records.len() { return false }
+    prop_item_index(state.aux_records[idx].items, prop) < state.aux_records[idx].items.len()
+}
+
+priv fn prop_eval_builtin(name: str, ctx: TexPropertyContext) -> (bool, str) {
+    if name == "abspage" {
+        let v: u64 = if ctx.abspage == 0 { 1 } else { ctx.abspage }
+        return (true, "$v")
+    }
+    if name == "page" {
+        if !ctx.thepage.is_empty() { return (true, ctx.thepage.clone()) }
+        let p: u64 = if ctx.page == 0 { 1 } else { ctx.page }
+        return (true, "$p")
+    }
+    if name == "pagenum" {
+        if !ctx.pagenum.is_empty() { return (true, ctx.pagenum.clone()) }
+        let p: u64 = if ctx.page == 0 { 1 } else { ctx.page }
+        return (true, "$p")
+    }
+    if name == "label" { return (true, ctx.current_label.clone()) }
+    if name == "title" { return (true, ctx.current_title.clone()) }
+    if name == "target" { return (true, ctx.current_href.clone()) }
+    if name == "pagetarget" { return (true, ctx.current_hpage.clone()) }
+    if name == "counter" { return (true, ctx.current_counter.clone()) }
+    if name == "xpos" { return (true, prop_format_i64(ctx.last_xpos)) }
+    if name == "ypos" { return (true, prop_format_i64(ctx.last_ypos)) }
+    (false, "")
+}
+
+priv fn prop_is_builtin_default_code(name: str, code: str) -> bool {
+    if name == "abspage" { return code == "\\int_use:N \\g_shipout_readonly_int" }
+    if name == "page" { return code == "\\thepage" }
+    if name == "pagenum" { return code == "\\the \\value { page }" }
+    if name == "label" { return code == "\\@currentlabel" }
+    if name == "title" { return code == "\\@currentlabelname" }
+    if name == "target" { return code == "\\@currentHref" }
+    if name == "pagetarget" { return code == "\\@currentHpage" }
+    if name == "counter" { return code == "\\@currentcounter" }
+    if name == "xpos" { return code == "\\int_use:N \\tex_lastxpos:D" }
+    if name == "ypos" { return code == "\\int_use:N \\tex_lastypos:D" }
+    false
+}
+
+priv fn prop_declare(mut state: TexProperties, name: str, setpoint: str, default_val: str, code: str, allow_overwrite: bool) -> str {
+    tex_property_init(mut state)
+    let key = prop_trim_ws(name)
+    let idx = prop_def_index(state, key)
+    if !allow_overwrite && idx < state.defs.len() {
+        return "Property '$key' has already been declared."
+    }
+    let sp = prop_trim_ws(setpoint)
+    let shipout = false
+    if sp == "now" {
+        shipout = false
+    } else if sp == "shipout" {
+        shipout = true
+    } else {
+        return "Unknown keyword '$sp' for setting property '$key'."
+    }
+    let def = TexPropertyDef { name: key, shipout, default_val: default_val.clone(), code: code.clone() }
+    if idx < state.defs.len() {
+        state.defs[idx] = move def
+    } else {
+        state.defs.push(move def)
+    }
+    ""
+}
+
+// ---------- Auxiliary file serialization & deserialization ----------
+
+pub fn tex_property_serialize_data(items: Vec<TexPropertyValue>) -> str {
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        out.push_byte('{')
+        out.push_str(item.prop)
+        out.push_str("}{")
+        out.push_str(item.value)
+        out.push_byte('}')
+    }
+    out.into_str_lossy()
+}
+
+pub fn tex_property_parse_aux_data(data: str) -> Vec<TexPropertyValue> {
+    let out: Vec<TexPropertyValue> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let p = prop_skip_aux_ws_comments(data, i)
+        if p >= data.len() { break }
+        let (ok_k, key, a1) = prop_read_aux_braced(data, p)
+        if !ok_k { break }
+        let (ok_v, val, a2) = prop_read_aux_braced(data, a1)
+        if !ok_v { break }
+        out.push(TexPropertyValue { prop: key, value: val })
+        i = a2
+    }
+    out
+}
+
+pub fn tex_property_format_aux_record(rec: TexPropertyRecord) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\\new@label@record{")
+    out.push_str(rec.label)
+    out.push_str("}{")
+    if !rec.raw_data.is_empty() {
+        out.push_str(rec.raw_data)
+    } else {
+        out.push_str(tex_property_serialize_data(rec.items))
+    }
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+pub fn tex_property_write_aux_records(state: TexProperties) -> str {
+    let out = std.bytes.Bytes.new()
+    for rec in state.written_records {
+        out.push_str(tex_property_format_aux_record(rec))
+    }
+    out.into_str_lossy()
+}
+
+// Register a standard \label / \newlabel in the shared r@<label> namespace.
+pub fn tex_property_register_standard_label(mut state: TexProperties, label: str) {
+    let key = prop_trim_ws(label)
+    if key.is_empty() { return }
+    if prop_register_known_label(mut state, key) {
+        state.multiple_labels = true
+        prop_warn(mut state, "LaTeX Warning: Label `$key' multiply defined.")
+    }
+}
+
+// Exact \new@label@record{label}{data} semantics from ltproperties.dtx:
+// first definition populates r@<label>; subsequent definitions warn multiply
+// defined and leave r@<label> untouched, while still merging/overwriting
+// individual property entries in g_@@_label_<label>_<prop>_tl.
+pub fn tex_property_load_record(mut state: TexProperties, label: str, data: str) {
+    tex_property_init(mut state)
+    let key = prop_trim_ws(label)
+    if key.is_empty() { return }
+    let parsed = tex_property_parse_aux_data(data)
+    let dup = prop_register_known_label(mut state, key)
+    if dup {
+        state.multiple_labels = true
+        prop_warn(mut state, "LaTeX Warning: Label `$key' multiply defined.")
+    }
+    let idx = prop_aux_record_index(state, key)
+    if idx < state.aux_records.len() {
+        for item in parsed {
+            prop_upsert_item(mut state.aux_records[idx].items, item.prop, item.value)
+        }
+    } else {
+        state.aux_records.push(TexPropertyRecord {
+            label: key,
+            items: parsed,
+            raw_data: data.clone(),
+            from_aux: true,
+        })
+    }
+}
+
+// Exact \@kernel@new@label@record@testdef{label}{data} semantics.
+pub fn tex_property_testdef_record(mut state: TexProperties, label: str, data: str) -> bool {
+    let key = prop_trim_ws(label)
+    let idx = prop_aux_record_index(state, key)
+    if idx >= state.aux_records.len() || state.aux_records[idx].raw_data != data {
+        state.labels_changed = true
+        return true
+    }
+    false
+}
+
+priv fn prop_scan_aux_records(aux_text: str, mut state: TexProperties, testdef: bool) -> bool {
+    let changed = false
+    let n = aux_text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = aux_text.byte(i)
+        if b == '%' {
+            while i < n && aux_text.byte(i) != 10 && aux_text.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if b == '\\' && i + 1 < n {
+            if !prop_is_aux_cmd_char(aux_text.byte(i + 1)) {
+                i += 1 + prop_step_len(aux_text, i + 1)
+                continue
+            }
+            let start = i + 1
+            let j = start
+            while j < n && prop_is_aux_cmd_char(aux_text.byte(j)) { j += 1 }
+            let cmd = aux_text[start..j]
+            if cmd == "new@label@record" {
+                let (ok_k, key, a1) = prop_read_aux_braced(aux_text, j)
+                if ok_k {
+                    let (ok_d, data, a2) = prop_read_aux_braced(aux_text, a1)
+                    if ok_d {
+                        if testdef {
+                            if tex_property_testdef_record(mut state, key, data) { changed = true }
+                        } else {
+                            tex_property_load_record(mut state, key, data)
+                        }
+                        i = a2
+                        continue
+                    }
+                }
+            } else if !testdef && cmd == "newlabel" {
+                let (ok_k, key, a1) = prop_read_aux_braced(aux_text, j)
+                if ok_k {
+                    let (ok_d, _, a2) = prop_read_aux_braced(aux_text, a1)
+                    if ok_d {
+                        tex_property_register_standard_label(mut state, key)
+                        i = a2
+                        continue
+                    }
+                }
+            }
+            i = j
+            continue
+        }
+        i += prop_step_len(aux_text, i)
+    }
+    changed
+}
+
+pub fn tex_property_merge_aux(mut state: TexProperties, aux_text: str) {
+    tex_property_init(mut state)
+    let _ = prop_scan_aux_records(aux_text, mut state, false)
+}
+
+pub fn tex_property_parse_aux(aux_text: str) -> TexProperties {
+    let state = TexProperties {}
+    tex_property_merge_aux(mut state, aux_text)
+    state
+}
+
+// Compare all \new@label@record entries in aux_text against the loaded state.
+// Sets state.labels_changed when any record is added or modified.
+pub fn tex_property_testdef_aux(mut state: TexProperties, aux_text: str) -> bool {
+    prop_scan_aux_records(aux_text, mut state, true)
+}
+
+// End-of-document summary warnings matching ltmiscen.dtx / ltproperties.dtx.
+pub fn tex_property_end_warnings(state: TexProperties) -> Vec<str> {
+    let out: Vec<str> = []
+    if state.ref_undefined {
+        out.push("LaTeX Warning: There were undefined references.")
+    }
+    if state.labels_changed {
+        out.push("LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.")
+    }
+    if state.multiple_labels {
+        out.push("LaTeX Warning: There were multiply-defined labels.")
+    }
+    out
+}
+
+// ---------- Recording and shipout finalization ----------
+
+priv fn prop_record_list(mut state: TexProperties, label: str, clist_raw: str, ctx: TexPropertyContext, offset: u64, next: u64, space_hack: bool) -> TexPropertyStep {
+    tex_property_init(mut state)
+    let clean_label = prop_trim_ws(label)
+    let names = prop_split_clist(clist_raw)
+    let items: Vec<TexPropertyValue> = []
+    let eval_items: Vec<TexPropertyEvalItem> = []
+    let has_pending_shipout = false
+
+    for pname in names {
+        let idx = prop_def_index(state, pname)
+        if idx >= state.defs.len() {
+            return prop_err("Property '$pname' not declared.")
+        }
+        let def = state.defs[idx]
+        if def.shipout {
+            has_pending_shipout = true
+            let value = ""
+            if prop_is_builtin_default_code(pname, def.code) {
+                let (ok, builtin) = prop_eval_builtin(pname, ctx)
+                if ok { value = builtin }
+            }
+            items.push(TexPropertyValue { prop: pname.clone(), value })
+            eval_items.push(TexPropertyEvalItem { prop: pname.clone(), code: def.code.clone(), shipout: true })
+        } else {
+            let value = def.code.clone()
+            let needs_eval = false
+            if prop_is_builtin_default_code(pname, def.code) {
+                let (ok, builtin) = prop_eval_builtin(pname, ctx)
+                if ok { value = builtin }
+            } else if def.code.contains("\\") {
+                needs_eval = true
+            }
+            items.push(TexPropertyValue { prop: pname.clone(), value: value.clone() })
+            if needs_eval {
+                eval_items.push(TexPropertyEvalItem { prop: pname.clone(), code: def.code.clone(), shipout: false, value })
+            }
+        }
+    }
+
+    let raw_data = tex_property_serialize_data(items)
+    let record_index = state.written_records.len()
+    state.written_records.push(TexPropertyRecord {
+        label: clean_label,
+        items,
+        raw_data,
+        offset,
+        page: ctx.page,
+        pending_shipout: has_pending_shipout,
+        from_aux: false,
+    })
+
+    TexPropertyStep {
+        next,
+        space_hack,
+        has_record: true,
+        record_index,
+        eval_items,
+    }
+}
+
+// Update recorded property values after caller expands custom property code.
+pub fn tex_property_commit_values(mut state: TexProperties, record_index: u64, values: Vec<TexPropertyValue>) {
+    if record_index >= state.written_records.len() { return }
+    for pair in values {
+        prop_upsert_item(mut state.written_records[record_index].items, pair.prop, pair.value)
+    }
+    state.written_records[record_index].raw_data = tex_property_serialize_data(state.written_records[record_index].items)
+}
+
+// Resolve deferred "shipout" properties for one recorded label once layout has
+// placed it on a physical page. Returns custom shipout properties whose code
+// still requires caller-side macro expansion.
+pub fn tex_property_finalize_shipout(mut state: TexProperties, record_index: u64, ctx: TexPropertyContext) -> Vec<TexPropertyEvalItem> {
+    let custom: Vec<TexPropertyEvalItem> = []
+    if record_index >= state.written_records.len() { return custom }
+    state.written_records[record_index].page = ctx.page
+    state.written_records[record_index].pending_shipout = false
+    let n = state.written_records[record_index].items.len()
+    for i in 0..n {
+        let pname = state.written_records[record_index].items[i].prop.clone()
+        let didx = prop_def_index(state, pname)
+        if didx >= state.defs.len() || !state.defs[didx].shipout { continue }
+        let def = state.defs[didx]
+        if prop_is_builtin_default_code(pname, def.code) {
+            let (ok, val) = prop_eval_builtin(pname, ctx)
+            if ok { state.written_records[record_index].items[i].value = val }
+        } else {
+            state.written_records[record_index].items[i].value = def.code.clone()
+            if def.code.contains("\\") {
+                custom.push(TexPropertyEvalItem { prop: pname, code: def.code.clone(), shipout: true, value: def.code.clone() })
+            }
+        }
+    }
+    state.written_records[record_index].raw_data = tex_property_serialize_data(state.written_records[record_index].items)
+    custom
+}
+
+pub fn tex_property_finalize_all_shipouts(mut state: TexProperties, ctx: TexPropertyContext) {
+    for i in 0..state.written_records.len() {
+        if state.written_records[i].pending_shipout {
+            let _ = tex_property_finalize_shipout(mut state, i, ctx)
+        }
+    }
+}
+
+// ---------- Lookup and warning helpers ----------
+
+priv fn prop_lookup_ref(mut state: TexProperties, label: str, prop: str, has_local_default: bool, local_default: str, protect_item: bool, next: u64) -> TexPropertyStep {
+    tex_property_init(mut state)
+    let clean_label = prop_trim_ws(label)
+    let clean_prop = prop_trim_ws(prop)
+    let ridx = prop_aux_record_index(state, clean_label)
+    if ridx < state.aux_records.len() {
+        let iidx = prop_item_index(state.aux_records[ridx].items, clean_prop)
+        if iidx < state.aux_records[ridx].items.len() {
+            let value = state.aux_records[ridx].items[iidx].value.clone()
+            // \property_item:* returns \exp_not:n-protected tokens (expand: false).
+            return prop_out(next, value, !protect_item)
+        }
+    }
+    if !protect_item {
+        state.ref_flag_raised = true
+    }
+    let didx = prop_def_index(state, clean_prop)
+    if didx >= state.defs.len() {
+        return prop_err("Property '$clean_prop' not declared.")
+    }
+    if has_local_default {
+        return prop_out(next, local_default.clone(), true)
+    }
+    prop_out(next, state.defs[didx].default_val.clone(), true)
+}
+
+priv fn prop_warn_undefined(mut state: TexProperties, label: str, prop: str, check_prop: bool, ctx: TexPropertyContext, next: u64) -> TexPropertyStep {
+    tex_property_init(mut state)
+    let clean_label = prop_trim_ws(label)
+    let clean_prop = prop_trim_ws(prop)
+    let page_str = if !ctx.thepage.is_empty() { ctx.thepage.clone() } else { "${ctx.page}" }
+    if !prop_label_known(state, clean_label) {
+        state.ref_undefined = true
+        let msg = "LaTeX Warning: Reference `$clean_label' on page $page_str undefined"
+        prop_warn(mut state, msg)
+        return TexPropertyStep { next, warning: msg.clone(), log: msg, echo: true }
+    }
+    if check_prop && !tex_property_is_recorded(state, clean_label, clean_prop) {
+        state.ref_undefined = true
+        let msg = "LaTeX Warning: Property `$clean_prop' undefined for reference `$clean_label' on page $page_str"
+        prop_warn(mut state, msg)
+        return TexPropertyStep { next, warning: msg.clone(), log: msg, echo: true }
+    }
+    TexPropertyStep { next }
+}
+
+priv fn prop_bool_step(next: u64, yes: bool, mode: str, t_branch: str, f_branch: str) -> TexPropertyStep {
+    if mode == "p" {
+        return prop_out(next, if yes { "\\c_true_bool" } else { "\\c_false_bool" }, false)
+    }
+    if mode == "TF" {
+        return prop_out(next, if yes { t_branch.clone() } else { f_branch.clone() }, true)
+    }
+    if mode == "T" {
+        return prop_out(next, if yes { t_branch.clone() } else { "" }, yes)
+    }
+    prop_out(next, if !yes { f_branch.clone() } else { "" }, !yes)
+}
+
+// ---------- Public command recognition & staged expansion planning ----------
+
+pub fn tex_property_is_expandable(cmd: str) -> bool {
+    cmd == "RefProperty"
+        || cmd == "property_ref:nn" || cmd == "property_ref:ee"
+        || cmd == "property_ref:nnn" || cmd == "property_ref:een"
+        || cmd == "property_item:nn" || cmd == "property_item:ee"
+        || cmd == "property_item:nnn" || cmd == "property_item:een"
+        || cmd == "IfPropertyExistsTF" || cmd == "IfPropertyExistsT" || cmd == "IfPropertyExistsF"
+        || cmd == "IfLabelExistsTF" || cmd == "IfLabelExistsT" || cmd == "IfLabelExistsF"
+        || cmd == "IfPropertyRecordedTF" || cmd == "IfPropertyRecordedT" || cmd == "IfPropertyRecordedF"
+        || cmd == "property_if_exist_p:n" || cmd == "property_if_exist_p:e"
+        || cmd == "property_if_exist:nTF" || cmd == "property_if_exist:nT" || cmd == "property_if_exist:nF"
+        || cmd == "property_if_exist:eTF" || cmd == "property_if_exist:eT" || cmd == "property_if_exist:eF"
+        || cmd == "property_if_recorded_p:n" || cmd == "property_if_recorded_p:e"
+        || cmd == "property_if_recorded:nTF" || cmd == "property_if_recorded:nT" || cmd == "property_if_recorded:nF"
+        || cmd == "property_if_recorded:eTF" || cmd == "property_if_recorded:eT" || cmd == "property_if_recorded:eF"
+        || cmd == "property_if_recorded_p:nn" || cmd == "property_if_recorded_p:ee"
+        || cmd == "property_if_recorded:nnTF" || cmd == "property_if_recorded:nnT" || cmd == "property_if_recorded:nnF"
+        || cmd == "property_if_recorded:eeTF" || cmd == "property_if_recorded:eeT" || cmd == "property_if_recorded:eeF"
+}
+
+pub fn tex_property_is_command(cmd: str) -> bool {
+    tex_property_is_expandable(cmd)
+        || cmd == "NewProperty" || cmd == "SetProperty"
+        || cmd == "property_new:nnnn" || cmd == "property_gset:nnnn"
+        || cmd == "RecordProperties"
+        || cmd == "property_record:nn" || cmd == "property_record:nN"
+        || cmd == "property_record:nV" || cmd == "property_record:ee"
+        || cmd == "property_record:oo"
+        || cmd == "RefUndefinedWarn"
+        || cmd == "property_ref_undefined_warn:"
+        || cmd == "property_ref_undefined_warn:n" || cmd == "property_ref_undefined_warn:e"
+        || cmd == "property_ref_undefined_warn:nn" || cmd == "property_ref_undefined_warn:ee"
+        || cmd == "new@label@record"
+        || cmd == "@kernel@new@label@record@testdef"
+}
+
+priv fn prop_cond_info(cmd: str) -> (bool, u64, u8, str) {
+    // Returns (matched, target_arity, expand_mode, branch_mode).
+    if cmd == "IfPropertyExistsTF" { return (true, 1, PROP_EXPAND_FULL, "TF") }
+    if cmd == "IfPropertyExistsT" { return (true, 1, PROP_EXPAND_FULL, "T") }
+    if cmd == "IfPropertyExistsF" { return (true, 1, PROP_EXPAND_FULL, "F") }
+    if cmd == "IfLabelExistsTF" { return (true, 1, PROP_EXPAND_FULL, "TF") }
+    if cmd == "IfLabelExistsT" { return (true, 1, PROP_EXPAND_FULL, "T") }
+    if cmd == "IfLabelExistsF" { return (true, 1, PROP_EXPAND_FULL, "F") }
+    if cmd == "IfPropertyRecordedTF" { return (true, 2, PROP_EXPAND_FULL, "TF") }
+    if cmd == "IfPropertyRecordedT" { return (true, 2, PROP_EXPAND_FULL, "T") }
+    if cmd == "IfPropertyRecordedF" { return (true, 2, PROP_EXPAND_FULL, "F") }
+
+    if cmd == "property_if_exist_p:n" { return (true, 1, PROP_EXPAND_NONE, "p") }
+    if cmd == "property_if_exist_p:e" { return (true, 1, PROP_EXPAND_FULL, "p") }
+    if cmd == "property_if_exist:nTF" { return (true, 1, PROP_EXPAND_NONE, "TF") }
+    if cmd == "property_if_exist:nT" { return (true, 1, PROP_EXPAND_NONE, "T") }
+    if cmd == "property_if_exist:nF" { return (true, 1, PROP_EXPAND_NONE, "F") }
+    if cmd == "property_if_exist:eTF" { return (true, 1, PROP_EXPAND_FULL, "TF") }
+    if cmd == "property_if_exist:eT" { return (true, 1, PROP_EXPAND_FULL, "T") }
+    if cmd == "property_if_exist:eF" { return (true, 1, PROP_EXPAND_FULL, "F") }
+
+    if cmd == "property_if_recorded_p:n" { return (true, 1, PROP_EXPAND_NONE, "p") }
+    if cmd == "property_if_recorded_p:e" { return (true, 1, PROP_EXPAND_FULL, "p") }
+    if cmd == "property_if_recorded:nTF" { return (true, 1, PROP_EXPAND_NONE, "TF") }
+    if cmd == "property_if_recorded:nT" { return (true, 1, PROP_EXPAND_NONE, "T") }
+    if cmd == "property_if_recorded:nF" { return (true, 1, PROP_EXPAND_NONE, "F") }
+    if cmd == "property_if_recorded:eTF" { return (true, 1, PROP_EXPAND_FULL, "TF") }
+    if cmd == "property_if_recorded:eT" { return (true, 1, PROP_EXPAND_FULL, "T") }
+    if cmd == "property_if_recorded:eF" { return (true, 1, PROP_EXPAND_FULL, "F") }
+
+    if cmd == "property_if_recorded_p:nn" { return (true, 2, PROP_EXPAND_NONE, "p") }
+    if cmd == "property_if_recorded_p:ee" { return (true, 2, PROP_EXPAND_FULL, "p") }
+    if cmd == "property_if_recorded:nnTF" { return (true, 2, PROP_EXPAND_NONE, "TF") }
+    if cmd == "property_if_recorded:nnT" { return (true, 2, PROP_EXPAND_NONE, "T") }
+    if cmd == "property_if_recorded:nnF" { return (true, 2, PROP_EXPAND_NONE, "F") }
+    if cmd == "property_if_recorded:eeTF" { return (true, 2, PROP_EXPAND_FULL, "TF") }
+    if cmd == "property_if_recorded:eeT" { return (true, 2, PROP_EXPAND_FULL, "T") }
+    if cmd == "property_if_recorded:eeF" { return (true, 2, PROP_EXPAND_FULL, "F") }
+    (false, 0, PROP_EXPAND_NONE, "")
+}
+
+priv fn prop_push_arg(mut plan: TexPropertyArgPlan, val: str, mode: u8) {
+    plan.args.push(val.clone())
+    plan.modes.push(mode)
+}
+
+// Parse arguments for a property command and annotate which arguments need
+// expansion (PROP_EXPAND_FULL / PROP_EXPAND_ONCE) or variable lookup
+// (PROP_EXPAND_VAR). Caller expands any marked args and calls
+// tex_property_dispatch_expanded.
+pub fn tex_property_arg_plan(store: TexStore, cmd: str, src: str, after: u64) -> TexPropertyArgPlan {
+    let plan = TexPropertyArgPlan { next: after }
+    if !tex_property_is_command(cmd) { return plan }
+    plan.handled = true
+
+    if cmd == "property_ref_undefined_warn:" {
+        return plan
+    }
+
+    if cmd == "NewProperty" || cmd == "SetProperty" || cmd == "property_new:nnnn" || cmd == "property_gset:nnnn" {
+        let (ok1, a1, p1) = prop_read_arg(store, src, after)
+        let (ok2, a2, p2) = prop_read_arg(store, src, p1)
+        let (ok3, a3, p3) = prop_read_arg(store, src, p2)
+        let (ok4, a4, p4) = prop_read_arg(store, src, p3)
+        if !ok1 || !ok2 || !ok3 || !ok4 {
+            plan.error = "Missing arguments for \\$cmd"
+            return plan
+        }
+        let m1 = if cmd == "NewProperty" || cmd == "SetProperty" { PROP_EXPAND_FULL } else { PROP_EXPAND_NONE }
+        prop_push_arg(mut plan, a1, m1)
+        prop_push_arg(mut plan, a2, PROP_EXPAND_NONE)
+        prop_push_arg(mut plan, a3, PROP_EXPAND_NONE)
+        prop_push_arg(mut plan, a4, PROP_EXPAND_NONE)
+        plan.next = p4
+        return plan
+    }
+
+    if cmd == "RecordProperties" || cmd == "property_record:nn" || cmd == "property_record:ee" || cmd == "property_record:oo" {
+        let (ok1, a1, p1) = prop_read_arg(store, src, after)
+        let (ok2, a2, p2) = prop_read_arg(store, src, p1)
+        if !ok1 || !ok2 {
+            plan.error = "Missing arguments for \\$cmd"
+            return plan
+        }
+        let mode = if cmd == "RecordProperties" || cmd == "property_record:ee" { PROP_EXPAND_FULL }
+            else if cmd == "property_record:oo" { PROP_EXPAND_ONCE }
+            else { PROP_EXPAND_NONE }
+        prop_push_arg(mut plan, a1, mode)
+        prop_push_arg(mut plan, a2, mode)
+        plan.next = p2
+        return plan
+    }
+
+    if cmd == "property_record:nN" || cmd == "property_record:nV" {
+        let (ok1, a1, p1) = prop_read_arg(store, src, after)
+        let (ok2, var_name, p2) = prop_read_var_name(store, src, p1)
+        if !ok1 || !ok2 {
+            plan.error = "Missing arguments for \\$cmd"
+            return plan
+        }
+        prop_push_arg(mut plan, a1, PROP_EXPAND_NONE)
+        prop_push_arg(mut plan, var_name, PROP_EXPAND_VAR)
+        plan.next = p2
+        return plan
+    }
+
+    if cmd == "RefProperty" {
+        let (has_opt, opt, p0) = prop_read_opt_bracket(store, src, after)
+        let (ok1, a1, p1) = prop_read_arg(store, src, if has_opt { p0 } else { after })
+        let (ok2, a2, p2) = prop_read_arg(store, src, p1)
+        if !ok1 || !ok2 {
+            plan.error = "Missing arguments for \\RefProperty"
+            return plan
+        }
+        plan.has_opt = has_opt
+        if has_opt { prop_push_arg(mut plan, opt, PROP_EXPAND_NONE) }
+        prop_push_arg(mut plan, a1, PROP_EXPAND_FULL)
+        prop_push_arg(mut plan, a2, PROP_EXPAND_FULL)
+        plan.next = p2
+        return plan
+    }
+
+    if cmd == "property_ref:nn" || cmd == "property_ref:ee" || cmd == "property_item:nn" || cmd == "property_item:ee" {
+        let (ok1, a1, p1) = prop_read_arg(store, src, after)
+        let (ok2, a2, p2) = prop_read_arg(store, src, p1)
+        if !ok1 || !ok2 {
+            plan.error = "Missing arguments for \\$cmd"
+            return plan
+        }
+        let mode = if cmd.ends_with(":ee") { PROP_EXPAND_FULL } else { PROP_EXPAND_NONE }
+        prop_push_arg(mut plan, a1, mode)
+        prop_push_arg(mut plan, a2, mode)
+        plan.next = p2
+        return plan
+    }
+
+    if cmd == "property_ref:nnn" || cmd == "property_ref:een" || cmd == "property_item:nnn" || cmd == "property_item:een" {
+        let (ok1, a1, p1) = prop_read_arg(store, src, after)
+        let (ok2, a2, p2) = prop_read_arg(store, src, p1)
+        let (ok3, a3, p3) = prop_read_arg(store, src, p2)
+        if !ok1 || !ok2 || !ok3 {
+            plan.error = "Missing arguments for \\$cmd"
+            return plan
+        }
+        let mode = if cmd.ends_with(":een") { PROP_EXPAND_FULL } else { PROP_EXPAND_NONE }
+        prop_push_arg(mut plan, a1, mode)
+        prop_push_arg(mut plan, a2, mode)
+        prop_push_arg(mut plan, a3, PROP_EXPAND_NONE)
+        plan.next = p3
+        return plan
+    }
+
+    if cmd == "property_ref_undefined_warn:n" || cmd == "property_ref_undefined_warn:e" {
+        let (ok1, a1, p1) = prop_read_arg(store, src, after)
+        if !ok1 {
+            plan.error = "Missing argument for \\$cmd"
+            return plan
+        }
+        let mode = if cmd.ends_with(":e") { PROP_EXPAND_FULL } else { PROP_EXPAND_NONE }
+        prop_push_arg(mut plan, a1, mode)
+        plan.next = p1
+        return plan
+    }
+
+    if cmd == "RefUndefinedWarn" || cmd == "property_ref_undefined_warn:nn" || cmd == "property_ref_undefined_warn:ee" {
+        let (ok1, a1, p1) = prop_read_arg(store, src, after)
+        let (ok2, a2, p2) = prop_read_arg(store, src, p1)
+        if !ok1 || !ok2 {
+            plan.error = "Missing arguments for \\$cmd"
+            return plan
+        }
+        let mode = if cmd == "RefUndefinedWarn" || cmd.ends_with(":ee") { PROP_EXPAND_FULL } else { PROP_EXPAND_NONE }
+        prop_push_arg(mut plan, a1, mode)
+        prop_push_arg(mut plan, a2, mode)
+        plan.next = p2
+        return plan
+    }
+
+    if cmd == "new@label@record" || cmd == "@kernel@new@label@record@testdef" {
+        let (ok1, a1, p1) = prop_read_aux_braced(src, after)
+        let (ok2, a2, p2) = prop_read_aux_braced(src, p1)
+        if !ok1 || !ok2 {
+            plan.error = "Missing arguments for \\$cmd"
+            return plan
+        }
+        prop_push_arg(mut plan, a1, PROP_EXPAND_NONE)
+        prop_push_arg(mut plan, a2, PROP_EXPAND_NONE)
+        plan.next = p2
+        return plan
+    }
+
+    let (is_cond, arity, exp_mode, bmode) = prop_cond_info(cmd)
+    if is_cond {
+        let cur = after
+        for _ in 0..arity {
+            let (ok, val, p) = prop_read_arg(store, src, cur)
+            if !ok {
+                plan.error = "Missing condition argument for \\$cmd"
+                return plan
+            }
+            prop_push_arg(mut plan, val, exp_mode)
+            cur = p
+        }
+        if bmode == "TF" {
+            let (ok_t, t_val, pt) = prop_read_arg(store, src, cur)
+            let (ok_f, f_val, pf) = prop_read_arg(store, src, pt)
+            if !ok_t || !ok_f {
+                plan.error = "Missing conditional branches for \\$cmd"
+                return plan
+            }
+            prop_push_arg(mut plan, t_val, PROP_EXPAND_NONE)
+            prop_push_arg(mut plan, f_val, PROP_EXPAND_NONE)
+            cur = pf
+        } else if bmode == "T" || bmode == "F" {
+            let (ok_b, b_val, pb) = prop_read_arg(store, src, cur)
+            if !ok_b {
+                plan.error = "Missing conditional branch for \\$cmd"
+                return plan
+            }
+            prop_push_arg(mut plan, b_val, PROP_EXPAND_NONE)
+            cur = pb
+        }
+        plan.next = cur
+    }
+    plan
+}
+
+// Execute a property command given already-parsed (and, where requested by
+// tex_property_arg_plan, already-expanded) argument values.
+pub fn tex_property_dispatch_expanded(
+    store: TexStore,
+    mut state: TexProperties,
+    ctx: TexPropertyContext,
+    cmd: str,
+    args: Vec<str>,
+    has_opt: bool,
+    next: u64,
+    offset: u64,
+) -> TexPropertyStep {
+    tex_property_init(mut state)
+
+    if cmd == "NewProperty" || cmd == "SetProperty" || cmd == "property_new:nnnn" || cmd == "property_gset:nnnn" {
+        if args.len() < 4 { return prop_err("Missing arguments for \\$cmd") }
+        let allow_overwrite = cmd == "SetProperty" || cmd == "property_gset:nnnn"
+        let err = prop_declare(mut state, args[0], args[1], args[2], args[3], allow_overwrite)
+        if !err.is_empty() { return prop_err(err) }
+        return TexPropertyStep { next }
+    }
+
+    if cmd == "RecordProperties" || cmd == "property_record:nn" || cmd == "property_record:ee" || cmd == "property_record:oo" {
+        if args.len() < 2 { return prop_err("Missing arguments for \\$cmd") }
+        return prop_record_list(mut state, args[0], args[1], ctx, offset, next, cmd == "RecordProperties")
+    }
+
+    if cmd == "property_record:nN" || cmd == "property_record:nV" {
+        if args.len() < 2 { return prop_err("Missing arguments for \\$cmd") }
+        let (ok, val) = prop_read_var_body(store, args[1])
+        if !ok { return prop_err("Undefined clist variable '${args[1]}' in \\$cmd") }
+        return prop_record_list(mut state, args[0], val, ctx, offset, next, false)
+    }
+
+    if cmd == "RefProperty" {
+        if has_opt {
+            if args.len() < 3 { return prop_err("Missing arguments for \\RefProperty") }
+            return prop_lookup_ref(mut state, args[1], args[2], true, args[0], false, next)
+        }
+        if args.len() < 2 { return prop_err("Missing arguments for \\RefProperty") }
+        return prop_lookup_ref(mut state, args[0], args[1], false, "", false, next)
+    }
+
+    if cmd == "property_ref:nn" || cmd == "property_ref:ee" {
+        if args.len() < 2 { return prop_err("Missing arguments for \\$cmd") }
+        return prop_lookup_ref(mut state, args[0], args[1], false, "", false, next)
+    }
+
+    if cmd == "property_ref:nnn" || cmd == "property_ref:een" {
+        if args.len() < 3 { return prop_err("Missing arguments for \\$cmd") }
+        return prop_lookup_ref(mut state, args[0], args[1], true, args[2], false, next)
+    }
+
+    if cmd == "property_item:nn" || cmd == "property_item:ee" {
+        if args.len() < 2 { return prop_err("Missing arguments for \\$cmd") }
+        return prop_lookup_ref(mut state, args[0], args[1], false, "", true, next)
+    }
+
+    if cmd == "property_item:nnn" || cmd == "property_item:een" {
+        if args.len() < 3 { return prop_err("Missing arguments for \\$cmd") }
+        return prop_lookup_ref(mut state, args[0], args[1], true, args[2], true, next)
+    }
+
+    if cmd == "property_ref_undefined_warn:" {
+        if state.ref_flag_raised {
+            state.ref_undefined = true
+        }
+        return TexPropertyStep { next }
+    }
+
+    if cmd == "property_ref_undefined_warn:n" || cmd == "property_ref_undefined_warn:e" {
+        if args.len() < 1 { return prop_err("Missing argument for \\$cmd") }
+        return prop_warn_undefined(mut state, args[0], "", false, ctx, next)
+    }
+
+    if cmd == "RefUndefinedWarn" || cmd == "property_ref_undefined_warn:nn" || cmd == "property_ref_undefined_warn:ee" {
+        if args.len() < 2 { return prop_err("Missing arguments for \\$cmd") }
+        return prop_warn_undefined(mut state, args[0], args[1], true, ctx, next)
+    }
+
+    if cmd == "new@label@record" {
+        if args.len() < 2 { return prop_err("Missing arguments for \\new@label@record") }
+        let prior_warns = state.warnings.len()
+        tex_property_load_record(mut state, args[0], args[1])
+        let warn = if state.warnings.len() > prior_warns { state.warnings[prior_warns].clone() } else { "" }
+        return TexPropertyStep { next, warning: warn.clone(), log: warn.clone(), echo: !warn.is_empty() }
+    }
+
+    if cmd == "@kernel@new@label@record@testdef" {
+        if args.len() < 2 { return prop_err("Missing arguments for \\@kernel@new@label@record@testdef") }
+        let _ = tex_property_testdef_record(mut state, args[0], args[1])
+        return TexPropertyStep { next }
+    }
+
+    let (is_cond, arity, _, bmode) = prop_cond_info(cmd)
+    if is_cond {
+        let yes = false
+        if cmd.starts_with("IfPropertyExists") || cmd.starts_with("property_if_exist") {
+            yes = args.len() >= 1 && prop_def_index(state, prop_trim_ws(args[0])) < state.defs.len()
+        } else if arity == 1 {
+            yes = args.len() >= 1 && tex_property_label_exists(state, prop_trim_ws(args[0]))
+        } else {
+            yes = args.len() >= 2 && tex_property_is_recorded(state, prop_trim_ws(args[0]), prop_trim_ws(args[1]))
+        }
+        let t_branch = ""
+        let f_branch = ""
+        if bmode == "TF" && args.len() >= arity + 2 {
+            t_branch = args[arity].clone()
+            f_branch = args[arity + 1].clone()
+        } else if bmode == "T" && args.len() >= arity + 1 {
+            t_branch = args[arity].clone()
+        } else if bmode == "F" && args.len() >= arity + 1 {
+            f_branch = args[arity].clone()
+        }
+        return prop_bool_step(next, yes, bmode, t_branch, f_branch)
+    }
+
+    TexPropertyStep {}
+}
+
+// Convenience single-call dispatcher for contexts without a macro expansion
+// loop (or unit tests). For full e-/o-expansion in primitives.blood, call
+// tex_property_arg_plan -> expand marked args -> tex_property_dispatch_expanded.
+pub fn tex_property_dispatch(
+    store: TexStore,
+    mut state: TexProperties,
+    ctx: TexPropertyContext,
+    cmd: str,
+    src: str,
+    after: u64,
+    offset: u64,
+    expand_only: bool,
+) -> TexPropertyStep {
+    if expand_only && !tex_property_is_expandable(cmd) {
+        return TexPropertyStep {}
+    }
+    let plan = tex_property_arg_plan(store, cmd, src, after)
+    if !plan.handled { return TexPropertyStep {} }
+    if !plan.error.is_empty() { return prop_err(plan.error) }
+    tex_property_dispatch_expanded(store, mut state, ctx, cmd, plan.args, plan.has_opt, plan.next, offset)
+}
+
+// ---------- Inline tests ----------
+
+test "property declarations, overwrites, errors, and predeclared properties" {
+    let store = TexStore {}
+    let state = TexProperties {}
+    let ctx = TexPropertyContext {
+        page: 2,
+        abspage: 3,
+        thepage: "ii",
+        pagenum: "2",
+        current_label: "1.2",
+        current_title: "Intro",
+        current_href: "section.1.2",
+        current_hpage: "page.3",
+        current_counter: "subsection",
+        last_xpos: 655360,
+        last_ypos: -131072,
+    }
+    tex_property_init(mut state)
+    assert tex_property_exists(mut state, "page")
+    assert tex_property_exists(mut state, "abspage")
+    assert tex_property_exists(mut state, "pagenum")
+    assert tex_property_exists(mut state, "label")
+    assert tex_property_exists(mut state, "title")
+    assert tex_property_exists(mut state, "target")
+    assert tex_property_exists(mut state, "pagetarget")
+    assert tex_property_exists(mut state, "counter")
+    assert tex_property_exists(mut state, "xpos")
+    assert tex_property_exists(mut state, "ypos")
+    assert !tex_property_exists(mut state, "unknown")
+
+    let s1 = tex_property_dispatch(store, mut state, ctx, "property_new:nnnn", "{parindent}{now}{0pt}{15.0pt}", 0, 0, false)
+    assert s1.error.is_empty() && tex_property_exists(mut state, "parindent")
+
+    let dup = tex_property_dispatch(store, mut state, ctx, "property_new:nnnn", "{parindent}{now}{0pt}{12pt}", 0, 0, false)
+    assert dup.error.contains("already been declared")
+
+    let bad = tex_property_dispatch(store, mut state, ctx, "property_new:nnnn", "{foo}{later}{0}{x}", 0, 0, false)
+    assert bad.error.contains("Unknown keyword")
+
+    let r1 = tex_property_dispatch(store, mut state, ctx, "property_record:nn", "{test1}{parindent}", 0, 10, false)
+    assert r1.error.is_empty() && r1.has_record
+
+    let ov = tex_property_dispatch(store, mut state, ctx, "property_gset:nnnn", "{parindent}{now}{0pt}{15}", 0, 0, false)
+    assert ov.error.is_empty()
+
+    let r2 = tex_property_dispatch(store, mut state, ctx, "property_record:nn", "{test2}{parindent}", 0, 20, false)
+    assert r2.error.is_empty() && r2.has_record
+
+    let aux = tex_property_write_aux_records(state)
+    assert aux == "\\new@label@record{test1}{{parindent}{15.0pt}}\n\\new@label@record{test2}{{parindent}{15}}\n"
+
+    let pass2 = tex_property_parse_aux(aux)
+    let v1 = tex_property_dispatch(store, mut pass2, ctx, "property_ref:nn", "{test1}{parindent}", 0, 0, true)
+    let v2 = tex_property_dispatch(store, mut pass2, ctx, "property_ref:nn", "{test2}{parindent}", 0, 0, true)
+    assert v1.error.is_empty() && v1.text == "15.0pt" && v1.expand
+    assert v2.error.is_empty() && v2.text == "15" && v2.expand
+}
+
+test "round-trip aux serialization, shipout finalization, and item protection" {
+    let store = TexStore {}
+    let state = TexProperties {}
+    let ctx_now = TexPropertyContext {
+        page: 1,
+        abspage: 1,
+        thepage: "1",
+        pagenum: "1",
+        current_label: "3",
+        current_title: "Hello",
+    }
+    let rec = tex_property_dispatch(store, mut state, ctx_now, "RecordProperties", "{mylabel}{page,abspage,label,xpos,ypos}", 0, 42, false)
+    assert rec.error.is_empty() && rec.space_hack && rec.has_record
+    assert state.written_records[rec.record_index].pending_shipout
+
+    let ctx_ship = TexPropertyContext {
+        page: 4,
+        abspage: 5,
+        thepage: "\\textbf  {iv}",
+        pagenum: "4",
+        current_label: "99",
+        last_xpos: 1000,
+        last_ypos: -2500,
+    }
+    let _ = tex_property_finalize_shipout(mut state, rec.record_index, ctx_ship)
+    assert !state.written_records[rec.record_index].pending_shipout
+
+    let aux = tex_property_write_aux_records(state)
+    assert aux == "\\new@label@record{mylabel}{{page}{\\textbf  {iv}}{abspage}{5}{label}{3}{xpos}{1000}{ypos}{-2500}}\n"
+
+    let pass2 = tex_property_parse_aux(aux)
+    let p_ref = tex_property_dispatch(store, mut pass2, ctx_now, "RefProperty", "{mylabel}{page}", 0, 0, true)
+    let p_item = tex_property_dispatch(store, mut pass2, ctx_now, "property_item:nn", "{mylabel}{page}", 0, 0, true)
+    let l_ref = tex_property_dispatch(store, mut pass2, ctx_now, "property_ref:nn", "{mylabel}{label}", 0, 0, true)
+    let x_ref = tex_property_dispatch(store, mut pass2, ctx_now, "property_ref:nn", "{mylabel}{xpos}", 0, 0, true)
+    let y_ref = tex_property_dispatch(store, mut pass2, ctx_now, "property_ref:nn", "{mylabel}{ypos}", 0, 0, true)
+    assert p_ref.text == "\\textbf  {iv}" && p_ref.expand
+    assert p_item.text == "\\textbf  {iv}" && !p_item.expand
+    assert l_ref.text == "3"
+    assert x_ref.text == "1000" && y_ref.text == "-2500"
+
+    let miss_def = tex_property_dispatch(store, mut pass2, ctx_now, "property_item:nn", "{unknown}{page}", 0, 0, true)
+    let miss_loc = tex_property_dispatch(store, mut pass2, ctx_now, "property_item:nnn", "{unknown}{page}{my-default}", 0, 0, true)
+    assert miss_def.text == "0" && !pass2.ref_flag_raised
+    assert miss_loc.text == "my-default" && !pass2.ref_flag_raised
+
+    let unk_prop = tex_property_dispatch(store, mut pass2, ctx_now, "RefProperty", "{mylabel}{nope}", 0, 0, true)
+    assert unk_prop.error.contains("not declared")
+}
+
+test "multiply-defined labels, shared newlabel namespace, and per-property merge" {
+    let aux = "\\relax \n\\newlabel{std}{{1}{1}{}{}{}}\n\\new@label@record{bear}{{abspage}{1}{title}{Grüsse}}\n\\new@label@record{bear}{{page}{a}{title}{Hallo}}\n\\new@label@record{std}{{page}{a}}\n"
+    let state = tex_property_parse_aux(aux)
+    assert state.multiple_labels
+    assert state.warnings.len() == 2
+    assert tex_property_label_exists(state, "std")
+    assert tex_property_label_exists(state, "bear")
+    assert tex_property_is_recorded(state, "bear", "page")
+    assert tex_property_is_recorded(state, "bear", "abspage")
+    assert !tex_property_is_recorded(state, "bear", "target")
+
+    let store = TexStore {}
+    let ctx = TexPropertyContext {}
+    assert tex_property_dispatch(store, mut state, ctx, "property_ref:nnn", "{bear}{page}{UNKNOWN}", 0, 0, true).text == "a"
+    assert tex_property_dispatch(store, mut state, ctx, "property_ref:nnn", "{bear}{abspage}{UNKNOWN}", 0, 0, true).text == "1"
+    assert tex_property_dispatch(store, mut state, ctx, "property_ref:nnn", "{bear}{title}{UNKNOWN}", 0, 0, true).text == "Hallo"
+    assert tex_property_dispatch(store, mut state, ctx, "property_ref:nnn", "{bear}{target}{UNKNOWN}", 0, 0, true).text == "UNKNOWN"
+    // r@bear preserves the first definition verbatim for rerun testdef.
+    assert !tex_property_testdef_record(mut state, "bear", "{abspage}{1}{title}{Grüsse}")
+    assert tex_property_testdef_record(mut state, "bear", "{page}{a}{title}{Hallo}")
+}
+
+test "local ref flag, warnings, conditionals, rerun detection, and clist vars" {
+    let store = TexStore {}
+    tex_assign(mut store, TexBinding { name: "mylist", kind: TEX_MACRO, body: "page,label" }, true)
+    let state = TexProperties {}
+    let ctx = TexPropertyContext { page: 1, thepage: "1", current_label: "2" }
+
+    let r = tex_property_dispatch(store, mut state, ctx, "property_record:nV", "{lbl}\\mylist", 0, 0, false)
+    assert r.error.is_empty() && r.has_record
+    let aux1 = tex_property_write_aux_records(state)
+    let pass2 = tex_property_parse_aux(aux1)
+
+    // Local flag reverts when subgroup closes.
+    tex_property_group_open(mut pass2)
+    let miss = tex_property_dispatch(store, mut pass2, ctx, "RefProperty", "[UNKNOWN]{missing}{page}", 0, 0, true)
+    assert miss.text == "UNKNOWN" && pass2.ref_flag_raised
+    tex_property_group_close(mut pass2)
+    assert !pass2.ref_flag_raised
+
+    // Raising in current group triggers warning via property_ref_undefined_warn:.
+    let _ = tex_property_dispatch(store, mut pass2, ctx, "property_ref:nn", "{missing}{label}", 0, 0, true)
+    assert pass2.ref_flag_raised
+    let _ = tex_property_dispatch(store, mut pass2, ctx, "property_ref_undefined_warn:", "", 0, 0, false)
+    assert pass2.ref_undefined
+
+    let w_ok = tex_property_dispatch(store, mut pass2, ctx, "RefUndefinedWarn", "{lbl}{page}", 0, 0, false)
+    let w_prop = tex_property_dispatch(store, mut pass2, ctx, "RefUndefinedWarn", "{lbl}{title}", 0, 0, false)
+    let w_lbl = tex_property_dispatch(store, mut pass2, ctx, "property_ref_undefined_warn:n", "{missing}", 0, 0, false)
+    assert w_ok.warning.is_empty()
+    assert w_prop.warning == "LaTeX Warning: Property `title' undefined for reference `lbl' on page 1"
+    assert w_lbl.warning == "LaTeX Warning: Reference `missing' on page 1 undefined"
+
+    // Predicates and conditionals.
+    assert tex_property_dispatch(store, mut pass2, ctx, "property_if_exist_p:n", "{page}", 0, 0, true).text == "\\c_true_bool"
+    assert tex_property_dispatch(store, mut pass2, ctx, "property_if_exist_p:n", "{nope}", 0, 0, true).text == "\\c_false_bool"
+    assert tex_property_dispatch(store, mut pass2, ctx, "IfLabelExistsTF", "{lbl}{yes}{no}", 0, 0, true).text == "yes"
+    assert tex_property_dispatch(store, mut pass2, ctx, "IfPropertyRecordedTF", "{lbl}{label}{yes}{no}", 0, 0, true).text == "yes"
+    assert tex_property_dispatch(store, mut pass2, ctx, "IfPropertyRecordedTF", "{lbl}{title}{yes}{no}", 0, 0, true).text == "no"
+
+    // Rerun detection across passes.
+    assert !tex_property_testdef_aux(mut pass2, aux1)
+    assert tex_property_testdef_aux(mut pass2, "\\new@label@record{lbl}{{page}{2}{label}{2}}\n")
+    let summary = tex_property_end_warnings(pass2)
+    assert summary.len() == 2
+}
+
+test "arg plan marks exact arguments for expansion" {
+    let store = TexStore {}
+    let p_rec = tex_property_arg_plan(store, "RecordProperties", "{lbl\\suf}{\\list}", 0)
+    assert p_rec.handled && p_rec.modes.len() == 2
+    assert p_rec.modes[0] == PROP_EXPAND_FULL && p_rec.modes[1] == PROP_EXPAND_FULL
+
+    let p_nn = tex_property_arg_plan(store, "property_record:nn", "{lbl}{\\mylist}", 0)
+    assert p_nn.handled && p_nn.modes[0] == PROP_EXPAND_NONE && p_nn.modes[1] == PROP_EXPAND_NONE
+
+    let p_oo = tex_property_arg_plan(store, "property_record:oo", "{\\a}{\\b}", 0)
+    assert p_oo.handled && p_oo.modes[0] == PROP_EXPAND_ONCE && p_oo.modes[1] == PROP_EXPAND_ONCE
+
+    let p_ref = tex_property_arg_plan(store, "RefProperty", "[DEF]{\\l}{\\p}", 0)
+    assert p_ref.handled && p_ref.has_opt && p_ref.args.len() == 3
+    assert p_ref.modes[0] == PROP_EXPAND_NONE
+    assert p_ref.modes[1] == PROP_EXPAND_FULL
+    assert p_ref.modes[2] == PROP_EXPAND_FULL
+
+    let p_new = tex_property_arg_plan(store, "NewProperty", "{n\\suf}{now}{def}{\\code}", 0)
+    assert p_new.handled && p_new.args.len() == 4
+    assert p_new.modes[0] == PROP_EXPAND_FULL
+    assert p_new.modes[1] == PROP_EXPAND_NONE
+    assert p_new.modes[2] == PROP_EXPAND_NONE
+    assert p_new.modes[3] == PROP_EXPAND_NONE
+}

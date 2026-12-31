@@ -1,0 +1,966 @@
+namespace bloodtex
+
+// Native expl3 token list, string, and control sequence operations backed
+// by TexStore. Variables live as arity-0 TEX_MACRO bindings so scoping,
+// global assignments, \let/\cs_set_eq:NN, and \ifx share TeX storage.
+pub struct TexExplResult {
+    pub next: u64 = 0,
+    pub text: str = "",
+    pub expand: bool = false,
+    // Re-evaluate an integer loop after expanding this iteration's body.
+    pub repeat_cmd: str = "",
+    pub error: str = "",
+}
+
+priv const EXPL_FLAG_PROTECTED: i64 = 1
+priv const EXPL_FLAG_STR: i64 = 2
+
+priv fn expl_err(msg: str) -> TexExplResult {
+    TexExplResult { error: msg.clone() }
+}
+
+priv fn expl_ok(next: u64) -> TexExplResult {
+    TexExplResult { next }
+}
+
+priv fn expl_out(next: u64, text: str, expand: bool) -> TexExplResult {
+    TexExplResult { next, text: text.clone(), expand }
+}
+
+priv fn expl_split_cmd(cmd: str) -> (str, str) {
+    let i: u64 = 0
+    while i < cmd.len() {
+        if cmd.byte(i) == ':' {
+            return (cmd[0..i].clone(), cmd[i + 1..cmd.len()].clone())
+        }
+        i += 1
+    }
+    (cmd.clone(), "")
+}
+
+priv fn expl_is_primitive(name: str) -> bool {
+    if name.is_empty() { return false }
+    let primitives = " relax def edef gdef xdef let expandafter csname endcsname string number the value if ifx ifcat ifnum ifdim iftrue iffalse ifodd ifcase ifdefined ifcsname else fi or numexpr dimexpr unexpanded detokenize noexpand begingroup endgroup bgroup egroup global count dimen toks skip countdef dimendef toksdef skipdef chardef newcount newskip newdimen newtoks catcode multiply advance divide "
+    primitives.contains(" $name ") || cli_is_known_control_word(name)
+}
+
+priv fn expl_is_builtin(cmd: str) -> bool {
+    if cmd == "use:n" || cmd == "use:c" || cmd == "use_none:n" || cmd == "use_none:nn"
+            || cmd == "use_none:nnn" || cmd == "use_none:nnnn"
+            || cmd == "use_i:nn" || cmd == "use_ii:nn"
+            || cmd == "use_i:nnn" || cmd == "use_ii:nnn" || cmd == "use_iii:nnn"
+            || cmd == "exp_not:N" || cmd == "exp_not:n" || cmd == "exp_not:V"
+            || cmd == "exp_not:v" || cmd == "exp_not:c" {
+        return true
+    }
+    let (base, sig) = expl_split_cmd(cmd)
+    if sig.is_empty() { return false }
+    base == "tl_new" || base == "tl_clear" || base == "tl_gclear"
+        || base == "tl_clear_new" || base == "tl_gclear_new"
+        || base == "tl_set" || base == "tl_gset" || base == "tl_const"
+        || base == "tl_set_eq" || base == "tl_gset_eq" || base == "tl_use"
+        || base == "tl_put_left" || base == "tl_gput_left"
+        || base == "tl_put_right" || base == "tl_gput_right"
+        || base == "tl_concat" || base == "tl_gconcat"
+        || base == "tl_to_str" || base == "tl_count" || base == "tl_head" || base == "tl_tail"
+        || base == "tl_if_exist" || base == "tl_if_empty" || base == "tl_if_blank" || base == "tl_if_eq"
+        || base == "str_new" || base == "str_clear" || base == "str_gclear"
+        || base == "str_clear_new" || base == "str_gclear_new"
+        || base == "str_set" || base == "str_gset" || base == "str_const"
+        || base == "str_set_eq" || base == "str_gset_eq" || base == "str_use"
+        || base == "str_put_left" || base == "str_gput_left"
+        || base == "str_put_right" || base == "str_gput_right"
+        || base == "str_concat" || base == "str_gconcat"
+        || base == "str_count" || base == "str_head" || base == "str_tail"
+        || base == "str_item" || base == "str_range"
+        || base == "str_if_exist" || base == "str_if_empty" || base == "str_if_eq" || base == "str_if_in"
+        || base == "cs_new" || base == "cs_new_protected" || base == "cs_set" || base == "cs_set_protected"
+        || base == "cs_gset" || base == "cs_gset_protected"
+        || base == "cs_new_nopar" || base == "cs_new_protected_nopar"
+        || base == "cs_set_nopar" || base == "cs_set_protected_nopar"
+        || base == "cs_gset_nopar" || base == "cs_gset_protected_nopar"
+        || base == "cs_new_eq" || base == "cs_set_eq" || base == "cs_gset_eq"
+        || base == "cs_undefine" || base == "cs_to_str"
+        || base == "cs_if_exist" || base == "cs_if_free" || base == "cs_if_eq"
+}
+
+priv fn expl_alias_target(store: TexStore, name: str) -> str {
+    let cur = name.clone()
+    let hops: u64 = 0
+    while hops < 32 {
+        let k = tex_binding(store, cur)
+        if k >= store.rows.len() || store.rows[k].kind != TEX_ALIAS { return cur }
+        cur = store.rows[k].body.clone()
+        hops += 1
+    }
+    ""
+}
+
+priv fn expl_cs_exists(store: TexStore, name: str) -> bool {
+    if name.is_empty() { return false }
+    let target = expl_alias_target(store, name)
+    if target.is_empty() { return false }
+    if tex_binding(store, target) < store.rows.len() { return true }
+    expl_is_primitive(target) || expl_is_builtin(target)
+}
+
+priv fn expl_cs_equal(store: TexStore, a: str, b: str) -> bool {
+    let ta = expl_alias_target(store, a)
+    let tb = expl_alias_target(store, b)
+    let da = expl_cs_exists(store, a)
+    let db = expl_cs_exists(store, b)
+    if !da || !db { return !da && !db }
+    let ka = tex_binding(store, ta)
+    let kb = tex_binding(store, tb)
+    if ka >= store.rows.len() && kb >= store.rows.len() { return ta == tb }
+    if ka >= store.rows.len() || kb >= store.rows.len() { return false }
+    if ka == kb { return true }
+    let l = store.rows[ka]
+    let r = store.rows[kb]
+    if l.kind != r.kind { return false }
+    if l.kind == TEX_CHAR || l.kind == TEX_BOOL { return l.value == r.value }
+    if l.kind == TEX_MACRO {
+        return l.signature == r.signature && l.arity == r.arity && l.body == r.body
+    }
+    l.name == r.name
+}
+
+// Global undefine removes all shadowed bindings for `name` while keeping
+// group restoration markers aligned with the compacted row array.
+priv fn expl_undefine(mut store: TexStore, name: str) {
+    let old_len = store.rows.len()
+    let removed_before: Vec<u64> = []
+    let removed: u64 = 0
+    let kept: u64 = 0
+    for k in 0..old_len {
+        removed_before.push(removed)
+        if store.rows[k].name == name {
+            removed += 1
+            continue
+        }
+        if kept != k {
+            let copy = tex_copy_binding(store.rows[k], store.rows[k].name)
+            copy.level = store.rows[k].level
+            store.rows[kept] = move copy
+        }
+        kept += 1
+    }
+    if removed == 0 { return }
+    for g in 0..store.groups.len() {
+        let marker = store.groups[g]
+        let shift = if marker < removed_before.len() { removed_before[marker] } else { removed }
+        store.groups[g] = marker - shift
+    }
+    store.rows.truncate(kept)
+}
+
+priv fn expl_read_group(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    if !store.special_codes { return cli_read_braced(src, start) }
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || tex_category(store, src.byte(p).to_u64()) != 1 { return (false, "", start) }
+    let i = p + 1
+    let depth: u64 = 1
+    while i < src.len() {
+        let cat = tex_category(store, src.byte(i).to_u64())
+        if cat == 0 { i = tex_command_end(store, src, i); continue }
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 1 { depth += 1 }
+        if cat == 2 {
+            depth -= 1
+            if depth == 0 { return (true, src[p + 1..i].clone(), i + 1) }
+        }
+        i += uni_utf8_len(src, i)
+    }
+    (false, "", start)
+}
+
+priv fn expl_read_arg(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 { return expl_read_group(store, src, p) }
+    let end = if cat == 0 { tex_command_end(store, src, p) } else { p + uni_utf8_len(src, p) }
+    (true, src[p..end].clone(), end)
+}
+
+priv fn expl_read_n(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 13 {
+        let end = p + uni_utf8_len(src, p)
+        let ch = src[p..end]
+        return (true, "active:$ch", end)
+    }
+    if cat != 0 { return (false, "", start) }
+    let end = tex_command_end(store, src, p)
+    (true, src[p + 1..end].clone(), end)
+}
+
+priv fn expl_csname_into(store: TexStore, raw: str, mut out: std.bytes.Bytes, mut skip_space: bool, depth: u64) {
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 14 {
+            while i < raw.len() && raw.byte(i) != 10 && raw.byte(i) != 13 { i += 1 }
+            skip_space = true
+        } else if cat == 9 {
+            i += 1
+        } else if cat == 10 || (b == 10 || b == 13) {
+            if !skip_space { out.push_byte(' ') }
+            skip_space = true
+            i += 1
+        } else if cat == 0 {
+            let end = tex_command_end(store, raw, i)
+            let name = raw[i + 1..end].clone()
+            let idx = tex_resolve(store, name)
+            if depth < 16 && idx < store.rows.len() && store.rows[idx].kind == TEX_MACRO && store.rows[idx].arity == 0 {
+                expl_csname_into(store, store.rows[idx].body, mut out, mut skip_space, depth + 1)
+            } else {
+                out.push_str(raw[i..end])
+                skip_space = i + 1 < end && tex_category(store, raw.byte(i + 1).to_u64()) == 11
+            }
+            i = end
+        } else {
+            let step = uni_utf8_len(raw, i)
+            out.push_str(raw[i..i + step])
+            skip_space = false
+            i += step
+        }
+    }
+}
+
+priv fn expl_csname(store: TexStore, raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let skip_space = false
+    expl_csname_into(store, raw, mut out, mut skip_space, 0)
+    out.into_str_lossy()
+}
+
+priv fn expl_read_c(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let (ok, raw, next) = expl_read_arg(store, src, start)
+    if !ok { return (false, "", start) }
+    (true, expl_csname(store, raw), next)
+}
+
+priv fn expl_is_cs_spec(b: u8) -> bool {
+    b == 'N' || b == 'c'
+}
+
+priv fn expl_is_val_spec(b: u8) -> bool {
+    b == 'n' || b == 'N' || b == 'c' || b == 'V' || b == 'v'
+}
+
+priv fn expl_read_cs_name(store: TexStore, spec: u8, src: str, start: u64) -> (bool, str, u64) {
+    if spec == 'c' { return expl_read_c(store, src, start) }
+    if spec == 'N' { return expl_read_n(store, src, start) }
+    (false, "", start)
+}
+
+priv fn expl_is_str_var(store: TexStore, name: str) -> bool {
+    let k = tex_resolve(store, name)
+    k < store.rows.len() && store.rows[k].kind == TEX_MACRO
+        && (store.rows[k].value & EXPL_FLAG_STR) != 0
+}
+
+priv fn expl_var_value(store: TexStore, name: str) -> (bool, str, bool) {
+    let k = tex_resolve(store, name)
+    if k >= store.rows.len() { return (false, "", false) }
+    let reg = store.rows[k]
+    if reg.kind == TEX_MACRO && reg.arity == 0 {
+        return (true, reg.body.clone(), (reg.value & EXPL_FLAG_STR) != 0)
+    }
+    if reg.kind == TEX_TOKS { return (true, reg.body.clone(), false) }
+    if reg.kind == TEX_COUNT || reg.kind == TEX_COUNTER || reg.kind == TEX_DIMEN || reg.kind == TEX_GLUE {
+        return (true, tex_show_register(reg), true)
+    }
+    if reg.kind == TEX_CHAR {
+        return (true, uni_encode_codepoint(reg.value.to_u64()), true)
+    }
+    (false, "", false)
+}
+
+// Read one expl3 value argument according to its signature character:
+// n (literal tokens), N/c (variable name's raw body), V/v (variable value).
+priv fn expl_read_value(store: TexStore, spec: u8, src: str, start: u64) -> (bool, str, bool, u64) {
+    if spec == 'n' {
+        let (ok, raw, next) = expl_read_arg(store, src, start)
+        return (ok, raw, false, next)
+    }
+    if spec == 'V' || spec == 'v' || spec == 'N' || spec == 'c' {
+        let cs_spec: u8 = if spec == 'v' || spec == 'c' { 'c' } else { 'N' }
+        let (ok, name, next) = expl_read_cs_name(store, cs_spec, src, start)
+        if !ok { return (false, "", false, start) }
+        let (found, val, is_str) = expl_var_value(store, name)
+        return (found, val, is_str, next)
+    }
+    (false, "", false, start)
+}
+
+priv fn expl_as_str(store: TexStore, val: str, is_str: bool) -> str {
+    if is_str { val.clone() } else { tex_display_tokens(store, val) }
+}
+
+// Scan one top-level TeX token item (space token, braced group, control
+// sequence, or single character token) ignoring comments and catcode-9 chars.
+priv struct ExplToken {
+    ok: bool = false,
+    is_space: bool = false,
+    is_group: bool = false,
+    inner_start: u64 = 0,
+    inner_end: u64 = 0,
+    next: u64 = 0,
+}
+
+priv fn expl_next_token(store: TexStore, s: str, start: u64) -> ExplToken {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 14 {
+            while i < s.len() && s.byte(i) != 10 && s.byte(i) != 13 { i += 1 }
+        } else if cat == 9 {
+            i += 1
+        } else if cat == 10 {
+            let end = i + 1
+            while end < s.len() && tex_category(store, s.byte(end).to_u64()) == 10 { end += 1 }
+            return ExplToken { ok: true, is_space: true, inner_start: i, inner_end: end, next: end }
+        } else if cat == 1 {
+            let j = i + 1
+            let depth: u64 = 1
+            while j < s.len() {
+                let c = tex_category(store, s.byte(j).to_u64())
+                if c == 0 { j = tex_command_end(store, s, j); continue }
+                if c == 14 {
+                    while j < s.len() && s.byte(j) != 10 && s.byte(j) != 13 { j += 1 }
+                    continue
+                }
+                if c == 1 { depth += 1 }
+                if c == 2 {
+                    depth -= 1
+                    if depth == 0 {
+                        return ExplToken { ok: true, is_group: true, inner_start: i + 1, inner_end: j, next: j + 1 }
+                    }
+                }
+                j += uni_utf8_len(s, j)
+            }
+            return ExplToken { ok: false, next: s.len() }
+        } else if cat == 0 {
+            let end = tex_command_end(store, s, i)
+            return ExplToken { ok: true, inner_start: i, inner_end: end, next: end }
+        } else {
+            let end = i + uni_utf8_len(s, i)
+            return ExplToken { ok: true, inner_start: i, inner_end: end, next: end }
+        }
+    }
+    ExplToken { next: i }
+}
+
+priv fn expl_tl_count(store: TexStore, s: str) -> u64 {
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < s.len() {
+        let tok = expl_next_token(store, s, pos)
+        if !tok.ok { break }
+        if !tok.is_space { count += 1 }
+        pos = tok.next
+    }
+    count
+}
+
+priv fn expl_tl_head(store: TexStore, s: str) -> str {
+    let pos: u64 = 0
+    while pos < s.len() {
+        let tok = expl_next_token(store, s, pos)
+        if !tok.ok { return "" }
+        if !tok.is_space { return s[tok.inner_start..tok.inner_end].clone() }
+        pos = tok.next
+    }
+    ""
+}
+
+priv fn expl_tl_tail(store: TexStore, s: str) -> str {
+    let pos: u64 = 0
+    while pos < s.len() {
+        let tok = expl_next_token(store, s, pos)
+        if !tok.ok { return "" }
+        if !tok.is_space {
+            let stop = s.len()
+            while stop > tok.next && tex_category(store, s.byte(stop - 1).to_u64()) == 9 { stop -= 1 }
+            return s[tok.next..stop].clone()
+        }
+        pos = tok.next
+    }
+    ""
+}
+
+priv fn expl_tl_is_empty(store: TexStore, s: str) -> bool {
+    let pos: u64 = 0
+    let tok = expl_next_token(store, s, pos)
+    !tok.ok
+}
+
+priv fn expl_tl_is_blank(store: TexStore, s: str) -> bool {
+    let pos: u64 = 0
+    while pos < s.len() {
+        let tok = expl_next_token(store, s, pos)
+        if !tok.ok { return true }
+        if !tok.is_space { return false }
+        pos = tok.next
+    }
+    true
+}
+
+priv fn expl_str_head(s: str) -> str {
+    if s.is_empty() { return "" }
+    let step = uni_utf8_len(s, 0)
+    s[0..step].clone()
+}
+
+priv fn expl_str_tail(s: str) -> str {
+    if s.is_empty() { return "" }
+    let step = uni_utf8_len(s, 0)
+    s[step..s.len()].clone()
+}
+
+priv fn expl_str_item(s: str, index: i64) -> str {
+    let count = uni_scalar_count(s).to_i64()
+    let target = if index < 0 { count + index + 1 } else { index }
+    if target < 1 || target > count { return "" }
+    let pos: u64 = 0
+    let cur: i64 = 1
+    while pos < s.len() && cur < target {
+        pos += uni_utf8_len(s, pos)
+        cur += 1
+    }
+    if pos >= s.len() { return "" }
+    let step = uni_utf8_len(s, pos)
+    s[pos..pos + step].clone()
+}
+
+priv fn expl_str_range(s: str, start: i64, stop: i64) -> str {
+    let count = uni_scalar_count(s).to_i64()
+    let lo = if start < 0 { count + start + 1 } else { start }
+    let hi = if stop < 0 { count + stop + 1 } else { stop }
+    if lo < 1 { lo = 1 }
+    if hi > count { hi = count }
+    if lo > hi { return "" }
+    let pos: u64 = 0
+    let cur: i64 = 1
+    while pos < s.len() && cur < lo {
+        pos += uni_utf8_len(s, pos)
+        cur += 1
+    }
+    let begin = pos
+    while pos < s.len() && cur <= hi {
+        pos += uni_utf8_len(s, pos)
+        cur += 1
+    }
+    s[begin..pos].clone()
+}
+
+priv fn expl_split_branch(sig: str) -> (str, str) {
+    if sig.ends_with("TF") && sig.len() >= 2 {
+        return (sig[0..sig.len() - 2].clone(), "TF")
+    }
+    if sig.ends_with("T") && sig.len() >= 1 {
+        return (sig[0..sig.len() - 1].clone(), "T")
+    }
+    if sig.ends_with("F") && sig.len() >= 1 {
+        return (sig[0..sig.len() - 1].clone(), "F")
+    }
+    ("", "")
+}
+
+priv fn expl_branch(store: TexStore, src: str, pos: u64, branch: str, yes: bool) -> TexExplResult {
+    if branch == "TF" {
+        let (ok1, t_body, p1) = expl_read_arg(store, src, pos)
+        let (ok2, f_body, p2) = expl_read_arg(store, src, p1)
+        if !ok1 || !ok2 { return expl_err("Expected two branches for expl3 conditional") }
+        return expl_out(p2, if yes { t_body } else { f_body }, true)
+    }
+    let (ok, body, next) = expl_read_arg(store, src, pos)
+    if !ok { return expl_err("Expected a branch for expl3 conditional") }
+    let take = if branch == "T" { yes } else { !yes }
+    expl_out(next, if take { body } else { "" }, take)
+}
+
+priv fn expl_cs_def(mut store: TexStore, sig: str, src: str, after: u64,
+        global: bool, require_new: bool, is_protected: bool) -> TexExplResult {
+    if sig != "Npn" && sig != "cpn" { return TexExplResult {} }
+    let (ok, name, p) = expl_read_cs_name(store, sig.byte(0), src, after)
+    if !ok || name.is_empty() { return expl_err("Missing control sequence inserted") }
+    if require_new && expl_cs_exists(store, name) {
+        return expl_err("Control sequence '\\$name' already defined")
+    }
+    let q = tex_skip(store, src, p)
+    let arity: u64 = 0
+    let signature = std.bytes.Bytes.new()
+    while q < src.len() && tex_category(store, src.byte(q).to_u64()) != 1 {
+        let cat = tex_category(store, src.byte(q).to_u64())
+        if cat == 14 {
+            while q < src.len() && src.byte(q) != 10 && src.byte(q) != 13 { q += 1 }
+            continue
+        }
+        if cat == 9 {
+            q += 1
+            continue
+        }
+        if src.byte(q) == '#' {
+            if q + 1 >= src.len() || src.byte(q + 1).to_u64() != 49 + arity || arity >= 9 {
+                return expl_err("Parameters must be numbered consecutively")
+            }
+            arity += 1
+            signature.push_str(src[q..q + 2])
+            q += 2
+        } else {
+            let next = q + uni_utf8_len(src, q)
+            signature.push_str(src[q..next])
+            q = next
+        }
+    }
+    let (ok_body, body, end) = expl_read_group(store, src, q)
+    if !ok_body { return expl_err("Runaway definition") }
+    let flags: i64 = if is_protected { EXPL_FLAG_PROTECTED } else { 0 }
+    tex_assign(mut store, TexBinding {
+        name, kind: TEX_MACRO, value: flags, arity,
+        signature: signature.into_str_lossy(), body,
+    }, global)
+    expl_ok(end)
+}
+
+priv fn expl_assign_eq(mut store: TexStore, lhs: str, rhs: str, global: bool) {
+    let slot = tex_resolve(store, rhs)
+    if slot < store.rows.len() {
+        let orig = store.rows[slot]
+        let entry = if orig.kind <= TEX_GLUE || orig.kind == TEX_COUNTER {
+            TexBinding { name: lhs.clone(), kind: TEX_ALIAS, body: orig.name.clone() }
+        } else {
+            tex_copy_binding(orig, lhs)
+        }
+        tex_assign(mut store, entry, global)
+    } else {
+        tex_assign(mut store, TexBinding { name: lhs.clone(), kind: TEX_ALIAS, body: rhs.clone() }, global)
+    }
+}
+
+priv fn expl_cs_eq(mut store: TexStore, sig: str, src: str, after: u64,
+        global: bool, require_new: bool) -> TexExplResult {
+    if sig.len() != 2 || !expl_is_cs_spec(sig.byte(0)) || !expl_is_cs_spec(sig.byte(1)) {
+        return TexExplResult {}
+    }
+    let (ok1, lhs, p1) = expl_read_cs_name(store, sig.byte(0), src, after)
+    let (ok2, rhs, p2) = expl_read_cs_name(store, sig.byte(1), src, p1)
+    if !ok1 || !ok2 { return expl_err("Expected two control sequences") }
+    if require_new && expl_cs_exists(store, lhs) {
+        return expl_err("Control sequence '\\$lhs' already defined")
+    }
+    expl_assign_eq(mut store, lhs, rhs, global)
+    expl_ok(p2)
+}
+
+priv fn expl_var_set(mut store: TexStore, sig: str, src: str, after: u64,
+        global: bool, require_new: bool, as_str: bool) -> TexExplResult {
+    if sig.len() != 2 || !expl_is_cs_spec(sig.byte(0)) || !expl_is_val_spec(sig.byte(1)) {
+        return TexExplResult {}
+    }
+    let (ok1, name, p1) = expl_read_cs_name(store, sig.byte(0), src, after)
+    let (ok2, val, val_is_str, p2) = expl_read_value(store, sig.byte(1), src, p1)
+    if !ok1 || !ok2 { return expl_err("Expected variable and value") }
+    if require_new && expl_cs_exists(store, name) {
+        return expl_err("Variable '\\$name' already defined")
+    }
+    let body = if as_str { expl_as_str(store, val, val_is_str) } else { val }
+    let flags: i64 = if as_str { EXPL_FLAG_STR } else { 0 }
+    tex_assign(mut store, TexBinding { name, kind: TEX_MACRO, value: flags, body }, global)
+    expl_ok(p2)
+}
+
+priv fn expl_var_put(mut store: TexStore, sig: str, src: str, after: u64,
+        global: bool, at_left: bool, as_str: bool) -> TexExplResult {
+    if sig.len() != 2 || !expl_is_cs_spec(sig.byte(0)) || !expl_is_val_spec(sig.byte(1)) {
+        return TexExplResult {}
+    }
+    let (ok1, name, p1) = expl_read_cs_name(store, sig.byte(0), src, after)
+    let (ok2, add, add_is_str, p2) = expl_read_value(store, sig.byte(1), src, p1)
+    if !ok1 || !ok2 { return expl_err("Expected variable and value") }
+    let (found, cur, cur_is_str) = expl_var_value(store, name)
+    if !found { return expl_err("Variable '\\$name' is not defined") }
+    let base_cur = if as_str { expl_as_str(store, cur, cur_is_str) } else { cur }
+    let piece = if as_str { expl_as_str(store, add, add_is_str) } else { add }
+    let out = std.bytes.Bytes.new()
+    if at_left { out.push_str(piece); out.push_str(base_cur) }
+    else { out.push_str(base_cur); out.push_str(piece) }
+    let flags: i64 = if as_str { EXPL_FLAG_STR } else { 0 }
+    tex_assign(mut store, TexBinding {
+        name, kind: TEX_MACRO, value: flags, body: out.into_str_lossy(),
+    }, global)
+    expl_ok(p2)
+}
+
+priv fn expl_var_concat(mut store: TexStore, sig: str, src: str, after: u64,
+        global: bool, as_str: bool) -> TexExplResult {
+    if sig.len() != 3 || !expl_is_cs_spec(sig.byte(0))
+            || !expl_is_val_spec(sig.byte(1)) || !expl_is_val_spec(sig.byte(2)) {
+        return TexExplResult {}
+    }
+    let (ok1, dst, p1) = expl_read_cs_name(store, sig.byte(0), src, after)
+    let (ok2, a, a_is_str, p2) = expl_read_value(store, sig.byte(1), src, p1)
+    let (ok3, b, b_is_str, p3) = expl_read_value(store, sig.byte(2), src, p2)
+    if !ok1 || !ok2 || !ok3 { return expl_err("Expected three variables for concat") }
+    let out = std.bytes.Bytes.new()
+    if as_str {
+        out.push_str(expl_as_str(store, a, a_is_str))
+        out.push_str(expl_as_str(store, b, b_is_str))
+    } else {
+        out.push_str(a)
+        out.push_str(b)
+    }
+    let flags: i64 = if as_str { EXPL_FLAG_STR } else { 0 }
+    tex_assign(mut store, TexBinding {
+        name: dst, kind: TEX_MACRO, value: flags, body: out.into_str_lossy(),
+    }, global)
+    expl_ok(p3)
+}
+
+priv fn expl_use(store: TexStore, cmd: str, src: str, after: u64) -> TexExplResult {
+    if cmd == "use:n" {
+        let (ok, arg, next) = expl_read_arg(store, src, after)
+        if !ok { return expl_err("Expected an argument for use:n") }
+        return expl_out(next, arg, true)
+    }
+    if cmd == "use:c" {
+        let (ok, name, next) = expl_read_c(store, src, after)
+        if !ok { return expl_err("Expected a control sequence name for use:c") }
+        return expl_out(next, "\\csname ${name}\\endcsname", true)
+    }
+    if cmd == "use_none:n" || cmd == "use_none:nn" || cmd == "use_none:nnn" || cmd == "use_none:nnnn" {
+        let count = cmd.len() - 9
+        let pos = after
+        for _ in 0..count {
+            let (ok, _, next) = expl_read_arg(store, src, pos)
+            if !ok { return expl_err("Expected argument for $cmd") }
+            pos = next
+        }
+        return expl_ok(pos)
+    }
+    if cmd == "use_i:nn" || cmd == "use_ii:nn" || cmd == "use_i:nnn" || cmd == "use_ii:nnn" || cmd == "use_iii:nnn" {
+        let (base, sig) = expl_split_cmd(cmd)
+        let target: u64 = if base == "use_i" { 0 } else if base == "use_ii" { 1 } else { 2 }
+        let pos = after
+        let chosen = ""
+        for k in 0..sig.len() {
+            let (ok, arg, next) = expl_read_arg(store, src, pos)
+            if !ok { return expl_err("Expected argument for $cmd") }
+            if k == target { chosen = arg }
+            pos = next
+        }
+        return expl_out(pos, chosen, true)
+    }
+    if cmd == "exp_not:N" {
+        let (ok, raw, next) = expl_read_arg(store, src, after)
+        if !ok { return expl_err("Expected a token for exp_not:N") }
+        return expl_out(next, raw, false)
+    }
+    if cmd == "exp_not:n" {
+        let (ok, raw, next) = expl_read_arg(store, src, after)
+        if !ok { return expl_err("Expected an argument for exp_not:n") }
+        return expl_out(next, raw, false)
+    }
+    if cmd == "exp_not:V" || cmd == "exp_not:v" {
+        let spec: u8 = if cmd == "exp_not:v" { 'c' } else { 'N' }
+        let (ok, name, next) = expl_read_cs_name(store, spec, src, after)
+        if !ok { return expl_err("Expected a variable for $cmd") }
+        let (found, val, _) = expl_var_value(store, name)
+        if !found { return expl_err("Variable '\\$name' is not defined") }
+        return expl_out(next, val, false)
+    }
+    if cmd == "exp_not:c" {
+        let (ok, name, next) = expl_read_c(store, src, after)
+        if !ok { return expl_err("Expected a control sequence name for exp_not:c") }
+        return expl_out(next, "\\csname ${name}\\endcsname", false)
+    }
+    TexExplResult {}
+}
+
+pub fn tex_expl_tokens(mut store: TexStore, cmd: str, src: str, after: u64) -> TexExplResult {
+    if cmd.starts_with("use") || cmd.starts_with("exp_not:") {
+        return expl_use(store, cmd, src, after)
+    }
+    let (base, sig) = expl_split_cmd(cmd)
+    if sig.is_empty() { return TexExplResult {} }
+
+    // --- Control sequence definitions, aliases, undefine, conversion ---
+    if base == "cs_new" || base == "cs_new_protected"
+            || base == "cs_new_nopar" || base == "cs_new_protected_nopar" {
+        return expl_cs_def(mut store, sig, src, after, true, true, base.contains("protected"))
+    }
+    if base == "cs_set" || base == "cs_set_protected"
+            || base == "cs_set_nopar" || base == "cs_set_protected_nopar" {
+        return expl_cs_def(mut store, sig, src, after, false, false, base.contains("protected"))
+    }
+    if base == "cs_gset" || base == "cs_gset_protected"
+            || base == "cs_gset_nopar" || base == "cs_gset_protected_nopar" {
+        return expl_cs_def(mut store, sig, src, after, true, false, base.contains("protected"))
+    }
+    if base == "cs_new_eq" || base == "cs_set_eq" || base == "cs_gset_eq" {
+        let global = base != "cs_set_eq"
+        return expl_cs_eq(mut store, sig, src, after, global, base == "cs_new_eq")
+    }
+    if base == "cs_undefine" && sig.len() == 1 && expl_is_cs_spec(sig.byte(0)) {
+        let (ok, name, next) = expl_read_cs_name(store, sig.byte(0), src, after)
+        if !ok { return expl_err("Expected a control sequence for cs_undefine") }
+        expl_undefine(mut store, name)
+        return expl_ok(next)
+    }
+    if base == "cs_to_str" && sig.len() == 1 && expl_is_cs_spec(sig.byte(0)) {
+        let (ok, name, next) = expl_read_cs_name(store, sig.byte(0), src, after)
+        if !ok { return expl_err("Expected a control sequence for cs_to_str") }
+        return expl_out(next, name, false)
+    }
+
+    // --- Token list and string allocation / clearing ---
+    if (base == "tl_new" || base == "str_new") && sig.len() == 1 && expl_is_cs_spec(sig.byte(0)) {
+        let (ok, name, next) = expl_read_cs_name(store, sig.byte(0), src, after)
+        if !ok { return expl_err("Expected a variable name for $cmd") }
+        if expl_cs_exists(store, name) { return expl_err("Variable '\\$name' already defined") }
+        let flags: i64 = if base == "str_new" { EXPL_FLAG_STR } else { 0 }
+        tex_assign(mut store, TexBinding { name, kind: TEX_MACRO, value: flags, body: "" }, true)
+        return expl_ok(next)
+    }
+    if (base == "tl_clear" || base == "tl_gclear" || base == "tl_clear_new" || base == "tl_gclear_new"
+            || base == "str_clear" || base == "str_gclear" || base == "str_clear_new" || base == "str_gclear_new")
+            && sig.len() == 1 && expl_is_cs_spec(sig.byte(0)) {
+        let (ok, name, next) = expl_read_cs_name(store, sig.byte(0), src, after)
+        if !ok { return expl_err("Expected a variable name for $cmd") }
+        let is_new = base.ends_with("clear_new")
+        let exists = expl_cs_exists(store, name)
+        if !is_new && !exists { return expl_err("Variable '\\$name' is not defined") }
+        let global = base.contains("_gclear") || (is_new && !exists)
+        let flags: i64 = if base.starts_with("str_") { EXPL_FLAG_STR } else { 0 }
+        tex_assign(mut store, TexBinding { name, kind: TEX_MACRO, value: flags, body: "" }, global)
+        return expl_ok(next)
+    }
+
+    // --- Token list and string assignment / copy / use ---
+    if base == "tl_set" || base == "tl_gset" || base == "tl_const" {
+        return expl_var_set(mut store, sig, src, after, base != "tl_set", base == "tl_const", false)
+    }
+    if base == "str_set" || base == "str_gset" || base == "str_const" {
+        return expl_var_set(mut store, sig, src, after, base != "str_set", base == "str_const", true)
+    }
+    if base == "tl_set_eq" || base == "tl_gset_eq" || base == "str_set_eq" || base == "str_gset_eq" {
+        return expl_cs_eq(mut store, sig, src, after, base.contains("_gset_"), false)
+    }
+    if (base == "tl_use" || base == "str_use") && sig.len() == 1 && expl_is_cs_spec(sig.byte(0)) {
+        let (ok, name, next) = expl_read_cs_name(store, sig.byte(0), src, after)
+        if !ok { return expl_err("Expected a variable name for $cmd") }
+        let (found, val, _) = expl_var_value(store, name)
+        if !found { return expl_err("Variable '\\$name' is not defined") }
+        return expl_out(next, val, base == "tl_use")
+    }
+
+    // --- Concatenation / insertion ---
+    if base == "tl_put_left" || base == "tl_gput_left" || base == "tl_put_right" || base == "tl_gput_right" {
+        return expl_var_put(mut store, sig, src, after, base.contains("_gput_"), base.ends_with("_left"), false)
+    }
+    if base == "str_put_left" || base == "str_gput_left" || base == "str_put_right" || base == "str_gput_right" {
+        return expl_var_put(mut store, sig, src, after, base.contains("_gput_"), base.ends_with("_left"), true)
+    }
+    if base == "tl_concat" || base == "tl_gconcat" {
+        return expl_var_concat(mut store, sig, src, after, base == "tl_gconcat", false)
+    }
+    if base == "str_concat" || base == "str_gconcat" {
+        return expl_var_concat(mut store, sig, src, after, base == "str_gconcat", true)
+    }
+
+    // --- Inspection / slicing / conversion ---
+    if base == "tl_to_str" && sig.len() == 1 && expl_is_val_spec(sig.byte(0)) {
+        let (ok, val, is_str, next) = expl_read_value(store, sig.byte(0), src, after)
+        if !ok { return expl_err("Expected an argument for $cmd") }
+        return expl_out(next, expl_as_str(store, val, is_str), false)
+    }
+    if (base == "tl_count" || base == "tl_head" || base == "tl_tail") && sig.len() == 1 && expl_is_val_spec(sig.byte(0)) {
+        let (ok, val, _, next) = expl_read_value(store, sig.byte(0), src, after)
+        if !ok { return expl_err("Expected an argument for $cmd") }
+        if base == "tl_count" {
+            let n = expl_tl_count(store, val)
+            return expl_out(next, "$n", false)
+        }
+        let res = if base == "tl_head" { expl_tl_head(store, val) } else { expl_tl_tail(store, val) }
+        return expl_out(next, res, true)
+    }
+    if (base == "str_count" || base == "str_head" || base == "str_tail") && sig.len() == 1 && expl_is_val_spec(sig.byte(0)) {
+        let (ok, val, is_str, next) = expl_read_value(store, sig.byte(0), src, after)
+        if !ok { return expl_err("Expected an argument for $cmd") }
+        let s = expl_as_str(store, val, is_str)
+        if base == "str_count" {
+            let n = uni_scalar_count(s)
+            return expl_out(next, "$n", false)
+        }
+        let res = if base == "str_head" { expl_str_head(s) } else { expl_str_tail(s) }
+        return expl_out(next, res, false)
+    }
+    if base == "str_item" && sig.len() == 2 && expl_is_val_spec(sig.byte(0)) && sig.byte(1) == 'n' {
+        let (ok1, val, is_str, p1) = expl_read_value(store, sig.byte(0), src, after)
+        let (ok2, idx_raw, p2) = expl_read_arg(store, src, p1)
+        if !ok1 || !ok2 { return expl_err("Expected string and index for $cmd") }
+        let idx = tex_read_number(store, idx_raw, 0, false, 0)
+        if idx.error != 0 { return expl_err("Invalid index for $cmd") }
+        return expl_out(p2, expl_str_item(expl_as_str(store, val, is_str), idx.value), false)
+    }
+    if base == "str_range" && sig.len() == 3 && expl_is_val_spec(sig.byte(0))
+            && sig.byte(1) == 'n' && sig.byte(2) == 'n' {
+        let (ok1, val, is_str, p1) = expl_read_value(store, sig.byte(0), src, after)
+        let (ok2, start_raw, p2) = expl_read_arg(store, src, p1)
+        let (ok3, stop_raw, p3) = expl_read_arg(store, src, p2)
+        if !ok1 || !ok2 || !ok3 { return expl_err("Expected string and range bounds for $cmd") }
+        let lo = tex_read_number(store, start_raw, 0, false, 0)
+        let hi = tex_read_number(store, stop_raw, 0, false, 0)
+        if lo.error != 0 || hi.error != 0 { return expl_err("Invalid range bound for $cmd") }
+        return expl_out(p3, expl_str_range(expl_as_str(store, val, is_str), lo.value, hi.value), false)
+    }
+
+    // --- Conditionals (T / F / TF) ---
+    let (arg_sig, branch) = expl_split_branch(sig)
+    if branch.is_empty() { return TexExplResult {} }
+    if (base == "cs_if_exist" || base == "cs_if_free" || base == "tl_if_exist" || base == "str_if_exist")
+            && arg_sig.len() == 1 && expl_is_cs_spec(arg_sig.byte(0)) {
+        let (ok, name, next) = expl_read_cs_name(store, arg_sig.byte(0), src, after)
+        if !ok { return expl_err("Expected a control sequence for $cmd") }
+        let exists = expl_cs_exists(store, name)
+        let yes = if base == "cs_if_free" { !exists } else { exists }
+        return expl_branch(store, src, next, branch, yes)
+    }
+    if base == "cs_if_eq" && arg_sig.len() == 2 && expl_is_cs_spec(arg_sig.byte(0)) && expl_is_cs_spec(arg_sig.byte(1)) {
+        let (ok1, a, p1) = expl_read_cs_name(store, arg_sig.byte(0), src, after)
+        let (ok2, b, p2) = expl_read_cs_name(store, arg_sig.byte(1), src, p1)
+        if !ok1 || !ok2 { return expl_err("Expected two control sequences for $cmd") }
+        return expl_branch(store, src, p2, branch, expl_cs_equal(store, a, b))
+    }
+    if (base == "tl_if_empty" || base == "tl_if_blank" || base == "str_if_empty")
+            && arg_sig.len() == 1 && expl_is_val_spec(arg_sig.byte(0)) {
+        let (ok, val, is_str, next) = expl_read_value(store, arg_sig.byte(0), src, after)
+        if !ok { return expl_err("Expected an argument for $cmd") }
+        let yes = if base == "tl_if_blank" { expl_tl_is_blank(store, val) }
+            else if base == "tl_if_empty" { expl_tl_is_empty(store, val) }
+            else { expl_as_str(store, val, is_str).is_empty() }
+        return expl_branch(store, src, next, branch, yes)
+    }
+    if (base == "tl_if_eq" || base == "str_if_eq" || base == "str_if_in")
+            && arg_sig.len() == 2 && expl_is_val_spec(arg_sig.byte(0)) && expl_is_val_spec(arg_sig.byte(1)) {
+        let (ok1, a, a_is_str, p1) = expl_read_value(store, arg_sig.byte(0), src, after)
+        let (ok2, b, b_is_str, p2) = expl_read_value(store, arg_sig.byte(1), src, p1)
+        if !ok1 || !ok2 { return expl_err("Expected two arguments for $cmd") }
+        let yes = if base == "tl_if_eq" {
+            tex_display_tokens(store, a) == tex_display_tokens(store, b)
+        } else if base == "str_if_eq" {
+            expl_as_str(store, a, a_is_str) == expl_as_str(store, b, b_is_str)
+        } else {
+            expl_as_str(store, a, a_is_str).contains(expl_as_str(store, b, b_is_str))
+        }
+        return expl_branch(store, src, p2, branch, yes)
+    }
+
+    TexExplResult {}
+}
+
+priv fn expl_test_enable_syntax(mut store: TexStore) {
+    let chars: Vec<u64> = [9, 10, 13, 32, 34, 58, 94, 95, 124, 126]
+    let cats: Vec<i64> = [9, 9, 9, 9, 12, 11, 7, 11, 12, 10]
+    for i in 0..chars.len() {
+        let cp = chars[i]
+        tex_assign(mut store, TexBinding { name: "cat:$cp", kind: TEX_CATCODE, value: cats[i] }, true)
+    }
+    store.special_codes = true
+}
+
+test "expltokens respects local and global scopes for tl and str" {
+    let store = TexStore {}
+    expl_test_enable_syntax(mut store)
+    let r1 = tex_expl_tokens(mut store, "tl_new:N", "\\tl_new:N \\l_a_tl", 9)
+    assert r1.error.is_empty() && r1.next == 17
+    let r2 = tex_expl_tokens(mut store, "tl_set:Nn", "\\tl_set:Nn \\l_a_tl { outer }", 10)
+    assert r2.error.is_empty()
+    tex_group_open(mut store)
+    let _ = tex_expl_tokens(mut store, "tl_set:Nn", "\\tl_set:Nn \\l_a_tl { inner }", 10)
+    let use_in = tex_expl_tokens(mut store, "tl_use:N", "\\tl_use:N \\l_a_tl", 9)
+    assert use_in.text == " inner " && use_in.expand
+    let _ = tex_expl_tokens(mut store, "tl_new:N", "\\tl_new:N \\g_b_tl", 9)
+    let _ = tex_expl_tokens(mut store, "tl_gset:Nn", "\\tl_gset:Nn \\g_b_tl { kept }", 11)
+    tex_group_close(mut store)
+    let use_out = tex_expl_tokens(mut store, "tl_use:N", "\\tl_use:N \\l_a_tl", 9)
+    assert use_out.text == " outer "
+    let use_g = tex_expl_tokens(mut store, "tl_use:N", "\\tl_use:N \\g_b_tl", 9)
+    assert use_g.text == " kept "
+}
+
+test "expltokens handles cs_set_eq, cs_undefine, cs_to_str and use helpers" {
+    let store = TexStore {}
+    expl_test_enable_syntax(mut store)
+    let d = tex_expl_tokens(mut store, "cs_new_protected:Npn", "\\cs_new_protected:Npn \\test:nn #1 #2 { #1+#2 }", 21)
+    assert d.error.is_empty()
+    let k = tex_binding(store, "test:nn")
+    assert k < store.rows.len() && store.rows[k].arity == 2 && store.rows[k].signature == "#1#2"
+    let s = tex_expl_tokens(mut store, "cs_to_str:N", "\\cs_to_str:N \\fooA", 12)
+    assert s.text == "fooA" && !s.expand
+    let sc = tex_expl_tokens(mut store, "cs_to_str:c", "\\cs_to_str:c { a~b }", 12)
+    assert sc.text == "a b" && !sc.expand
+    let eq = tex_expl_tokens(mut store, "cs_set_eq:NN", "\\cs_set_eq:NN \\__hook_update_hook_code:n \\use_none:n", 13)
+    assert eq.error.is_empty()
+    assert expl_cs_exists(store, "__hook_update_hook_code:n")
+    let un = tex_expl_tokens(mut store, "use_none:n", "\\use_none:n { ignored }", 11)
+    assert un.error.is_empty() && un.text.is_empty() && un.next == 23
+    let u2 = tex_expl_tokens(mut store, "use_ii:nnn", "\\use_ii:nnn {a}{b}{c}", 11)
+    assert u2.text == "b" && u2.expand
+    let en = tex_expl_tokens(mut store, "exp_not:N", "\\exp_not:N \\typeout", 10)
+    assert en.text == "\\typeout" && !en.expand
+    tex_group_open(mut store)
+    let _ = tex_expl_tokens(mut store, "cs_set:Npn", "\\cs_set:Npn \\tmp: { local }", 11)
+    let _ = tex_expl_tokens(mut store, "cs_undefine:c", "\\cs_undefine:c { tmp: }", 14)
+    assert !expl_cs_exists(store, "tmp:")
+    tex_group_close(mut store)
+    assert !expl_cs_exists(store, "tmp:")
+}
+
+test "expltokens implements token list inspection and conditionals" {
+    let store = TexStore {}
+    expl_test_enable_syntax(mut store)
+    assert tex_expl_tokens(mut store, "tl_count:n", "\\tl_count:n { a {bc}~\\foo }", 11).text == "3"
+    assert tex_expl_tokens(mut store, "tl_head:n", "\\tl_head:n { ~{ab}~c }", 10).text == "ab"
+    assert tex_expl_tokens(mut store, "tl_tail:n", "\\tl_tail:n { ~{ab}~c }", 10).text == "~c"
+    assert tex_expl_tokens(mut store, "tl_if_empty:nTF", "\\tl_if_empty:nTF { } {Y} {N}", 16).text == "Y"
+    assert tex_expl_tokens(mut store, "tl_if_empty:nTF", "\\tl_if_empty:nTF {~} {Y} {N}", 16).text == "N"
+    assert tex_expl_tokens(mut store, "tl_if_blank:nTF", "\\tl_if_blank:nTF {~} {Y} {N}", 16).text == "Y"
+    assert tex_expl_tokens(mut store, "tl_if_eq:nnTF", "\\tl_if_eq:nnTF {\\a b} {\\a~b} {Y} {N}", 14).text == "Y"
+    let _ = tex_expl_tokens(mut store, "tl_new:N", "\\tl_new:N \\l_x_tl", 9)
+    let _ = tex_expl_tokens(mut store, "tl_put_right:Nn", "\\tl_put_right:Nn \\l_x_tl {b}", 16)
+    let _ = tex_expl_tokens(mut store, "tl_put_left:Nn", "\\tl_put_left:Nn \\l_x_tl {a}", 15)
+    assert tex_expl_tokens(mut store, "tl_use:N", "\\tl_use:N \\l_x_tl", 9).text == "ab"
+    let _ = tex_expl_tokens(mut store, "tl_clear:N", "\\tl_clear:N \\l_x_tl", 11)
+    assert tex_expl_tokens(mut store, "tl_if_empty:NTF", "\\tl_if_empty:NTF \\l_x_tl {Y} {N}", 16).text == "Y"
+}
+
+test "expltokens implements string operations and preserves stringified values" {
+    let store = TexStore {}
+    expl_test_enable_syntax(mut store)
+    let _ = tex_expl_tokens(mut store, "str_new:N", "\\str_new:N \\l_s_str", 10)
+    let _ = tex_expl_tokens(mut store, "str_set:Nn", "\\str_set:Nn \\l_s_str { \\foo~bar }", 11)
+    let u = tex_expl_tokens(mut store, "str_use:N", "\\str_use:N \\l_s_str", 10)
+    assert u.text == "\\foo bar" && !u.expand
+    assert tex_expl_tokens(mut store, "str_count:n", "\\str_count:n { héllo }", 12).text == "5"
+    assert tex_expl_tokens(mut store, "str_head:n", "\\str_head:n {éx}", 11).text == "é"
+    assert tex_expl_tokens(mut store, "str_tail:n", "\\str_tail:n {éx}", 11).text == "x"
+    assert tex_expl_tokens(mut store, "str_item:nn", "\\str_item:nn {abcde}{-2}", 12).text == "d"
+    assert tex_expl_tokens(mut store, "str_range:nnn", "\\str_range:nnn {abcdef}{2}{-2}", 14).text == "bcde"
+    assert tex_expl_tokens(mut store, "str_if_in:nnTF", "\\str_if_in:nnTF {foobar}{oba}{Y}{N}", 15).text == "Y"
+    assert tex_expl_tokens(mut store, "str_if_eq:VnTF", "\\str_if_eq:VnTF \\l_s_str {\\foo~bar}{Y}{N}", 15).text == "Y"
+    let unhandled = tex_expl_tokens(mut store, "hook_new:n", "\\hook_new:n {foo}", 11)
+    assert unhandled.next == 0 && unhandled.error.is_empty()
+    let exp_unhandled = tex_expl_tokens(mut store, "tl_set:Nx", "\\tl_set:Nx \\l_s_str {a}", 10)
+    assert exp_unhandled.next == 0 && exp_unhandled.error.is_empty()
+}

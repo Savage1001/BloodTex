@@ -1,0 +1,1217 @@
+namespace bloodtex
+
+// Native LaTeX2e command hook (cmd/<cs>/before and cmd/<cs>/after) patching,
+// \newcommand/\renewcommand/\providecommand support, and \ShowCommand helpers
+// backed solely by TexStore, TexHooks, and TexTranscript.
+//
+// Flag bits on TEX_MACRO bindings align with meaning.blood and expltokens.blood.
+pub const CMDHOOK_FLAG_PROTECTED: i64 = 1
+pub const CMDHOOK_FLAG_STR: i64 = 2
+pub const CMDHOOK_FLAG_LONG: i64 = 4
+pub const CMDHOOK_FLAG_HAS_OPT: i64 = 8
+
+pub struct TexCmdHookResult {
+    pub handled: bool = false,
+    pub delayed: bool = false,
+    pub patched: bool = false,
+    pub error: str = "",
+    pub reason: str = "",
+}
+
+priv fn cmdhook_step_len(src: str, i: u64) -> u64 {
+    let step = uni_utf8_len(src, i)
+    if step == 0 { 1 } else { step }
+}
+
+priv fn cmdhook_is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn cmdhook_parse_u64(s: str) -> (bool, u64) {
+    if !cmdhook_is_digits(s) { return (false, 0) }
+    let val: u64 = 0
+    for i in 0..s.len() {
+        val = val * 10 + (s.byte(i) - '0').to_u64()
+        if val > 1114111 { return (false, 0) }
+    }
+    (true, val)
+}
+
+priv fn cmdhook_parse_reg_key(key: str) -> str {
+    if key.len() <= 6 { return "" }
+    let idx = key[6..key.len()].clone()
+    if !cmdhook_is_digits(idx) { return "" }
+    if key.starts_with("reg:1:") { return "\\count$idx" }
+    if key.starts_with("reg:2:") { return "\\dimen$idx" }
+    if key.starts_with("reg:3:") { return "\\toks$idx" }
+    if key.starts_with("reg:4:") { return "\\skip$idx" }
+    ""
+}
+
+priv fn cmdhook_push_hex_upper(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0 {
+        out.push_byte('0')
+        return
+    }
+    let digits = "0123456789ABCDEF"
+    let buf: Vec<u8> = []
+    let n = value
+    while n > 0 {
+        buf.push(digits.byte(n % 16))
+        n /= 16
+    }
+    let k = buf.len()
+    while k > 0 {
+        k -= 1
+        out.push_byte(buf[k])
+    }
+}
+
+priv fn cmdhook_is_primitive(name: str) -> bool {
+    if name.is_empty() || name.contains(" ") { return false }
+    let primitives = " relax def edef gdef xdef let expandafter csname endcsname string number the value if ifx ifcat ifnum ifdim iftrue iffalse ifodd ifcase ifdefined ifcsname else fi or numexpr dimexpr unexpanded detokenize noexpand begingroup endgroup bgroup egroup global count dimen toks skip countdef dimendef toksdef skipdef chardef newcount newskip newdimen newtoks catcode multiply advance divide meaning show showthe ShowCommand long protected outer romannumeral space typeout message UseHook UseOneTimeHook UseHookWithArguments AddToHook AddToHookNext AddToHookWithArguments AddToHookNextWithArguments NewHook NewReversedHook NewMirroredHookPair DeclareHookRule RemoveFromHook ClearHookNext LogHook ShowHook ActivateGenericHook DisableGenericHook DebugHooksOn DebugHooksOff PushDefaultHookLabel PopDefaultHookLabel SetDefaultHookLabel newcommand renewcommand providecommand NewDocumentCommand RenewDocumentCommand ProvideDocumentCommand DeclareDocumentCommand NewExpandableDocumentCommand RenewExpandableDocumentCommand ProvideExpandableDocumentCommand DeclareExpandableDocumentCommand "
+    primitives.contains(" $name ") || cli_is_known_control_word(name)
+}
+
+priv fn cmdhook_resolve_name(store: TexStore, name: str) -> (u64, str) {
+    let cur = name.clone()
+    let hops: u64 = 0
+    while hops < 32 {
+        let k = tex_binding(store, cur)
+        if k >= store.rows.len() { return (store.rows.len(), cur) }
+        if store.rows[k].kind != TEX_ALIAS { return (k, cur) }
+        cur = store.rows[k].body.clone()
+        hops += 1
+    }
+    (store.rows.len(), "")
+}
+
+priv fn cmdhook_cs_defined(store: TexStore, name: str) -> bool {
+    if name.is_empty() { return false }
+    let (idx, target) = cmdhook_resolve_name(store, name)
+    if target.is_empty() { return false }
+    if idx < store.rows.len() { return true }
+    if target == "bgroup" || target == "egroup" { return true }
+    if !cmdhook_parse_reg_key(target).is_empty() { return true }
+    cmdhook_is_primitive(target)
+}
+
+// Parse a generic command hook name "cmd/<cs>/<pos>". Returns (ok, cs, pos)
+// with pos equal to "before" or "after".
+pub fn tex_cmd_hook_parse(name: str) -> (bool, str, str) {
+    if !name.starts_with("cmd/") || name.len() <= 4 { return (false, "", "") }
+    let rest = name[4..name.len()]
+    let slash: u64 = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' {
+            slash = i
+            break
+        }
+    }
+    if slash == 0 || slash >= rest.len() { return (false, "", "") }
+    let cs = rest[0..slash].clone()
+    let pos = rest[slash + 1..rest.len()].clone()
+    if pos != "before" && pos != "after" { return (false, "", "") }
+    (true, cs, pos)
+}
+
+pub fn tex_cmd_hook_is_private(cs: str) -> bool {
+    cs.contains("__")
+}
+
+// Track explicit manual declarations (\NewHook, \NewReversedHook, etc.) so
+// that generic hooks auto-declared by \AddToHook in the preamble are still
+// eligible for patching at \begin{document}.
+pub fn tex_cmd_hook_mark_declared(mut store: TexStore, name: str) {
+    if name.is_empty() { return }
+    tex_assign(mut store, TexBinding { name: "cmdhook:manual:$name", kind: TEX_BOOL, value: 1 }, true)
+}
+
+priv fn cmdhook_is_manual(store: TexStore, name: str) -> bool {
+    let idx = tex_binding(store, "cmdhook:manual:$name")
+    idx < store.rows.len() && store.rows[idx].value != 0
+}
+
+priv fn cmdhook_is_attempted(store: TexStore, cs: str, pos: str) -> bool {
+    let idx = tex_binding(store, "cmdhook:attempted:$cs/$pos")
+    idx < store.rows.len() && store.rows[idx].value != 0
+}
+
+priv fn cmdhook_mark_attempted(mut store: TexStore, cs: str, pos: str) {
+    tex_assign(mut store, TexBinding { name: "cmdhook:attempted:$cs/$pos", kind: TEX_BOOL, value: 1 }, true)
+}
+
+priv fn cmdhook_record_delayed(mut store: TexStore, cs: str, pos: str) {
+    let entry = "$cs/$pos"
+    let idx = tex_binding(store, "cmdhook:delayed")
+    let cur = if idx < store.rows.len() { store.rows[idx].body.clone() } else { "" }
+    if !cur.is_empty() {
+        let start: u64 = 0
+        for i in 0..cur.len() + 1 {
+            if i < cur.len() && cur.byte(i) != '\n' { continue }
+            if cur[start..i] == entry { return }
+            start = i + 1
+        }
+    }
+    let next = if cur.is_empty() { entry } else { "$cur\n$entry" }
+    tex_assign(mut store, TexBinding { name: "cmdhook:delayed", kind: TEX_TOKS, body: next }, true)
+}
+
+priv fn cmdhook_take_delayed(mut store: TexStore) -> Vec<str> {
+    let entries: Vec<str> = []
+    let idx = tex_binding(store, "cmdhook:delayed")
+    if idx >= store.rows.len() { return entries }
+    let raw = store.rows[idx].body.clone()
+    tex_assign(mut store, TexBinding { name: "cmdhook:delayed", kind: TEX_TOKS, body: "" }, true)
+    let start: u64 = 0
+    for i in 0..raw.len() + 1 {
+        if i < raw.len() && raw.byte(i) != '\n' { continue }
+        if i > start { entries.push(raw[start..i].clone()) }
+        start = i + 1
+    }
+    entries
+}
+
+priv fn cmdhook_set_arity(mut store: TexStore, cs: str, pos: str, arity: u64) {
+    tex_assign(mut store, TexBinding {
+        name: "cmdhook:arity:$cs/$pos", kind: TEX_COUNT, value: arity.to_i64(),
+    }, true)
+}
+
+pub fn tex_cmd_hook_arity(store: TexStore, name: str) -> (bool, u64) {
+    let (ok, cs, pos) = tex_cmd_hook_parse(name)
+    if !ok { return (false, 0) }
+    let idx = tex_binding(store, "cmdhook:arity:$cs/$pos")
+    if idx >= store.rows.len() || store.rows[idx].value < 0 { return (false, 0) }
+    (true, store.rows[idx].value.to_u64())
+}
+
+// Suffix matching lthooks/ltcmdhooks \ShowHook headers for generic cmd hooks.
+pub fn tex_cmd_hook_arity_label(store: TexStore, name: str) -> str {
+    let (ok, _, _) = tex_cmd_hook_parse(name)
+    if !ok { return "" }
+    let (known, arity) = tex_cmd_hook_arity(store, name)
+    if !known { return " (unknown arguments)" }
+    if arity == 1 { return " (1 argument)" }
+    " ($arity arguments)"
+}
+
+priv fn cmdhook_default_catcode(cp: u64) -> u64 {
+    if cp == '\\' { return 0 }
+    if cp == '{' { return 1 }
+    if cp == '}' { return 2 }
+    if cp == '$' { return 3 }
+    if cp == '&' { return 4 }
+    if cp == 13 { return 5 }
+    if cp == '#' { return 6 }
+    if cp == '^' { return 7 }
+    if cp == '_' { return 8 }
+    if cp == 0 { return 9 }
+    if cp == ' ' || cp == 9 { return 10 }
+    if (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') { return 11 }
+    if cp == '~' { return 13 }
+    if cp == '%' { return 14 }
+    if cp == 127 { return 15 }
+    12
+}
+
+priv fn cmdhook_expl_active(store: TexStore) -> bool {
+    let idx = tex_binding(store, "expl-syntax")
+    idx < store.rows.len() && store.rows[idx].value != 0
+}
+
+priv fn cmdhook_regime_catcode(store: TexStore, cp: u64, toggle_at: bool, toggle_expl: bool) -> u64 {
+    if toggle_at && cp == 64 {
+        let cur = tex_category(store, 64)
+        return if cur == 11 { 12 } else { 11 }
+    }
+    if toggle_expl {
+        let expl_now = cmdhook_expl_active(store)
+        if !expl_now {
+            if cp == 9 || cp == 10 || cp == 13 { return 9 }
+            // Per ltcmdhooks v1.0l, retokenization resets space (32) to 10.
+            if cp == 32 || cp == 126 { return 10 }
+            if cp == 34 || cp == 124 { return 12 }
+            if cp == 58 || cp == 95 { return 11 }
+            if cp == 94 { return 7 }
+        } else {
+            let saved = tex_binding(store, "expl-saved:$cp")
+            if saved < store.rows.len() { return store.rows[saved].value.to_u64() }
+            if cp == 9 || cp == 10 || cp == 13 || cp == 32 || cp == 34
+                    || cp == 58 || cp == 94 || cp == 95 || cp == 124 || cp == 126 {
+                return cmdhook_default_catcode(cp)
+            }
+        }
+    }
+    tex_category(store, cp)
+}
+
+priv fn cmdhook_append_cat_entry(mut out: std.bytes.Bytes, cp: u64, cat: u64, mut seen: Vec<u64>) {
+    for i in 0..seen.len() {
+        if seen[i] == cp { return }
+    }
+    seen.push(cp)
+    if out.len() > 0 { out.push_byte(',') }
+    out.push_u64(cp)
+    out.push_byte('=')
+    out.push_u64(cat)
+}
+
+// Record characters whose catcode differs from standard defaults or that are
+// sensitive across \makeatletter/\ExplSyntaxOn regimes when a macro is defined.
+pub fn tex_cmd_hook_record_catcodes(mut store: TexStore, cs: str, raw: str, global: bool) {
+    let out = std.bytes.Bytes.new()
+    let seen: Vec<u64> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let cp = b.to_u64()
+        let cat = tex_category(store, cp)
+        if cat == 14 {
+            while i < raw.len() && raw.byte(i) != 10 && raw.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 0 {
+            let end = tex_command_end(store, raw, i)
+            if end > i + 2 {
+                let k = i + 1
+                while k < end {
+                    let kb = raw.byte(k).to_u64()
+                    let is_ascii_letter = (kb >= 'a' && kb <= 'z') || (kb >= 'A' && kb <= 'Z')
+                    if !is_ascii_letter {
+                        cmdhook_append_cat_entry(mut out, kb, tex_category(store, kb), mut seen)
+                    }
+                    k += cmdhook_step_len(raw, k)
+                }
+            }
+            i = end
+            continue
+        }
+        let def_cat = cmdhook_default_catcode(cp)
+        let regime_sensitive = cp == 64 || cp == 95 || cp == 58 || cp == 126
+        if cat != def_cat || regime_sensitive {
+            cmdhook_append_cat_entry(mut out, cp, cat, mut seen)
+        }
+        i += cmdhook_step_len(raw, i)
+    }
+    let encoded = out.into_str_lossy()
+    tex_assign(mut store, TexBinding { name: "cmdhook:defcat:$cs", kind: TEX_MACRO, body: encoded }, global)
+}
+
+priv fn cmdhook_matches_regime(store: TexStore, defcat: str, sig: str, body: str, toggle_at: bool, toggle_expl: bool) -> bool {
+    if !defcat.is_empty() {
+        let start: u64 = 0
+        for i in 0..defcat.len() + 1 {
+            if i < defcat.len() && defcat.byte(i) != ',' { continue }
+            if i > start {
+                let entry = defcat[start..i]
+                let eq: u64 = entry.len()
+                for j in 0..entry.len() {
+                    if entry.byte(j) == '=' {
+                        eq = j
+                        break
+                    }
+                }
+                if eq < entry.len() {
+                    let (ok_cp, cp) = cmdhook_parse_u64(entry[0..eq])
+                    let (ok_cat, want_cat) = cmdhook_parse_u64(entry[eq + 1..entry.len()])
+                    if ok_cp && ok_cat && cmdhook_regime_catcode(store, cp, toggle_at, toggle_expl) != want_cat {
+                        return false
+                    }
+                }
+            }
+            start = i + 1
+        }
+        return true
+    }
+    // No recorded catcodes (e.g. macro inserted directly into TexStore):
+    // verify characters in signature and body against default LaTeX catcodes.
+    let combined = "$sig$body"
+    let i: u64 = 0
+    while i < combined.len() {
+        let b = combined.byte(i)
+        let cp = b.to_u64()
+        let cat = cmdhook_regime_catcode(store, cp, toggle_at, toggle_expl)
+        if cp == '\\' && cat != 0 { return false }
+        if cp == '{' && cat != 1 { return false }
+        if cp == '}' && cat != 2 { return false }
+        if cp == '#' && cat != 6 { return false }
+        if cat == 0 {
+            let k = i + 1
+            while k < combined.len() {
+                let kb = combined.byte(k).to_u64()
+                let is_letter = (kb >= 'a' && kb <= 'z') || (kb >= 'A' && kb <= 'Z')
+                let is_special_word = kb == '@' || kb == '_' || kb == ':'
+                if !is_letter && !is_special_word { break }
+                if is_special_word && cmdhook_regime_catcode(store, kb, toggle_at, toggle_expl) != 11 {
+                    return false
+                }
+                k += 1
+            }
+            i = if k == i + 1 && i + 1 < combined.len() { i + 1 + cmdhook_step_len(combined, i + 1) } else { k }
+            continue
+        }
+        if cp != '\\' && cp != '{' && cp != '}' && cp != '#' && cp != 10 && cp != 13 {
+            let def_cat = cmdhook_default_catcode(cp)
+            if def_cat != 12 && cat != def_cat { return false }
+        }
+        i += cmdhook_step_len(combined, i)
+    }
+    true
+}
+
+priv fn cmdhook_read_group(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    if !store.special_codes { return cli_read_braced(src, start) }
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || tex_category(store, src.byte(p).to_u64()) != 1 { return (false, "", start) }
+    let i = p + 1
+    let depth: u64 = 1
+    while i < src.len() {
+        let cat = tex_category(store, src.byte(i).to_u64())
+        if cat == 0 { i = tex_command_end(store, src, i); continue }
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 1 { depth += 1 }
+        if cat == 2 {
+            depth -= 1
+            if depth == 0 { return (true, src[p + 1..i].clone(), i + 1) }
+        }
+        i += cmdhook_step_len(src, i)
+    }
+    (false, "", start)
+}
+
+priv fn cmdhook_read_arg(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 { return cmdhook_read_group(store, src, p) }
+    if cat == 2 { return (false, "", start) }
+    let end = if cat == 0 { tex_command_end(store, src, p) } else { p + cmdhook_step_len(src, p) }
+    (true, src[p..end].clone(), end)
+}
+
+// Read a [...] optional argument stopping at the matching ] at brace depth 0,
+// matching TeX's delimited parameter handling used by \newcommand.
+priv fn cmdhook_read_opt_bracket(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || src.byte(p) != '[' { return (false, "", start) }
+    let i = p + 1
+    let depth: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 0 { i = tex_command_end(store, src, i); continue }
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 1 { depth += 1 }
+        else if cat == 2 && depth > 0 { depth -= 1 }
+        else if depth == 0 && b == ']' {
+            return (true, src[p + 1..i].clone(), i + 1)
+        }
+        i += cmdhook_step_len(src, i)
+    }
+    (false, "", start)
+}
+
+priv fn cmdhook_read_cs_name(store: TexStore, src: str, start: u64) -> (bool, str, u64, str) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start, "Missing control sequence inserted") }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 {
+        let (ok, inner, after) = cmdhook_read_group(store, src, p)
+        if !ok { return (false, "", start, "Runaway command name") }
+        let q = tex_skip(store, inner, 0)
+        if q >= inner.len() || tex_category(store, inner.byte(q).to_u64()) != 0 {
+            return (false, "", start, "Invalid command name (expected a control sequence)")
+        }
+        let end = tex_command_end(store, inner, q)
+        if tex_skip(store, inner, end) < inner.len() {
+            return (false, "", start, "Invalid command name (expected a single control sequence)")
+        }
+        return (true, inner[q + 1..end].clone(), after, "")
+    }
+    if cat != 0 {
+        return (false, "", start, "Invalid command name (expected a control sequence)")
+    }
+    let end = tex_command_end(store, src, p)
+    (true, src[p + 1..end].clone(), end, "")
+}
+
+// Handle \newcommand, \renewcommand, and \providecommand (with optional *,
+// [nargs], and [default]). Stores metadata in TexStore so \ShowCommand,
+// \meaning, \show, and cmd hooks reflect the real definition.
+pub fn tex_cmd_hook_define_newcommand(mut store: TexStore, cmd: str, src: str, after: u64, global: bool) -> TexExplResult {
+    let is_new = cmd == "newcommand"
+    let is_renew = cmd == "renewcommand"
+    let is_provide = cmd == "providecommand"
+    if !is_new && !is_renew && !is_provide { return TexExplResult {} }
+
+    let p = tex_skip(store, src, after)
+    let is_star = false
+    if p < src.len() && src.byte(p) == '*' {
+        is_star = true
+        p += 1
+    }
+    let (ok_name, name, p1, name_err) = cmdhook_read_cs_name(store, src, p)
+    if !ok_name { return TexExplResult { error: name_err } }
+
+    let (has_n, n_raw, p2) = cmdhook_read_opt_bracket(store, src, p1)
+    let arity: u64 = 0
+    if has_n {
+        let trimmed = cli_trim_reference(n_raw)
+        let (ok_n, parsed_n) = cmdhook_parse_u64(trimmed)
+        if !ok_n || parsed_n > 9 {
+            return TexExplResult { error: "Number of arguments must be between 0 and 9 in \\$cmd for \\$name" }
+        }
+        arity = parsed_n
+    }
+
+    let (has_opt, default_val, p3) = if has_n {
+        cmdhook_read_opt_bracket(store, src, p2)
+    } else {
+        (false, "", p2)
+    }
+    if has_opt && arity == 0 {
+        return TexExplResult { error: "Optional argument requires at least 1 argument in \\$cmd for \\$name" }
+    }
+
+    let (ok_body, body, p4) = cmdhook_read_group(store, src, p3)
+    if !ok_body {
+        return TexExplResult { error: "Expected replacement body for \\$cmd \\$name" }
+    }
+
+    let exists = cmdhook_cs_defined(store, name)
+    if is_new && exists {
+        return TexExplResult { error: "Command '\\$name' already defined." }
+    }
+    if is_renew && !exists {
+        return TexExplResult { error: "Command '\\$name' undefined." }
+    }
+    if is_provide && exists {
+        return TexExplResult { next: p4 }
+    }
+
+    let sig = std.bytes.Bytes.new()
+    if has_opt {
+        sig.push_str("[#1]")
+        for k in 1..arity {
+            sig.push_byte('#')
+            sig.push_u64(k + 1)
+        }
+    } else {
+        for k in 0..arity {
+            sig.push_byte('#')
+            sig.push_u64(k + 1)
+        }
+    }
+
+    let flags: i64 = 0
+    // In LaTeX2e, \newcommand without * marks parameterized macros (and
+    // optional-arg inner macros) as \long; 0-arg macros remain non-\long.
+    if !is_star && arity > 0 { flags += CMDHOOK_FLAG_LONG }
+    if has_opt { flags += CMDHOOK_FLAG_HAS_OPT }
+
+    tex_assign(mut store, TexBinding {
+        name: name.clone(),
+        kind: TEX_MACRO,
+        value: flags,
+        arity,
+        signature: sig.into_str_lossy(),
+        body: body.clone(),
+    }, global)
+
+    if has_opt {
+        tex_assign(mut store, TexBinding {
+            name: "cmdhook:opt:$name", kind: TEX_MACRO, body: default_val,
+        }, global)
+    } else {
+        tex_assign(mut store, TexBinding {
+            name: "cmdhook:opt:$name", kind: TEX_MACRO, body: "",
+        }, global)
+    }
+
+    tex_cmd_hook_record_catcodes(mut store, name, body, global)
+    TexExplResult { next: p4 }
+}
+
+// Invoke a TEX_MACRO that has CMDHOOK_FLAG_HAS_OPT set (defined via
+// \newcommand/\renewcommand with a default optional argument). Returns
+// (matched, expanded_text, next_pos, error).
+pub fn tex_cmd_hook_invoke(store: TexStore, def: TexBinding, src: str, after: u64) -> (bool, str, u64, str) {
+    if def.kind != TEX_MACRO || (def.value & CMDHOOK_FLAG_HAS_OPT) == 0 || def.arity == 0 {
+        return (false, "", after, "")
+    }
+    let opt_idx = tex_binding(store, "cmdhook:opt:${def.name}")
+    let default_val = if opt_idx < store.rows.len() { store.rows[opt_idx].body.clone() } else { "" }
+
+    let args: Vec<str> = []
+    let (has_opt, opt_val, pos) = cmdhook_read_opt_bracket(store, src, after)
+    if has_opt {
+        args.push(opt_val)
+    } else {
+        args.push(default_val)
+        pos = after
+    }
+
+    for _ in 1..def.arity {
+        let (ok, val, next) = cmdhook_read_arg(store, src, pos)
+        if !ok {
+            return (true, "", after, "Runaway argument: missing mandatory argument for \\${def.name}")
+        }
+        args.push(val)
+        pos = next
+    }
+    (true, tex_substitute(def.body, args), pos, "")
+}
+
+priv fn cmdhook_opt_wrapper(name: str, default_val: str) -> str {
+    "\\@protected@testopt \\$name \\\\$name {$default_val}"
+}
+
+priv fn cmdhook_opt_default(store: TexStore, name: str) -> str {
+    let idx = tex_binding(store, "cmdhook:opt:$name")
+    if idx < store.rows.len() { store.rows[idx].body.clone() } else { "" }
+}
+
+priv fn cmdhook_format_prefixes(flags: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    if (flags & CMDHOOK_FLAG_PROTECTED) != 0 { out.push_str("\\protected ") }
+    if (flags & CMDHOOK_FLAG_LONG) != 0 { out.push_str("\\long ") }
+    out.into_str_lossy()
+}
+
+priv fn cmdhook_format_macro_body(store: TexStore, reg: TexBinding) -> str {
+    if (reg.value & CMDHOOK_FLAG_STR) != 0 { reg.body.clone() }
+    else { tex_display_tokens(store, reg.body) }
+}
+
+priv fn cmdhook_format_macro_params(store: TexStore, reg: TexBinding) -> str {
+    if !reg.signature.is_empty() { return tex_display_tokens(store, reg.signature) }
+    if reg.arity == 0 { return "" }
+    let out = std.bytes.Bytes.new()
+    let max_args = if reg.arity > 9 { 9 } else { reg.arity }
+    for k in 0..max_args {
+        out.push_byte('#')
+        out.push_u64(k + 1)
+    }
+    out.into_str_lossy()
+}
+
+// TeX/LaTeX \meaning formatting including \long and \newcommand optional-arg
+// wrapper representation.
+pub fn tex_cmd_hook_meaning_of(store: TexStore, name: str, multiline: bool) -> str {
+    if name.is_empty() { return "undefined" }
+    let (idx, target) = cmdhook_resolve_name(store, name)
+    if target.is_empty() { return "undefined" }
+    if idx >= store.rows.len() {
+        let reg_name = cmdhook_parse_reg_key(target)
+        if !reg_name.is_empty() { return reg_name }
+        if target == "bgroup" { return "begin-group character {" }
+        if target == "egroup" { return "end-group character }" }
+        if cmdhook_is_primitive(target) { return "\\$target" }
+        return "undefined"
+    }
+    let reg = store.rows[idx]
+    if reg.kind == TEX_DOCUMENT_COMMAND {
+        let body = tex_display_tokens(store, reg.body)
+        if multiline { return "document command:\n->$body" }
+        return "\\protected macro:->$body"
+    }
+    if reg.kind == TEX_MACRO {
+        if (reg.value & CMDHOOK_FLAG_HAS_OPT) != 0 {
+            let wrap = cmdhook_opt_wrapper(target, cmdhook_opt_default(store, target))
+            return if multiline { "macro:\n->$wrap" } else { "macro:->$wrap" }
+        }
+        let prefix = cmdhook_format_prefixes(reg.value)
+        let params = cmdhook_format_macro_params(store, reg)
+        let body = cmdhook_format_macro_body(store, reg)
+        let nl = if multiline { "\n" } else { "" }
+        return "${prefix}macro:${nl}${params}->${body}"
+    }
+    if reg.kind == TEX_CHAR {
+        if reg.value < 0 { return "undefined" }
+        let out = std.bytes.Bytes.new()
+        out.push_str("\\char\"")
+        cmdhook_push_hex_upper(mut out, reg.value.to_u64())
+        return out.into_str_lossy()
+    }
+    if reg.kind == TEX_BOOL {
+        return if reg.value != 0 { "\\iftrue" } else { "\\iffalse" }
+    }
+    if reg.kind == TEX_COUNT || reg.kind == TEX_COUNTER {
+        let reg_name = cmdhook_parse_reg_key(reg.name)
+        return if !reg_name.is_empty() { reg_name } else { "\\count$idx" }
+    }
+    if reg.kind == TEX_DIMEN {
+        let reg_name = cmdhook_parse_reg_key(reg.name)
+        return if !reg_name.is_empty() { reg_name } else { "\\dimen$idx" }
+    }
+    if reg.kind == TEX_TOKS {
+        let reg_name = cmdhook_parse_reg_key(reg.name)
+        return if !reg_name.is_empty() { reg_name } else { "\\toks$idx" }
+    }
+    if reg.kind == TEX_GLUE {
+        let reg_name = cmdhook_parse_reg_key(reg.name)
+        return if !reg_name.is_empty() { reg_name } else { "\\skip$idx" }
+    }
+    if reg.kind == TEX_CATCODE {
+        return "\\catcode"
+    }
+    "undefined"
+}
+
+// Implement LaTeX2e's \ShowCommand\cs (and \ShowCommand{\cs}) matching ltdefns.dtx
+// and testfiles-lthooks/ltcmdhooks-003.tlg and github-1591.tlg.
+pub fn tex_cmd_hook_show_command(store: TexStore, src: str, after: u64) -> TexDiagnosticStep {
+    let (ok, name, next, err) = cmdhook_read_cs_name(store, src, after)
+    if !ok { return TexDiagnosticStep { error: err } }
+    let (idx, target) = cmdhook_resolve_name(store, name)
+    if idx < store.rows.len() && store.rows[idx].kind == TEX_DOCUMENT_COMMAND {
+        let body = tex_display_tokens(store, store.rows[idx].body)
+        return TexDiagnosticStep {
+            next,
+            log: "> \\$name=document command:\n->$body.\n<recently read> }",
+            echo: true,
+        }
+    }
+    if idx < store.rows.len() && store.rows[idx].kind == TEX_MACRO
+            && (store.rows[idx].value & CMDHOOK_FLAG_HAS_OPT) != 0 {
+        let reg = store.rows[idx]
+        let def_val = cmdhook_opt_default(store, target)
+        let wrap = cmdhook_opt_wrapper(name, def_val)
+        let prefix = cmdhook_format_prefixes(reg.value)
+        let params = cmdhook_format_macro_params(store, reg)
+        let body = cmdhook_format_macro_body(store, reg)
+        let def_disp = tex_display_tokens(store, def_val)
+        return TexDiagnosticStep {
+            next,
+            log: "> \\$name=robust macro:\n->$wrap.\n> \\\\$name=${prefix}macro:\n> default #1=$def_disp.\n${params}->$body.\n<recently read> }",
+            echo: true,
+        }
+    }
+    let desc = tex_cmd_hook_meaning_of(store, name, true)
+    TexDiagnosticStep { next, log: "> \\$name=$desc.", echo: true }
+}
+
+priv fn cmdhook_guess_arity(sig: str) -> u64 {
+    let arity: u64 = 0
+    let i: u64 = 0
+    while i < sig.len() {
+        if sig.byte(i) == '#' && i + 1 < sig.len() {
+            let d = sig.byte(i + 1).to_u64()
+            if d == 49 + arity && arity < 9 {
+                arity += 1
+                i += 2
+                continue
+            }
+            break
+        }
+        i += cmdhook_step_len(sig, i)
+    }
+    arity
+}
+
+priv fn cmdhook_braced_params(arity: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for k in 0..arity {
+        out.push_str("{#")
+        out.push_u64(k + 1)
+        out.push_byte('}')
+    }
+    out.into_str_lossy()
+}
+
+priv fn cmdhook_has_hook_call(body: str, hook_name: str) -> bool {
+    body.contains("\\UseHookWithArguments{$hook_name}")
+        || body.contains("\\UseHookWithArguments {$hook_name}")
+}
+
+priv fn cmdhook_reason_text(reason: str) -> str {
+    if reason == "undef" { return "doesn't exist" }
+    if reason == "macro" { return "is not a macro" }
+    if reason == "expl3" { return "is a private expl3 macro" }
+    if reason == "retok" { return "can't be retokenized cleanly" }
+    "cannot be patched"
+}
+
+priv fn cmdhook_log_cant_patch(mut transcript: TexTranscript, cs: str, reason: str, line: u64, context: str) {
+    let detail = cmdhook_reason_text(reason)
+    transcript.errors += 1
+    tex_log_line(mut transcript, "! LaTeX hooks Error: Generic hooks cannot be added to '\\$cs'.", true)
+    tex_log_line(mut transcript, "For immediate help type H <return>.", true)
+    tex_log_line(mut transcript, " ...                                              ", true)
+    tex_log_line(mut transcript, "l. $line$context", true)
+    tex_log_line(mut transcript, "You tried to add a hook to '\\$cs', but LaTeX was unable to patch the command because it $detail.", true)
+}
+
+priv fn cmdhook_try_retokenize(store: TexStore, cs: str, reg: TexBinding, mut transcript: TexTranscript, debug: bool) -> bool {
+    let def_idx = tex_binding(store, "cmdhook:defcat:$cs")
+    let defcat = if def_idx < store.rows.len() { store.rows[def_idx].body.clone() } else { "" }
+    for attempt in 0..4 {
+        let toggle_at = attempt == 1 || attempt == 3
+        let toggle_expl = attempt == 2 || attempt == 3
+        if debug {
+            tex_log_line(mut transcript, "[lthooks] ++ trying to patch by retokenization", true)
+        }
+        if cmdhook_matches_regime(store, defcat, reg.signature, reg.body, toggle_at, toggle_expl) {
+            if debug {
+                tex_log_line(mut transcript, "[lthooks] ++ macro can be retokenized cleanly", true)
+                tex_log_line(mut transcript, "[lthooks] == retokenizing macro now", true)
+            }
+            return true
+        }
+        if debug {
+            tex_log_line(mut transcript, "[lthooks] -- macro cannot be retokenized cleanly", true)
+        }
+    }
+    false
+}
+
+priv fn cmdhook_patch_command(
+    mut store: TexStore,
+    mut hooks: TexHooks,
+    mut transcript: TexTranscript,
+    cs: str,
+    pos: str,
+    line: u64,
+    context: str,
+    log_error: bool,
+) -> TexCmdHookResult {
+    let hook_name = "cmd/$cs/$pos"
+    let debug = hooks.debug
+    if debug {
+        tex_log_line(mut transcript, "[lthooks] analyzing '\\$cs'", true)
+        tex_log_line(mut transcript, "[lthooks] \\$cs=${tex_cmd_hook_meaning_of(store, cs, false)}", true)
+    }
+
+    let (idx, target) = cmdhook_resolve_name(store, cs)
+    if !cmdhook_cs_defined(store, cs) {
+        if log_error { cmdhook_log_cant_patch(mut transcript, cs, "undef", line, context) }
+        return TexCmdHookResult {
+            handled: true,
+            error: "Generic hooks cannot be added to '\\$cs' because it doesn't exist.",
+            reason: "undef",
+        }
+    }
+    if debug { tex_log_line(mut transcript, "[lthooks] ++ control sequence is defined", true) }
+
+    let is_macro = idx < store.rows.len()
+        && (store.rows[idx].kind == TEX_MACRO || store.rows[idx].kind == TEX_DOCUMENT_COMMAND)
+    if !is_macro {
+        if log_error { cmdhook_log_cant_patch(mut transcript, cs, "macro", line, context) }
+        return TexCmdHookResult {
+            handled: true,
+            error: "Generic hooks cannot be added to '\\$cs' because it is not a macro.",
+            reason: "macro",
+        }
+    }
+    if debug { tex_log_line(mut transcript, "[lthooks] ++ control sequence is a macro", true) }
+
+    if tex_cmd_hook_is_private(cs) {
+        if log_error { cmdhook_log_cant_patch(mut transcript, cs, "expl3", line, context) }
+        return TexCmdHookResult {
+            handled: true,
+            error: "Generic hooks cannot be added to '\\$cs' because it is a private expl3 macro.",
+            reason: "expl3",
+        }
+    }
+    if debug { tex_log_line(mut transcript, "[lthooks] ++ macro is not private", true) }
+
+    let reg = tex_copy_binding(store.rows[idx], cs)
+    let is_doccmd = reg.kind == TEX_DOCUMENT_COMMAND
+    let has_opt = !is_doccmd && (reg.value & CMDHOOK_FLAG_HAS_OPT) != 0
+    let arity = if is_doccmd {
+        reg.arity
+    } else if has_opt {
+        reg.arity
+    } else if reg.signature.is_empty() && reg.arity == 0 {
+        0
+    } else {
+        let guessed = cmdhook_guess_arity(reg.signature)
+        if guessed > 0 { guessed } else { reg.arity }
+    }
+
+    let needs_retok = !is_doccmd && !has_opt && (!reg.signature.is_empty() || reg.arity > 0)
+    if needs_retok {
+        if debug {
+            tex_log_line(mut transcript, "[lthooks] .. command can only be patched by rescanning", true)
+        }
+        if !cmdhook_try_retokenize(store, target, reg, mut transcript, debug) {
+            if log_error { cmdhook_log_cant_patch(mut transcript, cs, "retok", line, context) }
+            return TexCmdHookResult {
+                handled: true,
+                error: "Generic hooks cannot be added to '\\$cs' because it can't be retokenized cleanly.",
+                reason: "retok",
+            }
+        }
+    } else if debug {
+        tex_log_line(mut transcript, "[lthooks] ++ command can be patched without rescanning", true)
+    }
+
+    if !cmdhook_has_hook_call(reg.body, hook_name) {
+        let params = cmdhook_braced_params(arity)
+        let call = "\\UseHookWithArguments{$hook_name}{$arity}$params"
+        reg.body = if pos == "after" { "${reg.body}$call" } else { "$call${reg.body}" }
+        // Per ltcmdhooks.dtx (gh/674), command patching is always global.
+        tex_assign(mut store, reg, true)
+        if has_opt && cs != target {
+            let def_val = cmdhook_opt_default(store, target)
+            tex_assign(mut store, TexBinding { name: "cmdhook:opt:$cs", kind: TEX_MACRO, body: def_val }, true)
+        }
+    }
+
+    cmdhook_set_arity(mut store, cs, pos, arity)
+    tex_hook_declare(mut hooks, hook_name, pos == "after")
+    let _ = tex_hook_plan(hooks, hook_name, mut transcript, true, line)
+    TexCmdHookResult { handled: true, patched: true }
+}
+
+// Call BEFORE tex_hook_add when adding to any hook name. For generic cmd hooks:
+// - In the preamble (in_document == false), records a delayed patch without
+//   defining or altering the command (gh/1591).
+// - In the document body (in_document == true), patches immediately once.
+// - Non-cmd, manually declared, disabled, or already-attempted hooks are skipped.
+pub fn tex_cmd_hook_before_add(
+    mut store: TexStore,
+    mut hooks: TexHooks,
+    mut transcript: TexTranscript,
+    name: str,
+    in_document: bool,
+    line: u64,
+    context: str,
+) -> TexCmdHookResult {
+    let (ok, cs, pos) = tex_cmd_hook_parse(name)
+    if !ok { return TexCmdHookResult {} }
+    if hooks.disabled.contains(name) || cmdhook_is_manual(store, name) {
+        return TexCmdHookResult {}
+    }
+    if cmdhook_is_attempted(store, cs, pos) {
+        return TexCmdHookResult {}
+    }
+
+    cmdhook_mark_attempted(mut store, cs, pos)
+    if hooks.debug {
+        tex_log_line(mut transcript, "-> Adding cmd hook to '$cs' ($pos):", true)
+    }
+
+    if !in_document {
+        cmdhook_record_delayed(mut store, cs, pos)
+        if hooks.debug {
+            tex_log_line(mut transcript, "-> Add generic cmd hook for $cs ($pos).", true)
+            tex_log_line(mut transcript, "! In the preamble: delaying.", true)
+        }
+        return TexCmdHookResult { handled: true, delayed: true }
+    }
+
+    cmdhook_patch_command(mut store, mut hooks, mut transcript, cs, pos, line, context, true)
+}
+
+// Flush all delayed preamble command hook patches at \begin{document}.
+// Undefined commands are silently skipped here (no error), matching ltcmdhooks.
+pub fn tex_cmd_hook_flush_delayed(
+    mut store: TexStore,
+    mut hooks: TexHooks,
+    mut transcript: TexTranscript,
+    line: u64,
+) -> Vec<str> {
+    let errors: Vec<str> = []
+    let entries = cmdhook_take_delayed(mut store)
+    for entry in entries {
+        let slash: u64 = entry.len()
+        for i in 0..entry.len() {
+            if entry.byte(i) == '/' {
+                slash = i
+                break
+            }
+        }
+        if slash == 0 || slash >= entry.len() { continue }
+        let cs = entry[0..slash].clone()
+        let pos = entry[slash + 1..entry.len()].clone()
+        let hook_name = "cmd/$cs/$pos"
+        if hooks.debug {
+            tex_log_line(mut transcript, "-> \\begin{document} try $hook_name.", true)
+        }
+        if cmdhook_is_manual(store, hook_name) {
+            if hooks.debug {
+                tex_log_line(mut transcript, ".-> Giving up: hook already created.", true)
+            }
+            continue
+        }
+        if hooks.disabled.contains(hook_name) { continue }
+        if !cmdhook_cs_defined(store, cs) { continue }
+        let res = cmdhook_patch_command(mut store, mut hooks, mut transcript, cs, pos, line, "", true)
+        if !res.error.is_empty() { errors.push(res.error) }
+    }
+    errors
+}
+
+// Double parameter characters when registering code via \AddToHook (without
+// WithArguments) on a command hook, matching ltcmdhooks-004.tlg.
+pub fn tex_cmd_hook_escape_params(body: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        out.push_byte(b)
+        if b == '#' { out.push_byte('#') }
+    }
+    out.into_str_lossy()
+}
+
+// Parse \UseHookWithArguments{<hook>}{<arity>}{<arg1>}...{<argN>}.
+pub fn tex_cmd_hook_parse_use_args(store: TexStore, src: str, after: u64) -> (bool, str, Vec<str>, u64, str) {
+    let args: Vec<str> = []
+    let (ok_name, raw_name, p1) = cmdhook_read_group(store, src, after)
+    if !ok_name { return (false, "", args, after, "Missing hook name for \\UseHookWithArguments") }
+    let name = cli_trim_reference(raw_name)
+    let (ok_arity, raw_arity, p2) = cmdhook_read_group(store, src, p1)
+    if !ok_arity { return (false, "", args, after, "Missing argument count for \\UseHookWithArguments") }
+    let (ok_num, arity) = cmdhook_parse_u64(cli_trim_reference(raw_arity))
+    if !ok_num || arity > 9 {
+        return (false, "", args, after, "Invalid argument count for \\UseHookWithArguments")
+    }
+    let pos = p2
+    for _ in 0..arity {
+        let (ok_a, arg, next) = cmdhook_read_arg(store, src, pos)
+        if !ok_a { return (false, "", args, after, "Missing argument for \\UseHookWithArguments{$name}") }
+        args.push(arg)
+        pos = next
+    }
+    (true, name, args, pos, "")
+}
+
+// Substitute #1..#arity inside hook code while preserving doubled ## tokens
+// (so non-WithArguments hook code keeps literal ##1 as in ltcmdhooks-004.tlg).
+pub fn tex_cmd_hook_substitute_code(code: str, arity: u64, args: Vec<str>) -> str {
+    if arity == 0 || args.is_empty() || !code.contains("#") { return code.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < code.len() {
+        if code.byte(i) == '#' && i + 1 < code.len() {
+            let d = code.byte(i + 1)
+            if d == '#' {
+                out.push_str("##")
+                i += 2
+                continue
+            }
+            if d >= '1' && d <= '9' {
+                let idx = (d - '1').to_u64()
+                if idx < arity && idx < args.len() {
+                    out.push_str(args[idx])
+                    i += 2
+                    continue
+                }
+            }
+        }
+        let step = cmdhook_step_len(code, i)
+        out.push_str(code[i..i + step])
+        i += step
+    }
+    out.into_str_lossy()
+}
+
+test "cmd hook parsing and preamble delaying preserve undefined commands" {
+    let (ok1, cs1, pos1) = tex_cmd_hook_parse("cmd/foo/before")
+    assert ok1 && cs1 == "foo" && pos1 == "before"
+    let (ok2, cs2, pos2) = tex_cmd_hook_parse("cmd/bar/after")
+    assert ok2 && cs2 == "bar" && pos2 == "after"
+    let (ok3, _, _) = tex_cmd_hook_parse("cmd/baz/middle")
+    assert !ok3
+    let (ok4, _, _) = tex_cmd_hook_parse("cmdfoobefore")
+    assert !ok4
+    assert tex_cmd_hook_is_private("__hook_debug:n")
+    assert !tex_cmd_hook_is_private("foo")
+
+    let store = TexStore {}
+    let hooks = TexHooks { debug: true }
+    let tr = TexTranscript {}
+    let r = tex_cmd_hook_before_add(mut store, mut hooks, mut tr, "cmd/FOO/before", false, 14, "")
+    assert r.handled && r.delayed && !r.patched && r.error.is_empty()
+    assert tex_binding(store, "FOO") == store.rows.len()
+    assert tex_cmd_hook_meaning_of(store, "FOO", false) == "undefined"
+    assert tr.log.contains("-> Adding cmd hook to 'FOO' (before):")
+    assert tr.log.contains("-> Add generic cmd hook for FOO (before).")
+    assert tr.log.contains("! In the preamble: delaying.")
+    assert tex_cmd_hook_arity_label(store, "cmd/FOO/before") == " (unknown arguments)"
+
+    // Second registration for same hook does not re-delay or re-log.
+    let before_len = tr.log.len()
+    let r2 = tex_cmd_hook_before_add(mut store, mut hooks, mut tr, "cmd/FOO/before", false, 15, "")
+    assert !r2.handled && tr.log.len() == before_len
+
+    // Flushing when still undefined emits no error (ltcmdhooks-009).
+    let errs = tex_cmd_hook_flush_delayed(mut store, mut hooks, mut tr, 20)
+    assert errs.is_empty()
+    assert tr.log.contains("-> \\begin{document} try cmd/FOO/before.")
+}
+
+test "delayed preamble patches retokenize newcommand and preserve before/after order" {
+    let store = TexStore {}
+    let hooks = TexHooks { debug: true }
+    let tr = TexTranscript {}
+
+    let r1 = tex_cmd_hook_before_add(mut store, mut hooks, mut tr, "cmd/foo/before", false, 10, "")
+    assert r1.delayed
+    tex_hook_add(mut hooks, "cmd/foo/before", "x", "before 1 ", "before 1 ", false)
+    let r2 = tex_cmd_hook_before_add(mut store, mut hooks, mut tr, "cmd/foo/after", false, 11, "")
+    assert r2.delayed
+    tex_hook_add(mut hooks, "cmd/foo/after", "x", "after 1 ", "after 1 ", false)
+
+    let def_src = "\\newcommand\\foo[2]{FOO #1 #2}"
+    let def_res = tex_cmd_hook_define_newcommand(mut store, "newcommand", def_src, 11, false)
+    assert def_res.error.is_empty() && def_res.next == def_src.len()
+    assert tex_cmd_hook_meaning_of(store, "foo", false) == "\\long macro:#1#2->FOO #1 #2"
+
+    // Redefining in preamble before \begin{document} keeps delayed patch active (ltcmdhooks-005a).
+    let redef_src = "\\renewcommand\\foo[2]{BAR #1 #2}"
+    let redef_res = tex_cmd_hook_define_newcommand(mut store, "renewcommand", redef_src, 13, false)
+    assert redef_res.error.is_empty()
+
+    let errs = tex_cmd_hook_flush_delayed(mut store, mut hooks, mut tr, 25)
+    assert errs.is_empty()
+    assert tr.log.contains(".. command can only be patched by rescanning")
+    assert tr.log.contains("++ trying to patch by retokenization")
+    assert tr.log.contains("++ macro can be retokenized cleanly")
+    assert tr.log.contains("== retokenizing macro now")
+    assert tex_cmd_hook_arity_label(store, "cmd/foo/before") == " (2 arguments)"
+    assert tex_cmd_hook_arity_label(store, "cmd/foo/after") == " (2 arguments)"
+
+    let patched = store.rows[tex_binding(store, "foo")].body
+    assert patched == "\\UseHookWithArguments{cmd/foo/before}{2}{#1}{#2}BAR #1 #2\\UseHookWithArguments{cmd/foo/after}{2}{#1}{#2}"
+
+    let sc = tex_cmd_hook_show_command(store, "\\ShowCommand\\foo", 12)
+    assert sc.error.is_empty() && sc.echo
+    assert sc.log == "> \\foo=\\long macro:\n#1#2->\\UseHookWithArguments {cmd/foo/before}{2}{#1}{#2}BAR #1 #2\\UseHookWithArguments {cmd/foo/after}{2}{#1}{#2}."
+}
+
+test "newcommand optional arguments patch without rescanning and ShowCommand matches LaTeX" {
+    let store = TexStore {}
+    let hooks = TexHooks { debug: true }
+    let tr = TexTranscript {}
+
+    let src = "\\newcommand\\fooB[3][x]{(#1,#2,#3)}"
+    let res = tex_cmd_hook_define_newcommand(mut store, "newcommand", src, 11, false)
+    assert res.error.is_empty()
+    assert tex_cmd_hook_meaning_of(store, "fooB", false) == "macro:->\\@protected@testopt \\fooB \\\\fooB {x}"
+
+    let p1 = tex_cmd_hook_before_add(mut store, mut hooks, mut tr, "cmd/fooB/before", true, 30, "")
+    assert p1.patched && p1.error.is_empty()
+    let p2 = tex_cmd_hook_before_add(mut store, mut hooks, mut tr, "cmd/fooB/after", true, 31, "")
+    assert p2.patched && p2.error.is_empty()
+    assert tr.log.contains("++ command can be patched without rescanning")
+    assert !tr.log.contains("retokenizing macro now")
+
+    let sc = tex_cmd_hook_show_command(store, "\\ShowCommand\\fooB", 12)
+    assert sc.error.is_empty() && sc.echo
+    assert sc.log.contains("> \\fooB=robust macro:\n->\\@protected@testopt \\fooB \\\\fooB {x}.")
+    assert sc.log.contains("> \\\\fooB=\\long macro:\n> default #1=x.")
+    assert sc.log.contains("[#1]#2#3->\\UseHookWithArguments {cmd/fooB/before}{3}{#1}{#2}{#3}(#1,#2,#3)\\UseHookWithArguments {cmd/fooB/after}{3}{#1}{#2}{#3}.")
+    assert sc.log.contains("<recently read> }")
+
+    // Invocation uses default when [...] is absent and explicit value when present.
+    let def = store.rows[tex_binding(store, "fooB")]
+    let (m1, t1, _, e1) = tex_cmd_hook_invoke(store, def, "\\fooB{a}{b}", 5)
+    assert m1 && e1.is_empty()
+    assert t1 == "\\UseHookWithArguments{cmd/fooB/before}{3}{x}{a}{b}(x,a,b)\\UseHookWithArguments{cmd/fooB/after}{3}{x}{a}{b}"
+    let (m2, t2, _, e2) = tex_cmd_hook_invoke(store, def, "\\fooB[y]{a}{b}", 5)
+    assert m2 && e2.is_empty()
+    assert t2 == "\\UseHookWithArguments{cmd/fooB/before}{3}{y}{a}{b}(y,a,b)\\UseHookWithArguments{cmd/fooB/after}{3}{y}{a}{b}"
+
+    // Parameterless \newcommand is non-\long and patches without rescanning (ltcmdhooks-003 fooJ).
+    let zsrc = "\\newcommand\\fooJ{(1,2,3)}"
+    let zres = tex_cmd_hook_define_newcommand(mut store, "newcommand", zsrc, 11, false)
+    assert zres.error.is_empty()
+    assert tex_cmd_hook_meaning_of(store, "fooJ", false) == "macro:->(1,2,3)"
+    let pz = tex_cmd_hook_before_add(mut store, mut hooks, mut tr, "cmd/fooJ/before", true, 32, "")
+    assert pz.patched
+    assert store.rows[tex_binding(store, "fooJ")].body == "\\UseHookWithArguments{cmd/fooJ/before}{0}(1,2,3)"
+
+    // \ShowCommand on document command matches github-1591.tlg.
+    tex_assign(mut store, TexBinding {
+        name: "DOC", kind: TEX_DOCUMENT_COMMAND, body: "\\UseHookWithArguments{cmd/DOC/before}{0}",
+    }, true)
+    let sd = tex_cmd_hook_show_command(store, "\\ShowCommand\\DOC", 12)
+    assert sd.log == "> \\DOC=document command:\n->\\UseHookWithArguments {cmd/DOC/before}{0}.\n<recently read> }"
+}
+
+test "in-document patching reports undef, non-macro, private, and catcode retok errors" {
+    let store = TexStore {}
+    let hooks = TexHooks { debug: true }
+    let tr = TexTranscript {}
+
+    let r_undef = tex_cmd_hook_before_add(mut store, mut hooks, mut tr, "cmd/undefined/before", true, 12, "\\AddToHook{cmd/undefined/before}{err}")
+    assert r_undef.handled && !r_undef.patched && r_undef.reason == "undef"
+    assert tr.log.contains("[lthooks] \\undefined=undefined")
+    assert tr.log.contains("! LaTeX hooks Error: Generic hooks cannot be added to '\\undefined'.")
+    assert tr.log.contains("because it doesn't exist.")
+
+    let r_prim = tex_cmd_hook_before_add(mut store, mut hooks, mut tr, "cmd/detokenize/before", true, 15, "\\AddToHook{cmd/detokenize/before}{err}")
+    assert r_prim.handled && !r_prim.patched && r_prim.reason == "macro"
+    assert tr.log.contains("because it is not a macro.")
+
+    tex_assign(mut store, TexBinding { name: "__hook_debug:n", kind: TEX_MACRO, arity: 1, signature: "#1", body: "#1" }, true)
+    let r_priv = tex_cmd_hook_before_add(mut store, mut hooks, mut tr, "cmd/__hook_debug:n/before", true, 18, "\\AddToHook{cmd/__hook_debug:n/before}{err}")
+    assert r_priv.handled && !r_priv.patched && r_priv.reason == "expl3"
+    assert tr.log.contains("because it is a private expl3 macro.")
+
+    // Catcode mismatch: & made cat 11 during \gdef, restored to 4 before patching (ltcmdhooks-011).
+    store.special_codes = true
+    tex_assign(mut store, TexBinding { name: "cat:38", kind: TEX_CATCODE, value: 11 }, true)
+    tex_assign(mut store, TexBinding { name: "mycmd", kind: TEX_MACRO, arity: 1, signature: "#1", body: "test & me" }, true)
+    tex_cmd_hook_record_catcodes(mut store, "mycmd", "#1test & me", true)
+    tex_assign(mut store, TexBinding { name: "cat:38", kind: TEX_CATCODE, value: 4 }, true)
+    let r_retok = tex_cmd_hook_before_add(mut store, mut hooks, mut tr, "cmd/mycmd/before", true, 22, "\\AddToHook{cmd/mycmd/before}{err}")
+    assert r_retok.handled && !r_retok.patched && r_retok.reason == "retok"
+    assert tr.log.contains("[lthooks] -- macro cannot be retokenized cleanly")
+    assert tr.log.contains("because it can't be retokenized cleanly.")
+
+    // Delimited \def macro with @ defined under \makeatletter retokenizes cleanly on regime 2.
+    tex_assign(mut store, TexBinding { name: "cat:64", kind: TEX_CATCODE, value: 11 }, true)
+    tex_assign(mut store, TexBinding { name: "bar", kind: TEX_MACRO, arity: 2, signature: "#1/#2/", body: "\\@x{#1}{#2}" }, true)
+    tex_cmd_hook_record_catcodes(mut store, "bar", "#1/#2/\\@x{#1}{#2}", true)
+    tex_assign(mut store, TexBinding { name: "cat:64", kind: TEX_CATCODE, value: 12 }, true)
+    let r_ok = tex_cmd_hook_before_add(mut store, mut hooks, mut tr, "cmd/bar/before", true, 25, "")
+    assert r_ok.handled && r_ok.patched
+    assert store.rows[tex_binding(store, "bar")].body == "\\UseHookWithArguments{cmd/bar/before}{2}{#1}{#2}\\@x{#1}{#2}"
+}
+
+test "manual declaration and disabled hooks suppress auto-patching" {
+    let store = TexStore {}
+    let hooks = TexHooks { debug: true }
+    let tr = TexTranscript {}
+
+    tex_assign(mut store, TexBinding { name: "note", kind: TEX_MACRO, arity: 1, signature: "#1", body: "NOTE:#1" }, true)
+    tex_hook_declare(mut hooks, "cmd/note/before", false)
+    tex_cmd_hook_mark_declared(mut store, "cmd/note/before")
+    let r1 = tex_cmd_hook_before_add(mut store, mut hooks, mut tr, "cmd/note/before", true, 10, "")
+    assert !r1.handled
+    assert store.rows[tex_binding(store, "note")].body == "NOTE:#1"
+
+    hooks.disabled.push("cmd/note/after")
+    let r2 = tex_cmd_hook_before_add(mut store, mut hooks, mut tr, "cmd/note/after", true, 11, "")
+    assert !r2.handled
+    assert store.rows[tex_binding(store, "note")].body == "NOTE:#1"
+}
+
+test "UseHookWithArguments parsing and parameter escaping match ltcmdhooks-004" {
+    let store = TexStore {}
+    let escaped = tex_cmd_hook_escape_params("[#1]{#2}")
+    assert escaped == "[##1]{##2}"
+    assert tex_cmd_hook_substitute_code(escaped, 2, ["hello", "world"]) == "[##1]{##2}"
+    assert tex_cmd_hook_substitute_code("{#1}{#2}", 2, ["hello", "world"]) == "{hello}{world}"
+
+    let src = "\\UseHookWithArguments{cmd/foo/before}{2}{hello}{world}"
+    let (ok, name, args, next, err) = tex_cmd_hook_parse_use_args(store, src, 21)
+    assert ok && err.is_empty() && next == src.len()
+    assert name == "cmd/foo/before" && args.len() == 2
+    assert args[0] == "hello" && args[1] == "world"
+}

@@ -354,8 +354,9 @@ pub fn pkg_is_builtin(name: str) -> bool {
     if c0 == 'a' { return n == "amsmath" || n == "amssymb" || n == "amsthm" || n == "array" }
     if c0 == 'b' { return n == "booktabs" || n == "babel" || n == "bm" }
     if c0 == 'c' { return n == "color" || n == "caption" || n == "calc" || n == "cite" }
-    if c0 == 'e' { return n == "enumitem" || n == "etoolbox" }
-    if c0 == 'f' { return n == "fancyhdr" || n == "fontenc" || n == "float" || n == "fontspec" }
+    if c0 == 'd' { return n == "doc" }
+    if c0 == 'e' { return n == "enumitem" || n == "etoolbox" || n == "expl3" }
+    if c0 == 'f' { return n == "fancyhdr" || n == "fontenc" || n == "float" || n == "fontspec" || n == "footmisc" }
     if c0 == 'g' { return n == "geometry" || n == "graphicx" || n == "graphics" }
     if c0 == 'h' { return n == "hyperref" }
     if c0 == 'i' { return n == "inputenc" || n == "ifthen" }
@@ -367,7 +368,7 @@ pub fn pkg_is_builtin(name: str) -> bool {
     if c0 == 't' { return n == "tabularx" || n == "textcomp" || n == "tikz" || n == "times" || n == "titlesec" }
     if c0 == 'u' { return n == "url" }
     if c0 == 'v' { return n == "verbatim" }
-    if c0 == 'x' { return n == "xcolor" || n == "xspace" }
+    if c0 == 'x' { return n == "xcolor" || n == "xspace" || n == "xparse" }
     false
 }
 
@@ -641,6 +642,11 @@ pub fn pkg_has_environment(reg: PkgRegistry, name: str) -> bool {
 }
 
 priv fn pkg_register_builtin_features(mut reg: PkgRegistry, name: str, options_raw: str) {
+    if name == "doc" {
+        for cmd in doc_package_commands() { pkg_push_unique(mut reg.commands, cmd) }
+        for env in doc_package_envs() { pkg_push_unique(mut reg.known_envs, env) }
+        return
+    }
     if name == "geometry" {
         pkg_push_unique(mut reg.commands, "geometry")
         pkg_push_unique(mut reg.commands, "newgeometry")
@@ -806,6 +812,13 @@ priv fn pkg_register_builtin_features(mut reg: PkgRegistry, name: str, options_r
         for feature in ["setmainfont", "setsansfont", "setmonofont", "defaultfontfeatures",
                 "fontspec", "addfontfeature", "addfontfeatures", "newfontfamily", "renewfontfamily", "providefontfamily",
                 "newfontface", "renewfontface", "providefontface"] {
+            pkg_push_unique(mut reg.commands, feature)
+        }
+    } else if name == "footmisc" {
+        for feature in ["footnotemargin", "hangfootparskip", "hangfootparindent",
+                "multfootsep", "multiplefootnotemarker", "footref", "setfnsymbol",
+                "DefineFNsymbols", "DefineFNsymbolsTM", "MakePerPage",
+                "mpfootnotemark", "footnotelayout"] {
             pkg_push_unique(mut reg.commands, feature)
         }
     } else if name == "tikz" || name == "pgfplots" {
@@ -1319,6 +1332,18 @@ priv fn pkg_load_core(
     }
 
     if !has_inline_source && pkg_is_builtin(name) {
+        if name == "footmisc" {
+            let (_, fm_err) = footmisc_init_state(eff_opts)
+            if !fm_err.is_empty() {
+                fail pkg_make_error(
+                    PKG_ERR_SYNTAX,
+                    name,
+                    call_line,
+                    call_col,
+                    fm_err,
+                )
+            }
+        }
         pkg_register_builtin_features(mut reg, name, eff_opts)
         reg.packages.push(PkgEntry {
             name: name.clone(),
@@ -1370,6 +1395,10 @@ priv fn pkg_load_core(
             } else if cmd == "RequirePackage" || cmd == "usepackage" {
                 let req_opt = pkg_read_optional_bracket(mut cur, sty_source, name)?
                 let req_names_raw = pkg_read_braced_group(mut cur, sty_source, name)?
+                // The preliminary definition scan of the document does not
+                // have the live filename macros. The CLI's ordered package
+                // pass expands and validates these names before opening them.
+                if has_inline_source && name == "main" && req_names_raw.contains("\\") { continue }
                 let req_names = pkg_split_names(req_names_raw)
                 let ri: u64 = 0
                 while ri < req_names.len() {
@@ -1379,6 +1408,7 @@ priv fn pkg_load_core(
             } else if cmd == "PassOptionsToPackage" {
                 let pass_opts = pkg_read_braced_group(mut cur, sty_source, name)?
                 let pass_target = pkg_read_braced_group(mut cur, sty_source, name)?
+                if has_inline_source && name == "main" && pass_target.contains("\\") { continue }
                 pkg_pass_options(mut reg, pass_target, pass_opts)
             } else if cmd == "newif" {
                 pkg_skip_ws_and_comments(mut cur, sty_source)
@@ -1891,4 +1921,69 @@ test "fast conditional scan preserves escaped symbols, comments and unselected b
     let comments = "% \\ifvisible false \\fi\n\\ifvisible OK% \\fi\n There\\else Outside\\fi"
     assert pkg_eval_conditionals(reg, comments) == "% \\ifvisible false \\fi\nOK% \\fi\n There"
     assert pkg_eval_conditionals(reg, "题\\é\\ifvisible 中\\else 乙\\fi\\") == "题\\é中\\"
+}
+
+test "pkg loads footmisc builtin and rejects invalid or unsupported options" {
+    provide { std.sys.MemFs } {
+        let reg = pkg_registry_new()
+        let ok = try {
+            pkg_load(mut reg, "footmisc", "symbol*,perpage,multiple,hang,norule,ragged,stable,marginal,flushmargin", 1, 1)?
+            true
+        } catch {
+            PkgError { .. } => false,
+        }
+        assert ok
+        assert pkg_is_loaded(reg, "footmisc")
+        assert pkg_has_command(reg, "footref")
+        assert pkg_has_command(reg, "footnotemargin")
+        assert pkg_has_command(reg, "setfnsymbol")
+        assert pkg_has_command(reg, "DefineFNsymbols")
+        assert pkg_has_command(reg, "DefineFNsymbolsTM")
+        assert pkg_has_command(reg, "MakePerPage")
+        assert pkg_has_command(reg, "multfootsep")
+        assert pkg_has_command(reg, "hangfootparskip")
+        assert pkg_has_command(reg, "hangfootparindent")
+
+        let clash_kind = try {
+            pkg_load(mut reg, "footmisc", "symbol", 2, 1)?
+            0
+        } catch {
+            PkgError { kind, .. } => kind,
+        }
+        assert clash_kind == PKG_ERR_OPTION_CLASH
+
+        let bad_cases: Vec<str> = [
+            "hanging", "paragraph", "symbol=wiley", "para", "side",
+            "para,side", "bottom", "bottomfloats", "abovefloats",
+            "belowfloats", "splitrule", "moveskip",
+        ]
+        let bi: u64 = 0
+        while bi < bad_cases.len() {
+            let r = pkg_registry_new()
+            let err_msg = try {
+                pkg_load(mut r, "footmisc", bad_cases[bi], 3, 1)?
+                ""
+            } catch {
+                PkgError { kind, package_name, message, .. } => {
+                    assert kind == PKG_ERR_SYNTAX
+                    assert package_name == "footmisc"
+                    message
+                },
+            }
+            assert !err_msg.is_empty()
+            assert !pkg_is_loaded(r, "footmisc")
+            bi += 1
+        }
+
+        let rp = pkg_registry_new()
+        pkg_pass_options(mut rp, "footmisc", "para")
+        let pass_err = try {
+            pkg_load(mut rp, "footmisc", "", 4, 1)?
+            ""
+        } catch {
+            PkgError { message, .. } => message,
+        }
+        assert pass_err.contains("not supported by BloodTex")
+        assert !pkg_is_loaded(rp, "footmisc")
+    }
 }

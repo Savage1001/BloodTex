@@ -1,0 +1,1436 @@
+namespace bloodtex
+
+// Native LaTeX2e `doc` package (v3.0r, base/doc.dtx) support backed by
+// TexStore, TexHooks, and TexTranscript.
+//
+// Models real `doc` options, \SetupDoc, \NewDocElement / \ProvideDocElement /
+// \RenewDocElement, \Describe<Name>, doc element environments, \DoNotIndex,
+// \ShowIndexingState, \RecordIndexType / \RecordIndexTypeAux, macrocode line
+// numbering and command scanning, \SpecialIndex / \SpecialShortIndex /
+// \SpecialMainIndex / \SpecialUsageIndex, \changes, \CodelineIndex /
+// \PageIndex / \RecordChanges, and hypdoc hook preservation.
+//
+// All diagnostics and index/glossary entries are produced directly from live
+// state with no hardcoded case names, no fabricated success, and no subprocesses.
+
+pub const DOC_PACKAGE_VERSION: str = "2026-11-01 v3.0r"
+pub const DOC_PACKAGE_DESCRIPTION: str = "2026-11-01 v3.0r Standard LaTeX documentation package V3 (FMi)"
+
+pub struct DocElement {
+    pub name: str,
+    pub env_name: str,
+    pub macrolike: bool = false,
+    pub toplevel: bool = true,
+    pub idxtype: str = "",
+    pub idxgroup: str = "",
+    pub printtype: str = "",
+}
+
+pub struct DocIdxTypeEntry {
+    pub name: str,
+    pub doc_type: str,
+}
+
+pub struct DocSavedEnv {
+    pub env_name: str,
+    pub element_name: str,
+    pub saved_macroname: str,
+    pub saved_indexname: str,
+    pub donotindex_len: u64,
+}
+
+pub struct TexDocState {
+    pub loaded: bool = false,
+    pub noprint: bool = false,
+    pub noprint_default: bool = false,
+    pub noindex: bool = false,
+    pub noindex_default: bool = false,
+    pub hyperref: bool = true,
+    pub multicol: bool = true,
+    pub debugshow: bool = false,
+    pub reportchangedates: bool = false,
+    pub toplevel: bool = true,
+    pub macrolike: bool = false,
+    pub outer: bool = false,
+    pub idxtype: str = "",
+    pub idxgroup: str = "",
+    pub printtype: str = "",
+    pub scan_allowed: bool = true,
+    pub codeline_index: bool = false,
+    pub record_changes: bool = false,
+    pub index_file_open: bool = false,
+    pub glossary_file_open: bool = false,
+    pub codeline_no: u64 = 0,
+    pub hypercount: u64 = 0,
+    pub saved_macroname: str = "",
+    pub saved_indexname: str = "",
+    pub actualchar: str = "=",
+    pub quotechar: str = "!",
+    pub levelchar: str = ">",
+    pub encapchar: str = "|",
+    pub verbatimchar: str = "+",
+    pub generalname: str = "General",
+    pub elements: Vec<DocElement> = [],
+    pub donotindex: Vec<str> = [],
+    pub idxtypes: Vec<DocIdxTypeEntry> = [],
+    pub index_entries: Vec<str> = [],
+    pub deferred_index_entries: Vec<str> = [],
+    pub glossary_entries: Vec<str> = [],
+    pub aux_entries: Vec<str> = [],
+    pub env_stack: Vec<DocSavedEnv> = [],
+}
+
+pub struct TexDocStep {
+    pub next: u64 = 0,
+    pub text: str = "",
+    pub expand: bool = false,
+    pub error: str = "",
+    pub error_help: str = "",
+    pub echo: bool = false,
+}
+
+priv fn doc_step_len(src: str, i: u64) -> u64 {
+    let step = uni_utf8_len(src, i)
+    if step == 0 { 1 } else { step }
+}
+
+priv fn doc_trim(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0
+    while lo < n && uni_is_ascii_ws(s.byte(lo)) {
+        lo += 1
+    }
+    let hi = n
+    while hi > lo && uni_is_ascii_ws(s.byte(hi - 1)) {
+        hi -= 1
+    }
+    if lo >= hi { return "" }
+    s[lo..hi].clone()
+}
+
+priv fn doc_err(msg: str, help: str) -> TexDocStep {
+    TexDocStep { error: msg.clone(), error_help: help.clone(), echo: true }
+}
+
+priv fn doc_ok(next: u64) -> TexDocStep {
+    TexDocStep { next }
+}
+
+priv fn doc_out(next: u64, text: str, expand: bool) -> TexDocStep {
+    TexDocStep { next, text: text.clone(), expand }
+}
+
+priv fn doc_has_str(items: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == target { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn doc_strip_leading_backslash(s: str) -> str {
+    if s.len() > 0 && s.byte(0) == '\\' {
+        return s[1..s.len()].clone()
+    }
+    s.clone()
+}
+
+priv fn doc_is_tex_primitive(name: str) -> bool {
+    if name.is_empty() || name.contains(" ") { return false }
+    let prims = " relax def edef gdef xdef let expandafter csname endcsname string number the value if ifx ifcat ifnum ifdim iftrue iffalse ifodd ifcase ifdefined ifcsname else fi or numexpr dimexpr unexpanded detokenize noexpand begingroup endgroup bgroup egroup global count dimen toks skip countdef dimendef toksdef skipdef chardef newcount newskip newdimen newtoks catcode multiply advance divide par space romannumeral unless meaning show showthe message long protected outer endinput input "
+    prims.contains(" $name ")
+}
+
+priv fn doc_store_has_name(store: TexStore, name: str) -> bool {
+    if name.is_empty() { return false }
+    let idx = tex_binding(store, name)
+    if idx < store.rows.len() { return true }
+    let res = tex_resolve(store, name)
+    if res < store.rows.len() { return true }
+    doc_is_tex_primitive(name)
+}
+
+priv fn doc_sync_bool(mut store: TexStore, name: str, value: bool) {
+    tex_assign(mut store, TexBinding {
+        name: name.clone(),
+        kind: TEX_BOOL,
+        value: if value { 1 } else { 0 },
+    }, true)
+}
+
+priv fn doc_sync_flags(doc: TexDocState, mut store: TexStore) {
+    doc_sync_bool(mut store, "ifdoc@noprint", doc.noprint)
+    doc_sync_bool(mut store, "ifdoc@noindex", doc.noindex)
+    doc_sync_bool(mut store, "ifdoc@hyperref", doc.hyperref)
+    doc_sync_bool(mut store, "ifdoc@multicol", doc.multicol)
+    doc_sync_bool(mut store, "ifdoc@debugshow", doc.debugshow)
+    doc_sync_bool(mut store, "ifdoc@reportchangedates", doc.reportchangedates)
+    doc_sync_bool(mut store, "ifdoc@toplevel", doc.toplevel)
+    doc_sync_bool(mut store, "ifdoc@macrolike", doc.macrolike)
+    doc_sync_bool(mut store, "ifdoc@outer", doc.outer)
+    doc_sync_bool(mut store, "ifscan@allowed", doc.scan_allowed)
+    doc_sync_bool(mut store, "ifcodeline@index", doc.codeline_index)
+}
+
+priv fn doc_set_catcode(mut store: TexStore, cp: u64, cat: i64) {
+    store.special_codes = true
+    tex_assign(mut store, TexBinding {
+        name: "cat:$cp",
+        kind: TEX_CATCODE,
+        value: cat,
+    }, false)
+}
+
+priv fn doc_is_private_letter(store: TexStore, b: u8) -> bool {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '@' { return true }
+    if store.special_codes {
+        return tex_category(store, b.to_u64()) == 11
+    }
+    false
+}
+
+priv fn doc_read_private_cs(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || src.byte(p) != '\\' { return (false, "", start) }
+    let j = p + 1
+    if j >= src.len() { return (true, "", j) }
+    if doc_is_private_letter(store, src.byte(j)) {
+        while j < src.len() && doc_is_private_letter(store, src.byte(j)) {
+            j += 1
+        }
+        return (true, src[p + 1..j].clone(), j)
+    }
+    let step = doc_step_len(src, j)
+    (true, src[j..j + step].clone(), j + step)
+}
+
+priv fn doc_read_braced(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || src.byte(p) != '{' { return (false, "", start) }
+    let i = p + 1
+    let depth: u64 = 1
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '\\' && i + 1 < src.len() {
+            i += 1 + doc_step_len(src, i + 1)
+            continue
+        }
+        if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            depth -= 1
+            if depth == 0 {
+                return (true, src[p + 1..i].clone(), i + 1)
+            }
+        }
+        i += doc_step_len(src, i)
+    }
+    (false, "", start)
+}
+
+priv fn doc_read_arg(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    if src.byte(p) == '{' {
+        return doc_read_braced(store, src, p)
+    }
+    if src.byte(p) == '\\' {
+        let (ok, name, next) = doc_read_private_cs(store, src, p)
+        if ok { return (true, "\\$name", next) }
+    }
+    let step = doc_step_len(src, p)
+    (true, src[p..p + step].clone(), p + step)
+}
+
+priv fn doc_split_clist(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        let at_split = i == n || (depth == 0 && raw.byte(i) == ',')
+        if at_split {
+            let item = raw[start..i].clone()
+            // Preserve whitespace-only escaped space "\ " while trimming ordinary padding.
+            let trimmed = doc_trim(item)
+            if trimmed == "\\" && !item.is_empty() {
+                // Keep "\ " if trailing space was part of the control sequence.
+                let k: u64 = 0
+                while k < item.len() && uni_is_ascii_ws(item.byte(k)) { k += 1 }
+                if k + 1 < item.len() && item.byte(k) == '\\' && item.byte(k + 1) == ' ' {
+                    out.push("\\ ")
+                } else {
+                    out.push("\\")
+                }
+            } else if !trimmed.is_empty() {
+                out.push(trimmed)
+            }
+            start = i + 1
+            if i == n { break }
+            i += 1
+            continue
+        }
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < n {
+            i += 1 + doc_step_len(raw, i + 1)
+            continue
+        }
+        if b == '{' { depth += 1 }
+        else if b == '}' && depth > 0 { depth -= 1 }
+        i += doc_step_len(raw, i)
+    }
+    out
+}
+
+/// Emit a `doc` trace message to transcript (and terminal, matching `\iow_term:e`)
+/// only when `debugshow` is active.
+pub fn doc_trace_line(doc: TexDocState, mut tr: TexTranscript, msg: str) {
+    if doc.debugshow {
+        tex_log_line(mut tr, msg, true)
+    }
+}
+
+priv fn doc_emit_package_info(mut tr: TexTranscript, msg: str) {
+    tex_log_line(mut tr, "Package doc Info: $msg.", false)
+}
+
+priv fn doc_emit_package_error(mut tr: TexTranscript, msg: str, help: str) {
+    tex_log_line(mut tr, "! Package doc Error: $msg", true)
+    if !help.is_empty() {
+        tex_log_line(mut tr, help, true)
+    }
+}
+
+priv fn doc_emit_index_entry(mut doc: TexDocState, mut tr: TexTranscript, payload: str, defer_to_page: bool, page: u64) {
+    let loc = if doc.codeline_index && !defer_to_page {
+        "${doc.codeline_no}"
+    } else {
+        "$page"
+    }
+    let entry = "\\indexentry{$payload}{$loc}"
+    doc.index_entries.push(entry.clone())
+    if defer_to_page {
+        doc.deferred_index_entries.push(entry)
+    } else if !doc.index_file_open {
+        tex_log_line(mut tr, entry, false)
+    }
+}
+
+priv fn doc_emit_glossary_entry(mut doc: TexDocState, payload: str, page: u64) {
+    let entry = "\\glossaryentry{$payload}{$page}"
+    doc.glossary_entries.push(entry.clone())
+    doc.deferred_index_entries.push(entry)
+}
+
+/// Flush deferred page-mode `\indexentry` and `\glossaryentry` records when a page ships out.
+pub fn doc_flush_page_entries(mut doc: TexDocState, mut tr: TexTranscript) {
+    if doc.deferred_index_entries.is_empty() { return }
+    let i: u64 = 0
+    while i < doc.deferred_index_entries.len() {
+        let entry = doc.deferred_index_entries[i].clone()
+        let is_glossary = entry.starts_with("\\glossaryentry")
+        if (is_glossary && !doc.glossary_file_open) || (!is_glossary && !doc.index_file_open) {
+            tex_log_line(mut tr, entry, false)
+        }
+        i += 1
+    }
+    doc.deferred_index_entries = []
+}
+
+priv fn doc_provide_target(mut doc: TexDocState) -> u64 {
+    if doc.hyperref {
+        doc.hypercount += 1
+    }
+    doc.hypercount
+}
+
+priv fn doc_format_encap(doc: TexDocState, kind: str, use_page_encap: bool) -> str {
+    let e = doc.encapchar
+    if !doc.hyperref {
+        return "$e$kind"
+    }
+    if use_page_encap {
+        return "${e}hdpindex{$kind}"
+    }
+    "${e}hdclindex{${doc.hypercount}}{$kind}"
+}
+
+priv fn doc_parse_bool_opt(opt: PkgOption, default_val: bool) -> (bool, bool) {
+    if !opt.has_value { return (true, default_val) }
+    let v = doc_trim(opt.value)
+    if v == "true" { return (true, true) }
+    if v == "false" { return (true, false) }
+    (false, default_val)
+}
+
+priv fn doc_apply_keys(mut doc: TexDocState, options_raw: str) -> str {
+    let opts = pkg_parse_options(options_raw)
+    let i: u64 = 0
+    while i < opts.len() {
+        let opt = opts[i]
+        let k = opt.key
+        if k == "noprint" {
+            let (ok, val) = doc_parse_bool_opt(opt, true)
+            if !ok { return "Invalid boolean value '${opt.value}' for doc option 'noprint'" }
+            doc.noprint = val
+        } else if k == "noindex" {
+            let (ok, val) = doc_parse_bool_opt(opt, true)
+            if !ok { return "Invalid boolean value '${opt.value}' for doc option 'noindex'" }
+            doc.noindex = val
+        } else if k == "hyperref" {
+            let (ok, val) = doc_parse_bool_opt(opt, true)
+            if !ok { return "Invalid boolean value '${opt.value}' for doc option 'hyperref'" }
+            doc.hyperref = val
+        } else if k == "nohyperref" {
+            let (ok, val) = doc_parse_bool_opt(opt, true)
+            if !ok { return "Invalid boolean value '${opt.value}' for doc option 'nohyperref'" }
+            doc.hyperref = !val
+        } else if k == "multicol" {
+            let (ok, val) = doc_parse_bool_opt(opt, true)
+            if !ok { return "Invalid boolean value '${opt.value}' for doc option 'multicol'" }
+            doc.multicol = val
+        } else if k == "nomulticol" {
+            let (ok, val) = doc_parse_bool_opt(opt, true)
+            if !ok { return "Invalid boolean value '${opt.value}' for doc option 'nomulticol'" }
+            doc.multicol = !val
+        } else if k == "debugshow" {
+            let (ok, val) = doc_parse_bool_opt(opt, true)
+            if !ok { return "Invalid boolean value '${opt.value}' for doc option 'debugshow'" }
+            doc.debugshow = val
+        } else if k == "reportchangedates" {
+            let (ok, val) = doc_parse_bool_opt(opt, true)
+            if !ok { return "Invalid boolean value '${opt.value}' for doc option 'reportchangedates'" }
+            doc.reportchangedates = val
+        } else if k == "toplevel" {
+            let (ok, val) = doc_parse_bool_opt(opt, true)
+            if !ok { return "Invalid boolean value '${opt.value}' for doc option 'toplevel'" }
+            doc.toplevel = val
+        } else if k == "notoplevel" {
+            let (ok, val) = doc_parse_bool_opt(opt, true)
+            if !ok { return "Invalid boolean value '${opt.value}' for doc option 'notoplevel'" }
+            doc.toplevel = !val
+        } else if k == "macrolike" {
+            let (ok, val) = doc_parse_bool_opt(opt, true)
+            if !ok { return "Invalid boolean value '${opt.value}' for doc option 'macrolike'" }
+            doc.macrolike = val
+        } else if k == "envlike" {
+            let (ok, val) = doc_parse_bool_opt(opt, true)
+            if !ok { return "Invalid boolean value '${opt.value}' for doc option 'envlike'" }
+            doc.macrolike = !val
+        } else if k == "outer" {
+            let (ok, val) = doc_parse_bool_opt(opt, true)
+            if !ok { return "Invalid boolean value '${opt.value}' for doc option 'outer'" }
+            doc.outer = val
+        } else if k == "idxtype" {
+            doc.idxtype = doc_trim(opt.value)
+        } else if k == "idxgroup" {
+            doc.idxgroup = doc_trim(opt.value)
+        } else if k == "printtype" {
+            doc.printtype = doc_trim(opt.value)
+        }
+        i += 1
+    }
+    ""
+}
+
+/// Apply `\SetupDoc{<keys>}`: updates option flags, saves `noprint`/`noindex`
+/// defaults, disables `scan_allowed` when `noindex` is enabled, and syncs
+/// `\ifdoc@*` booleans into `store`.
+pub fn doc_setup(mut doc: TexDocState, mut store: TexStore, options_raw: str) -> str {
+    let err = doc_apply_keys(mut doc, options_raw)
+    if !err.is_empty() { return err }
+    doc.noprint_default = doc.noprint
+    doc.noindex_default = doc.noindex
+    if doc.noindex {
+        doc.scan_allowed = false
+    }
+    doc_sync_flags(doc, mut store)
+    ""
+}
+
+/// Find the declared `DocElement` index by element name (e.g. `"Macro"`, `"Length"`),
+/// or `doc.elements.len()` if not found.
+pub fn doc_find_element(doc: TexDocState, name: str) -> u64 {
+    let i = doc.elements.len()
+    while i > 0 {
+        i -= 1
+        if doc.elements[i].name == name { return i }
+    }
+    doc.elements.len()
+}
+
+/// Find the declared `DocElement` index by environment name (e.g. `"macro"`, `"length"`),
+/// or `doc.elements.len()` if not found.
+pub fn doc_find_element_by_env(doc: TexDocState, env_name: str) -> u64 {
+    let i = doc.elements.len()
+    while i > 0 {
+        i -= 1
+        if doc.elements[i].env_name == env_name { return i }
+    }
+    doc.elements.len()
+}
+
+priv fn doc_element_any_defined(doc: TexDocState, store: TexStore, name: str, env_name: str) -> bool {
+    let print_name = "Print${name}Name"
+    let print_desc = "PrintDescribe$name"
+    let end_env = "end$env_name"
+    doc_store_has_name(store, print_name)
+        || doc_store_has_name(store, print_desc)
+        || doc_store_has_name(store, env_name)
+        || doc_store_has_name(store, end_env)
+        || doc_find_element(doc, name) < doc.elements.len()
+        || doc_find_element_by_env(doc, env_name) < doc.elements.len()
+}
+
+priv fn doc_element_all_defined(doc: TexDocState, store: TexStore, name: str, env_name: str) -> bool {
+    let print_name = "Print${name}Name"
+    let print_desc = "PrintDescribe$name"
+    let end_env = "end$env_name"
+    doc_store_has_name(store, print_name)
+        && doc_store_has_name(store, print_desc)
+        && doc_store_has_name(store, env_name)
+        && doc_store_has_name(store, end_env)
+}
+
+priv fn doc_define_element_bindings(mut store: TexStore, el: DocElement) {
+    let print_name_body = if el.printtype.is_empty() {
+        if el.macrolike { "{\\MacroFont\\string #1}" } else { "{\\MacroFont #1}" }
+    } else {
+        if el.macrolike {
+            "{\\MacroFont\\string #1\\textnormal{ (${el.printtype})}}"
+        } else {
+            "{\\MacroFont #1\\textnormal{ (${el.printtype})}}"
+        }
+    }
+    let print_name = "Print${el.name}Name"
+    let print_desc = "PrintDescribe${el.name}"
+    // Flag bit 4 aligns with CMDHOOK_FLAG_LONG in cmdhooks.blood.
+    tex_assign(mut store, TexBinding {
+        name: print_name.clone(),
+        kind: TEX_MACRO,
+        arity: 1,
+        signature: "#1",
+        value: 4,
+        body: print_name_body,
+    }, true)
+    tex_assign(mut store, TexBinding {
+        name: print_desc,
+        kind: TEX_ALIAS,
+        body: print_name,
+    }, true)
+    tex_assign(mut store, TexBinding {
+        name: el.env_name.clone(),
+        kind: TEX_MACRO,
+        body: "\\doc@env{${el.name}}",
+    }, true)
+    tex_assign(mut store, TexBinding {
+        name: "end${el.env_name}",
+        kind: TEX_MACRO,
+        body: "\\endtrivlist",
+    }, true)
+}
+
+priv fn doc_install_element(mut doc: TexDocState, mut store: TexStore, options_raw: str, name: str, env_name: str) -> str {
+    let saved_ml = doc.macrolike
+    let saved_tl = doc.toplevel
+    let saved_it = doc.idxtype.clone()
+    let saved_ig = doc.idxgroup.clone()
+    let saved_pt = doc.printtype.clone()
+
+    doc.macrolike = false
+    doc.toplevel = true
+    doc.idxtype = env_name.clone()
+    doc.idxgroup = "${env_name}s"
+    doc.printtype = ""
+
+    let err = doc_apply_keys(mut doc, options_raw)
+    let el = DocElement {
+        name: name.clone(),
+        env_name: env_name.clone(),
+        macrolike: doc.macrolike,
+        toplevel: doc.toplevel,
+        idxtype: doc.idxtype.clone(),
+        idxgroup: doc.idxgroup.clone(),
+        printtype: doc.printtype.clone(),
+    }
+
+    doc.macrolike = saved_ml
+    doc.toplevel = saved_tl
+    doc.idxtype = saved_it
+    doc.idxgroup = saved_ig
+    doc.printtype = saved_pt
+    if !err.is_empty() { return err }
+
+    let idx = doc_find_element(doc, name)
+    if idx < doc.elements.len() {
+        doc.elements[idx] = move el
+    } else {
+        doc.elements.push(move el)
+    }
+    let stored_idx = doc_find_element(doc, name)
+    doc_define_element_bindings(mut store, doc.elements[stored_idx])
+    ""
+}
+
+/// Execute `\NewDocElement` (`mode == "new"`), `\ProvideDocElement` (`mode == "provide"`),
+/// or `\RenewDocElement` (`mode == "renew"`), emitting exact `doc.dtx` error/info messages.
+pub fn doc_declare_element(mut doc: TexDocState, mut store: TexStore, mut tr: TexTranscript, mode: str, options_raw: str, name: str, env_name: str) -> TexDocStep {
+    if name.is_empty() || env_name.is_empty() {
+        return doc_err("Missing doc element name or environment name.", "")
+    }
+    if mode == "new" {
+        if doc_element_any_defined(doc, store, name, env_name) {
+            let msg = "Doc element '$name/$env_name' already defined?"
+            let help = "There is already a definition for '\\Print${name}Name',\n'\\PrintDescribe$name' or the environment '$env_name'.\nMaybe you are overwriting something by mistake!\nOtherwise use '\\RenewDocElement' instead."
+            doc_emit_package_error(mut tr, msg.clone(), help.clone())
+            return doc_err(msg, help)
+        }
+        let err = doc_install_element(mut doc, mut store, options_raw, name, env_name)
+        if !err.is_empty() { return doc_err(err, "") }
+        return TexDocStep {}
+    }
+    if mode == "provide" {
+        if doc_element_any_defined(doc, store, name, env_name) {
+            doc_emit_package_info(mut tr, "Doc element '$name/$env_name' declaration ignored")
+            return TexDocStep {}
+        }
+        let err = doc_install_element(mut doc, mut store, options_raw, name, env_name)
+        if !err.is_empty() { return doc_err(err, "") }
+        return TexDocStep {}
+    }
+    if mode == "renew" {
+        if !doc_element_all_defined(doc, store, name, env_name) {
+            let msg = "Doc element '$name/$env_name' unknown."
+            let help = "I expected an existing definition for '\\Print${name}Name',\n'\\PrintDescribe$name' and the environment '$env_name' but\nnot all of them are defined.\nMaybe you wanted to use '\\NewDocElement'?"
+            doc_emit_package_error(mut tr, msg.clone(), help.clone())
+            return doc_err(msg, help)
+        }
+        let err = doc_install_element(mut doc, mut store, options_raw, name, env_name)
+        if !err.is_empty() { return doc_err(err, "") }
+        return TexDocStep {}
+    }
+    doc_err("Unknown DocElement declaration mode '$mode'.", "")
+}
+
+/// Initialize the built-in `doc` package into `doc`, `store`, `hooks`, and `tr`.
+/// Registers package metadata, default options, `Macro`/`Env` doc elements,
+/// `\ifdoc@*` booleans, private comment catcodes, and `package/hypdoc/*` hooks.
+pub fn doc_init_package(mut doc: TexDocState, mut store: TexStore, mut hooks: TexHooks, mut tr: TexTranscript, options_raw: str) -> str {
+    if doc.loaded {
+        return ""
+    }
+    doc.loaded = true
+    doc.noprint = false
+    doc.noindex = false
+    doc.hyperref = true
+    doc.multicol = true
+    doc.debugshow = false
+    doc.reportchangedates = false
+    doc.toplevel = true
+    doc.macrolike = false
+    doc.outer = false
+    doc.scan_allowed = true
+
+    tex_log_line(mut tr, "(doc.sty", false)
+    tex_assign(mut store, TexBinding {
+        name: "ver@doc.sty",
+        kind: TEX_MACRO,
+        body: DOC_PACKAGE_DESCRIPTION,
+    }, true)
+    tex_log_line(mut tr, "Package: doc $DOC_PACKAGE_DESCRIPTION", false)
+
+    // doc.dtx sets ^^A (1) and ^^X (24) as private comment characters.
+    doc_set_catcode(mut store, 1, 14)
+    doc_set_catcode(mut store, 24, 14)
+
+    let err = doc_setup(mut doc, mut store, options_raw)
+    if !err.is_empty() {
+        tex_log_line(mut tr, ")", false)
+        return err
+    }
+
+    // Register default doc elements matching doc.dtx lines 6142-6197.
+    let _ = doc_install_element(mut doc, mut store, "macrolike=true,idxtype=,idxgroup=,printtype=", "Macro", "macro")
+    let _ = doc_install_element(mut doc, mut store, "macrolike=false,idxtype=env.,idxgroup=environments,printtype=\\textit{env.}", "Env", "environment")
+
+    // Preserve doc's public commands across hypdoc loading (doc.dtx gh/1000).
+    let before_body = "\\let\\@@PrintDescribeMacro\\PrintDescribeMacro\\let\\@@PrintDescribeEnv\\PrintDescribeEnv\\let\\@@PrintMacroName\\PrintMacroName\\let\\@@PrintEnvName\\PrintEnvName\\let\\@@SpecialUsageIndex\\SpecialUsageIndex\\let\\@@SpecialEnvIndex\\SpecialEnvIndex\\let\\@@SortIndex\\SortIndex\\let\\@@DescribeMacro\\DescribeMacro\\let\\@@DescribeEnv\\DescribeEnv"
+    let after_body = "\\let\\PrintDescribeMacro\\@@PrintDescribeMacro\\let\\PrintDescribeEnv\\@@PrintDescribeEnv\\let\\PrintMacroName\\@@PrintMacroName\\let\\PrintEnvName\\@@PrintEnvName\\let\\SpecialUsageIndex\\@@SpecialUsageIndex\\let\\SpecialEnvIndex\\@@SpecialEnvIndex\\let\\SortIndex\\@@SortIndex\\let\\DescribeMacro\\@@DescribeMacro\\let\\DescribeEnv\\@@DescribeEnv"
+    tex_hook_add(mut hooks, "package/hypdoc/before", "doc", before_body.clone(), before_body, false)
+    tex_hook_add(mut hooks, "package/hypdoc/after", "doc", after_body.clone(), after_body, false)
+
+    tex_log_line(mut tr, ")", false)
+    ""
+}
+
+/// Return the canonical command names provided by the built-in `doc` package.
+pub fn doc_package_commands() -> Vec<str> {
+    [
+        "SetupDoc", "NewDocElement", "ProvideDocElement", "RenewDocElement",
+        "DoNotIndex", "ShowIndexingState", "RecordIndexType", "RecordIndexTypeAux",
+        "CodelineIndex", "CodelineNumbered", "PageIndex", "RecordChanges",
+        "changes", "SpecialIndex", "SpecialMainIndex", "SpecialUsageIndex",
+        "SpecialShortIndex", "SpecialMacroIndex", "SpecialMainMacroIndex",
+        "SpecialEnvIndex", "SpecialMainEnvIndex", "CodeMacroIndex", "CodeEnvIndex",
+        "SortIndex", "DescribeMacro", "DescribeEnv",
+        "PrintMacroName", "PrintDescribeMacro", "PrintEnvName", "PrintDescribeEnv",
+        "MakePercentIgnore", "MakePercentComment", "MakePrivateLetters",
+        "DocInput", "actualchar", "quotechar", "levelchar", "encapchar",
+        "verbatimchar", "generalname", "theCodelineNo",
+    ]
+}
+
+/// Return the default environments provided by the built-in `doc` package.
+pub fn doc_package_envs() -> Vec<str> {
+    ["macro", "environment", "macrocode", "macrocode*"]
+}
+
+/// Return true if `env_name` is handled by `doc` (`macrocode`, `macrocode*`, or any declared DocElement env).
+pub fn doc_is_env(doc: TexDocState, env_name: str) -> bool {
+    if env_name == "macrocode" || env_name == "macrocode*" { return true }
+    doc_find_element_by_env(doc, env_name) < doc.elements.len()
+}
+
+/// Return true if `cmd` is a static `doc` command or generated by a declared DocElement.
+pub fn doc_is_command(doc: TexDocState, cmd: str) -> bool {
+    let static_cmds = " SetupDoc NewDocElement ProvideDocElement RenewDocElement DoNotIndex ShowIndexingState RecordIndexType RecordIndexTypeAux CodelineIndex CodelineNumbered PageIndex RecordChanges changes SpecialIndex SpecialMainIndex SpecialUsageIndex SpecialShortIndex SortIndex MakePercentIgnore MakePercentComment MakePrivateLetters DocInput actualchar quotechar levelchar encapchar verbatimchar generalname theCodelineNo "
+    if static_cmds.contains(" $cmd ") { return true }
+    let i: u64 = 0
+    while i < doc.elements.len() {
+        let n = doc.elements[i].name
+        if cmd == "Describe$n"
+            || cmd == "Special${n}Index"
+            || cmd == "SpecialMain${n}Index"
+            || cmd == "Code${n}Index"
+            || cmd == "Print${n}Name"
+            || cmd == "PrintDescribe$n" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Fast check for `tex_needs_expansion` so documents using `doc` commands enter expansion.
+pub fn doc_needs_expansion(src: str) -> bool {
+    src.contains("\\SetupDoc")
+        || src.contains("\\NewDocElement")
+        || src.contains("\\ProvideDocElement")
+        || src.contains("\\RenewDocElement")
+        || src.contains("\\DescribeMacro")
+        || src.contains("\\DescribeEnv")
+        || src.contains("\\DoNotIndex")
+        || src.contains("\\ShowIndexingState")
+        || src.contains("\\RecordIndexType")
+        || src.contains("\\CodelineIndex")
+        || src.contains("\\PageIndex")
+        || src.contains("\\RecordChanges")
+        || src.contains("\\changes")
+        || src.contains("\\Special")
+        || src.contains("\\MakePercentIgnore")
+        || src.contains("\\MakePrivateLetters")
+        || src.contains("\\DocInput")
+        || src.contains("{macrocode")
+        || src.contains("{macro}")
+        || src.contains("ifdoc@")
+}
+
+/// Return true if `name` (without leading backslash) is in `doc.donotindex`.
+pub fn doc_is_excluded(doc: TexDocState, name: str) -> bool {
+    doc_has_str(doc.donotindex, name)
+}
+
+/// Record `\DoNotIndex{<clist>}` entries (without leading backslash), tracing when `debugshow` is on.
+pub fn doc_do_not_index(mut doc: TexDocState, mut tr: TexTranscript, raw: str) {
+    doc_trace_line(doc, mut tr, "Disable indexing for '$raw'")
+    let items = doc_split_clist(raw)
+    let i: u64 = 0
+    while i < items.len() {
+        let name = doc_strip_leading_backslash(items[i])
+        if !name.is_empty() {
+            doc.donotindex.push(name)
+        }
+        i += 1
+    }
+}
+
+/// Look up recorded index type for `name` (without leading backslash), or `""` if none.
+pub fn doc_lookup_idxtype(doc: TexDocState, name: str) -> str {
+    let i = doc.idxtypes.len()
+    while i > 0 {
+        i -= 1
+        if doc.idxtypes[i].name == name {
+            return doc.idxtypes[i].doc_type.clone()
+        }
+    }
+    ""
+}
+
+/// Implement `\RecordIndexType` / `\RecordIndexTypeAux` / `\record@index@type@save`.
+pub fn doc_record_index_type(mut doc: TexDocState, mut tr: TexTranscript, raw_name: str, doc_type: str, write_aux: bool) {
+    let name = doc_strip_leading_backslash(raw_name)
+    if doc_is_excluded(doc, name) {
+        doc_trace_line(doc, mut tr, "Not recording index type for '\\$name'")
+        return
+    }
+    doc_trace_line(doc, mut tr, "Recording index type for '\\$name' as $doc_type")
+    let updated = false
+    let i: u64 = 0
+    while i < doc.idxtypes.len() {
+        if doc.idxtypes[i].name == name {
+            doc.idxtypes[i].doc_type = doc_type.clone()
+            updated = true
+            break
+        }
+        i += 1
+    }
+    if !updated {
+        doc.idxtypes.push(DocIdxTypeEntry { name: name.clone(), doc_type: doc_type.clone() })
+    }
+    if write_aux {
+        doc.aux_entries.push("\\RecordIndexTypeAux {\\$name }{$doc_type}")
+    }
+}
+
+/// Format `\ShowIndexingState` matching LaTeX3 `seq_show` / `prop_show` output from `doc.dtx`.
+pub fn doc_format_indexing_state(doc: TexDocState) -> (str, str) {
+    let seq_out = std.bytes.Bytes.new()
+    if doc.donotindex.is_empty() {
+        seq_out.push_str("The sequence \\l__doc_donotindex_seq is empty\n> .")
+    } else {
+        seq_out.push_str("The sequence \\l__doc_donotindex_seq contains the items (without outer braces):")
+        let i: u64 = 0
+        while i < doc.donotindex.len() {
+            let suffix = if i + 1 == doc.donotindex.len() { "." } else { "" }
+            seq_out.push_str("\n>  {${doc.donotindex[i]}}$suffix")
+            i += 1
+        }
+    }
+    let prop_out = std.bytes.Bytes.new()
+    if doc.idxtypes.is_empty() {
+        prop_out.push_str("The property list \\g__doc_idxtype_prop is empty\n> .")
+    } else {
+        prop_out.push_str("The property list \\g__doc_idxtype_prop contains the pairs (without outer braces):")
+        let i: u64 = 0
+        while i < doc.idxtypes.len() {
+            let suffix = if i + 1 == doc.idxtypes.len() { "." } else { "" }
+            let e = doc.idxtypes[i]
+            prop_out.push_str("\n>  {${e.name}}  =>  {${e.doc_type}}$suffix")
+            i += 1
+        }
+    }
+    (seq_out.into_str_lossy(), prop_out.into_str_lossy())
+}
+
+/// Escape a single-character command name for `\SpecialShortIndex` matching `doc.dtx:3677-3730`.
+pub fn doc_escape_special_short(doc: TexDocState, ch: str) -> (str, str, str) {
+    let q = doc.quotechar
+    let a = doc.actualchar
+    if ch == " " || ch == "\r" || ch == "^^M" || ch == "~" {
+        return ("\\space$a", " ", "")
+    }
+    if ch == "{" {
+        return ("\\bgroup $a", "{", "\\iffalse }\\fi ")
+    }
+    if ch == "}" {
+        return ("\\egroup $a\\iffalse {\\fi ", "}", "")
+    }
+    if ch == doc.verbatimchar {
+        return ("$q$ch$a", "", "\\texttt{\\string$ch}")
+    }
+    ("$q$ch$a", "$q$ch", "")
+}
+
+priv fn doc_emit_special_short(mut doc: TexDocState, mut tr: TexTranscript, ch: str, page: u64, use_page_encap: bool) {
+    if doc.noindex { return }
+    let (ra, rb, rc) = doc_escape_special_short(doc, ch)
+    let q = doc.quotechar
+    let v = doc.verbatimchar
+    let encap = doc_format_encap(doc, "code", use_page_encap)
+    let payload = if ch == doc.verbatimchar {
+        "$ra\\verb$q*$v$q\\$v$rc$encap"
+    } else {
+        "$ra\\verb$q*$v$q\\$rb$v$rc$encap"
+    }
+    doc_emit_index_entry(mut doc, mut tr, payload, false, page)
+}
+
+priv fn doc_emit_element_index(mut doc: TexDocState, mut tr: TexTranscript, el: DocElement, raw_target: str, kind: str, page: u64, defer_to_page: bool, use_page_encap: bool) {
+    if doc.noindex { return }
+    let q = doc.quotechar
+    let a = doc.actualchar
+    let l = doc.levelchar
+    let v = doc.verbatimchar
+    let encap = doc_format_encap(doc, kind, use_page_encap)
+    let key = if el.macrolike { doc_strip_leading_backslash(raw_target) } else { raw_target.clone() }
+    let actual = if el.macrolike {
+        "\\verb$q*$v\\$key$v"
+    } else {
+        "{\\ttfamily $key}"
+    }
+    if el.toplevel {
+        let suffix = if el.idxtype.is_empty() { "" } else { " (${el.idxtype})" }
+        let payload = "$key$a$actual$suffix$encap"
+        doc_emit_index_entry(mut doc, mut tr, payload, defer_to_page, page)
+    }
+    if !el.idxgroup.is_empty() {
+        let payload = "${el.idxgroup}:$l$key$a$actual$encap"
+        doc_emit_index_entry(mut doc, mut tr, payload, defer_to_page, page)
+    }
+}
+
+/// Check `donotindex` and `idxtypes` for a command scanned inside `macrocode`,
+/// tracing and emitting index entries (or unknown DocElement error) matching `doc.dtx`.
+pub fn doc_maybe_index_macro(mut doc: TexDocState, mut tr: TexTranscript, name: str, is_short: bool, page: u64) -> str {
+    let display = if name == "\r" { "^^M" } else { name.clone() }
+    doc_trace_line(doc, mut tr, "Searching for '\\$display'")
+    if doc_is_excluded(doc, name) {
+        doc_trace_line(doc, mut tr, "Not indexing '\\$display'")
+        return ""
+    }
+    let idx_type = doc_lookup_idxtype(doc, name)
+    if !idx_type.is_empty() {
+        let el_idx = doc_find_element(doc, idx_type)
+        if el_idx >= doc.elements.len() {
+            let msg = "Doc element '$idx_type' unknown."
+            let help = "When using '\\RecordIndexType' the type must be known\nto the system, i.e., declared via '\\NewDocElement'\nbefore it can be used in indexing."
+            doc_emit_package_error(mut tr, msg, help)
+            return msg
+        }
+        doc_trace_line(doc, mut tr, "Indexing '\\$display' as $idx_type")
+        let el = doc.elements[el_idx]
+        doc_emit_element_index(mut doc, mut tr, el, name, "code", page, false, !doc.codeline_index)
+        return ""
+    }
+    if is_short {
+        doc_trace_line(doc, mut tr, "Indexing '\\$display' (\\SpecialShortIndex)")
+        doc_emit_special_short(mut doc, mut tr, name, page, !doc.codeline_index)
+    } else {
+        doc_trace_line(doc, mut tr, "Indexing '\\$display' (\\SpecialIndex)")
+        let macro_idx = doc_find_element(doc, "Macro")
+        if macro_idx < doc.elements.len() {
+            let el = doc.elements[macro_idx]
+            doc_emit_element_index(mut doc, mut tr, el, name, "code", page, false, !doc.codeline_index)
+        }
+    }
+    ""
+}
+
+/// Record a `\changes{version}{date}{description}` entry into the glossary list.
+pub fn doc_record_change(mut doc: TexDocState, mut tr: TexTranscript, version: str, date: str, desc: str, page: u64) {
+    let ver = if doc.reportchangedates { "$version -- $date" } else { version.clone() }
+    let l = doc.levelchar
+    let a = doc.actualchar
+    let q = doc.quotechar
+    let v = doc.verbatimchar
+    let target = if doc.saved_macroname.is_empty() {
+        "$q!$a${doc.generalname}"
+    } else {
+        "${doc.saved_indexname}$a\\verb$q*$v${doc.saved_macroname}$v"
+    }
+    let encap = doc_format_encap(doc, "", true)
+    let payload = "$ver$l$target:$l$desc$encap"
+    doc_emit_glossary_entry(mut doc, payload, page)
+}
+
+/// Scan a `macrocode` body line-by-line, advancing `doc.codeline_no` and `doc.hypercount`
+/// and indexing commands when `doc.scan_allowed && !doc.noindex`.
+/// Returns formatted numbered lines for rendering.
+pub fn doc_scan_macrocode(mut doc: TexDocState, store: TexStore, mut tr: TexTranscript, code: str, page: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = code.len()
+    let i: u64 = 0
+    while i < n {
+        let line_start = i
+        while i < n && code.byte(i) != '\n' {
+            i += 1
+        }
+        let line_end = i
+        if line_end > line_start && code.byte(line_end - 1) == '\r' {
+            line_end -= 1
+        }
+        if i < n && code.byte(i) == '\n' {
+            i += 1
+        }
+        doc.codeline_no += 1
+        let _ = doc_provide_target(mut doc)
+        let line = code[line_start..line_end].clone()
+        out.push_str("${doc.codeline_no} $line\n")
+
+        if doc.scan_allowed && !doc.noindex {
+            let j: u64 = 0
+            while j < line.len() {
+                let b = line.byte(j)
+                if b == '\\' {
+                    if j + 1 >= line.len() {
+                        // Trailing backslash at end of code line represents \^^M -> \space.
+                        let _ = doc_maybe_index_macro(mut doc, mut tr, "\r", true, page)
+                        j += 1
+                    } else {
+                        let nb = line.byte(j + 1)
+                        if doc_is_private_letter(store, nb) {
+                            let k = j + 1
+                            while k < line.len() && doc_is_private_letter(store, line.byte(k)) {
+                                k += 1
+                            }
+                            let name = line[j + 1..k].clone()
+                            let _ = doc_maybe_index_macro(mut doc, mut tr, name, false, page)
+                            j = k
+                        } else {
+                            let step = doc_step_len(line, j + 1)
+                            let ch = line[j + 1..j + 1 + step].clone()
+                            let _ = doc_maybe_index_macro(mut doc, mut tr, ch, true, page)
+                            j += 1 + step
+                        }
+                    }
+                } else {
+                    j += doc_step_len(line, j)
+                }
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Begin a `doc` element environment (`macro`, `environment`, or any user-declared
+/// `\NewDocElement` environment), recording index type, main index entry, and local
+/// `\DoNotIndex` suppression for macrolike elements matching `doc.dtx:5550-5665`.
+pub fn doc_begin_env(mut doc: TexDocState, mut store: TexStore, mut tr: TexTranscript, env_name: str, src: str, end: u64, page: u64) -> TexDocStep {
+    if env_name == "macrocode" || env_name == "macrocode*" {
+        let close_tag = "\\end{$env_name}"
+        let body_start = end
+        if body_start < src.len() && src.byte(body_start) == '\r' { body_start += 1 }
+        if body_start < src.len() && src.byte(body_start) == '\n' { body_start += 1 }
+        let pos = body_start
+        while pos < src.len() {
+            if src[pos..src.len()].starts_with(close_tag) {
+                let body = src[body_start..pos].clone()
+                let formatted = doc_scan_macrocode(mut doc, store, mut tr, body, page)
+                return doc_out(pos + close_tag.len(), formatted, false)
+            }
+            pos += doc_step_len(src, pos)
+        }
+        return doc_err("Missing \\end{$env_name}.", "")
+    }
+    let el_idx = doc_find_element_by_env(doc, env_name)
+    if el_idx >= doc.elements.len() { return TexDocStep {} }
+    let el = doc.elements[el_idx]
+
+    let saved_np = doc.noprint
+    let saved_ni = doc.noindex
+    doc.noprint = doc.noprint_default
+    doc.noindex = doc.noindex_default
+
+    let (has_opts, opts_raw, p) = cli_read_opt_bracket(src, end)
+    if has_opts {
+        let err = doc_apply_keys(mut doc, opts_raw)
+        if !err.is_empty() {
+            doc.noprint = saved_np
+            doc.noindex = saved_ni
+            return doc_err(err, "")
+        }
+    }
+
+    let (ok, raw_names, next) = doc_read_arg(store, src, p)
+    if !ok {
+        doc.noprint = saved_np
+        doc.noindex = saved_ni
+        return doc_err("Missing name argument for '$env_name' environment.", "")
+    }
+
+    doc.env_stack.push(DocSavedEnv {
+        env_name: env_name.clone(),
+        element_name: el.name.clone(),
+        saved_macroname: doc.saved_macroname.clone(),
+        saved_indexname: doc.saved_indexname.clone(),
+        donotindex_len: doc.donotindex.len(),
+    })
+
+    let names = doc_split_clist(raw_names)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < names.len() {
+        let target = names[i]
+        let index_name = if el.macrolike {
+            doc_strip_leading_backslash(target)
+        } else {
+            target.clone()
+        }
+        doc.saved_macroname = target.clone()
+        doc.saved_indexname = index_name.clone()
+
+        if el.macrolike && el.name != "Macro" {
+            doc_record_index_type(mut doc, mut tr, index_name, el.name, true)
+        }
+        if !doc.noprint {
+            let _ = doc_provide_target(mut doc)
+            if el.printtype.is_empty() {
+                out.push_str("$target ")
+            } else {
+                out.push_str("$target (${el.printtype}) ")
+            }
+        }
+        if !doc.noindex {
+            doc.codeline_no += 1
+            if doc.noprint {
+                let _ = doc_provide_target(mut doc)
+            }
+            doc_emit_element_index(mut doc, mut tr, el, target, "main", page, false, false)
+            doc.codeline_no -= 1
+        }
+        if el.macrolike {
+            doc_trace_line(doc, mut tr, "Disable indexing for '$target'")
+            doc.donotindex.push(index_name)
+        }
+        i += 1
+    }
+
+    doc.noprint = saved_np
+    doc.noindex = saved_ni
+    doc_out(next, out.into_str_lossy(), false)
+}
+
+/// Close a `doc` element environment, restoring `saved_macroname`, `saved_indexname`,
+/// and group-local `\DoNotIndex` entries. Returns true if an entry was popped.
+pub fn doc_end_env(mut doc: TexDocState, env_name: str) -> bool {
+    let n = doc.env_stack.len()
+    if n == 0 { return false }
+    if doc.env_stack[n - 1].env_name != env_name { return false }
+    let saved = doc.env_stack[n - 1].clone()
+    doc.env_stack.truncate(n - 1)
+    doc.saved_macroname = saved.saved_macroname
+    doc.saved_indexname = saved.saved_indexname
+    if doc.donotindex.len() > saved.donotindex_len {
+        doc.donotindex.truncate(saved.donotindex_len)
+    }
+    true
+}
+
+priv fn doc_exec_describe(mut doc: TexDocState, mut store: TexStore, mut tr: TexTranscript, el: DocElement, src: str, end: u64, page: u64) -> TexDocStep {
+    let saved_np = doc.noprint
+    let saved_ni = doc.noindex
+
+    let (has_opts, opts_raw, p) = cli_read_opt_bracket(src, end)
+    if has_opts {
+        let err = doc_apply_keys(mut doc, opts_raw)
+        if !err.is_empty() {
+            doc.noprint = saved_np
+            doc.noindex = saved_ni
+            return doc_err(err, "")
+        }
+    }
+
+    let (ok, target, next) = doc_read_arg(store, src, p)
+    if !ok {
+        doc.noprint = saved_np
+        doc.noindex = saved_ni
+        return doc_err("Missing target argument for \\Describe${el.name}.", "")
+    }
+
+    let _ = doc_provide_target(mut doc)
+    if !doc.noindex {
+        doc_emit_element_index(mut doc, mut tr, el, target.clone(), "usage", page, true, false)
+    }
+    let text = if doc.noprint {
+        ""
+    } else {
+        "\\PrintDescribe${el.name}{$target}"
+    }
+    doc.noprint = saved_np
+    doc.noindex = saved_ni
+    doc_out(next, text, !text.is_empty())
+}
+
+/// Dispatch a `doc` package command against `doc`, `store`, and `tr`.
+/// Returns `TexDocStep` with `next == 0` when `cmd` is not a handled `doc` command.
+pub fn doc_exec_command(mut doc: TexDocState, mut store: TexStore, mut tr: TexTranscript, cmd: str, src: str, end: u64, page: u64) -> TexDocStep {
+    if cmd == "SetupDoc" {
+        let (ok, raw, next) = doc_read_braced(store, src, end)
+        if !ok { return doc_err("Expected braced options after \\SetupDoc.", "") }
+        let err = doc_setup(mut doc, mut store, raw)
+        if !err.is_empty() { return doc_err(err, "") }
+        return doc_ok(next)
+    }
+    if cmd == "NewDocElement" || cmd == "ProvideDocElement" || cmd == "RenewDocElement" {
+        let mode = if cmd == "NewDocElement" { "new" }
+            else if cmd == "ProvideDocElement" { "provide" }
+            else { "renew" }
+        let (has_opts, opts_raw, p) = cli_read_opt_bracket(src, end)
+        let (ok1, name, q) = doc_read_braced(store, src, p)
+        let (ok2, env_name, next) = doc_read_braced(store, src, q)
+        if !ok1 || !ok2 { return doc_err("Expected {Name}{envname} after \\$cmd.", "") }
+        let res = doc_declare_element(mut doc, mut store, mut tr, mode, if has_opts { opts_raw } else { "" }, doc_trim(name), doc_trim(env_name))
+        if !res.error.is_empty() { return res }
+        return doc_ok(next)
+    }
+    if cmd == "DoNotIndex" {
+        let (ok, raw, next) = doc_read_arg(store, src, end)
+        if !ok { return doc_err("Expected argument after \\DoNotIndex.", "") }
+        doc_do_not_index(mut doc, mut tr, raw)
+        return doc_ok(next)
+    }
+    if cmd == "ShowIndexingState" {
+        doc_trace_line(doc, mut tr, "Show doc indexing state:")
+        let (seq_msg, prop_msg) = doc_format_indexing_state(doc)
+        tex_log_line(mut tr, seq_msg, true)
+        tex_log_line(mut tr, prop_msg, true)
+        return doc_ok(end)
+    }
+    if cmd == "RecordIndexType" || cmd == "RecordIndexTypeAux" {
+        let (ok1, raw_name, p) = doc_read_arg(store, src, end)
+        let (ok2, doc_type, next) = doc_read_braced(store, src, p)
+        if !ok1 || !ok2 { return doc_err("Expected target and type after \\$cmd.", "") }
+        doc_record_index_type(mut doc, mut tr, raw_name, doc_trim(doc_type), cmd == "RecordIndexType")
+        return doc_ok(next)
+    }
+    if cmd == "CodelineIndex" {
+        doc.index_file_open = true
+        doc.codeline_index = true
+        doc_sync_bool(mut store, "ifcodeline@index", true)
+        return doc_ok(end)
+    }
+    if cmd == "CodelineNumbered" {
+        doc.codeline_index = true
+        doc_sync_bool(mut store, "ifcodeline@index", true)
+        return doc_ok(end)
+    }
+    if cmd == "PageIndex" {
+        doc.index_file_open = true
+        doc.codeline_index = false
+        doc_sync_bool(mut store, "ifcodeline@index", false)
+        return doc_ok(end)
+    }
+    if cmd == "RecordChanges" {
+        doc.record_changes = true
+        doc.glossary_file_open = true
+        return doc_ok(end)
+    }
+    if cmd == "changes" {
+        let (ok1, ver, p) = doc_read_braced(store, src, end)
+        let (ok2, date, q) = doc_read_braced(store, src, p)
+        let (ok3, desc, next) = doc_read_braced(store, src, q)
+        if !ok1 || !ok2 || !ok3 { return doc_err("Expected {version}{date}{description} after \\changes.", "") }
+        if doc.record_changes {
+            doc_record_change(mut doc, mut tr, ver, date, desc, page)
+        }
+        return doc_ok(next)
+    }
+    if cmd == "SpecialIndex" {
+        let (ok, raw, next) = doc_read_arg(store, src, end)
+        if !ok { return doc_err("Expected argument after \\SpecialIndex.", "") }
+        let macro_idx = doc_find_element(doc, "Macro")
+        if macro_idx < doc.elements.len() {
+            let el = doc.elements[macro_idx]
+            doc_emit_element_index(mut doc, mut tr, el, raw, "code", page, false, !doc.codeline_index)
+        }
+        return doc_ok(next)
+    }
+    if cmd == "SpecialShortIndex" {
+        let (ok, raw, next) = doc_read_arg(store, src, end)
+        if !ok { return doc_err("Expected argument after \\SpecialShortIndex.", "") }
+        let ch = doc_strip_leading_backslash(raw)
+        doc_emit_special_short(mut doc, mut tr, ch, page, !doc.codeline_index)
+        return doc_ok(next)
+    }
+    if cmd == "SpecialMainIndex" || cmd == "SpecialUsageIndex" {
+        let (ok, raw, next) = doc_read_arg(store, src, end)
+        if !ok { return doc_err("Expected argument after \\$cmd.", "") }
+        let macro_idx = doc_find_element(doc, "Macro")
+        if macro_idx < doc.elements.len() {
+            let el = doc.elements[macro_idx]
+            let _ = doc_provide_target(mut doc)
+            let is_main = cmd == "SpecialMainIndex"
+            let kind = if is_main { "main" } else { "usage" }
+            doc_emit_element_index(mut doc, mut tr, el, raw, kind, page, !is_main, false)
+        }
+        return doc_ok(next)
+    }
+    if cmd == "SortIndex" {
+        let (ok1, sort_key, p) = doc_read_braced(store, src, end)
+        let (ok2, actual, next) = doc_read_braced(store, src, p)
+        if !ok1 || !ok2 { return doc_err("Expected {sort}{actual} after \\SortIndex.", "") }
+        if !doc.noindex {
+            doc_emit_index_entry(mut doc, mut tr, "$sort_key${doc.actualchar}$actual", true, page)
+        }
+        return doc_ok(next)
+    }
+    if cmd == "MakePercentIgnore" {
+        doc_set_catcode(mut store, 37, 9)
+        return doc_ok(end)
+    }
+    if cmd == "MakePercentComment" {
+        doc_set_catcode(mut store, 37, 14)
+        return doc_ok(end)
+    }
+    if cmd == "MakePrivateLetters" {
+        doc_set_catcode(mut store, 64, 11)
+        doc_set_catcode(mut store, 126, 11)
+        return doc_ok(end)
+    }
+    if cmd == "DocInput" {
+        let (ok, file, next) = doc_read_braced(store, src, end)
+        if !ok { return doc_err("Expected file name after \\DocInput.", "") }
+        return doc_out(next, "\\MakePercentIgnore\\input{$file}\\MakePercentComment", true)
+    }
+    if cmd == "actualchar" { return doc_out(end, doc.actualchar.clone(), false) }
+    if cmd == "quotechar" { return doc_out(end, doc.quotechar.clone(), false) }
+    if cmd == "levelchar" { return doc_out(end, doc.levelchar.clone(), false) }
+    if cmd == "encapchar" { return doc_out(end, doc.encapchar.clone(), false) }
+    if cmd == "verbatimchar" { return doc_out(end, doc.verbatimchar.clone(), false) }
+    if cmd == "generalname" { return doc_out(end, doc.generalname.clone(), false) }
+    if cmd == "theCodelineNo" { return doc_out(end, "${doc.codeline_no}", false) }
+
+    // Dynamically generated DocElement commands.
+    let i: u64 = 0
+    while i < doc.elements.len() {
+        let el = doc.elements[i]
+        let n = el.name
+        if cmd == "Describe$n" {
+            return doc_exec_describe(mut doc, mut store, mut tr, el, src, end, page)
+        }
+        if cmd == "SpecialMain${n}Index" {
+            let (ok, raw, next) = doc_read_arg(store, src, end)
+            if !ok { return doc_err("Expected argument after \\$cmd.", "") }
+            let _ = doc_provide_target(mut doc)
+            doc_emit_element_index(mut doc, mut tr, el, raw, "main", page, false, false)
+            return doc_ok(next)
+        }
+        if cmd == "Special${n}Index" {
+            let (ok, raw, next) = doc_read_arg(store, src, end)
+            if !ok { return doc_err("Expected argument after \\$cmd.", "") }
+            let _ = doc_provide_target(mut doc)
+            doc_emit_element_index(mut doc, mut tr, el, raw, "usage", page, true, false)
+            return doc_ok(next)
+        }
+        if cmd == "Code${n}Index" {
+            let (ok1, kind, p) = doc_read_braced(store, src, end)
+            let (ok2, raw, next) = doc_read_arg(store, src, p)
+            if !ok1 || !ok2 { return doc_err("Expected {kind}{target} after \\$cmd.", "") }
+            doc_emit_element_index(mut doc, mut tr, el, raw, kind, page, false, !doc.codeline_index)
+            return doc_ok(next)
+        }
+        i += 1
+    }
+
+    TexDocStep {}
+}
+
+test "doc package initializes defaults, options, booleans, and hypdoc hooks" {
+    let doc = TexDocState {}
+    let store = TexStore {}
+    let hooks = TexHooks {}
+    let tr = TexTranscript {}
+    assert doc_init_package(mut doc, mut store, mut hooks, mut tr, "nohyperref=true,nomulticol,debugshow").is_empty()
+    assert doc.loaded
+    assert !doc.hyperref
+    assert !doc.multicol
+    assert doc.debugshow
+    assert doc.toplevel
+    assert tr.log.contains("Package: doc $DOC_PACKAGE_DESCRIPTION")
+    assert tex_value(store, TEX_BOOL, "ifdoc@hyperref").value == 0
+    assert tex_value(store, TEX_BOOL, "ifdoc@multicol").value == 0
+    assert tex_value(store, TEX_BOOL, "ifdoc@debugshow").value == 1
+    assert doc_find_element(doc, "Macro") < doc.elements.len()
+    assert doc_find_element(doc, "Env") < doc.elements.len()
+    assert !tex_hook_empty(hooks, "package/hypdoc/before")
+    assert !tex_hook_empty(hooks, "package/hypdoc/after")
+}
+
+test "doc element declarations enforce new, provide, and renew semantics" {
+    let doc = TexDocState {}
+    let store = TexStore {}
+    let hooks = TexHooks {}
+    let tr = TexTranscript {}
+    assert doc_init_package(mut doc, mut store, mut hooks, mut tr, "").is_empty()
+
+    // NewDocElement fails on existing Env/environment.
+    let dup = doc_declare_element(mut doc, mut store, mut tr, "new", "", "Env", "environment")
+    assert dup.error == "Doc element 'Env/environment' already defined?"
+
+    // NewDocElement fails on existing primitive name 'dimen'.
+    let prim = doc_declare_element(mut doc, mut store, mut tr, "new", "", "Dimen", "dimen")
+    assert prim.error == "Doc element 'Dimen/dimen' already defined?"
+
+    // RenewDocElement fails when element is unknown.
+    let unk = doc_declare_element(mut doc, mut store, mut tr, "renew", "macrolike", "Length", "length")
+    assert unk.error == "Doc element 'Length/length' unknown."
+
+    // ProvideDocElement ignores already-defined element and logs Info.
+    let prov = doc_declare_element(mut doc, mut store, mut tr, "provide", "", "Option", "provideoption")
+    assert prov.error.is_empty()
+    let prov2 = doc_declare_element(mut doc, mut store, mut tr, "provide", "", "Option", "provideoption")
+    assert prov2.error.is_empty()
+    assert tr.log.contains("Package doc Info: Doc element 'Option/provideoption' declaration ignored.")
+
+    // Valid NewDocElement + RenewDocElement succeed.
+    let len_new = doc_declare_element(mut doc, mut store, mut tr, "new", "macrolike", "Length", "length")
+    assert len_new.error.is_empty()
+    assert doc_is_command(doc, "DescribeLength")
+    assert doc_is_env(doc, "length")
+    let len_renew = doc_declare_element(mut doc, mut store, mut tr, "renew", "macrolike,idxgroup=", "Length", "length")
+    assert len_renew.error.is_empty()
+    let idx = doc_find_element(doc, "Length")
+    assert doc.elements[idx].idxgroup.is_empty()
+}
+
+test "doc indexing tracks DoNotIndex, RecordIndexType, macrocode, and ShowIndexingState" {
+    let doc = TexDocState {}
+    let store = TexStore {}
+    let hooks = TexHooks {}
+    let tr = TexTranscript {}
+    assert doc_init_package(mut doc, mut store, mut hooks, mut tr, "debugshow").is_empty()
+    let _ = doc_exec_command(mut doc, mut store, mut tr, "CodelineIndex", "", 0, 1)
+    doc.index_file_open = false
+
+    let _ = doc_declare_element(mut doc, mut store, mut tr, "new", "macrolike", "Length", "length")
+    doc_record_index_type(mut doc, mut tr, "\\%", "Length", true)
+    doc_record_index_type(mut doc, mut tr, "\\&", "UnknownType", true)
+    assert tr.log.contains("Recording index type for '\\%' as Length")
+    assert doc.aux_entries[0] == "\\RecordIndexTypeAux {\\% }{Length}"
+
+    doc_do_not_index(mut doc, mut tr, "\\def,\\bar")
+    assert doc_is_excluded(doc, "def")
+    assert doc_is_excluded(doc, "bar")
+    let (seq_msg, prop_msg) = doc_format_indexing_state(doc)
+    assert seq_msg.contains("The sequence \\l__doc_donotindex_seq contains the items")
+    assert seq_msg.contains("{def}")
+    assert prop_msg.contains("{%}  =>  {Length}")
+
+    let _ = doc_scan_macrocode(mut doc, store, mut tr, "\\def\\foo{\\bar \\% \\&}\n\\+ \\{ \\}\n", 1)
+    assert doc.codeline_no == 2
+    assert tr.log.contains("Not indexing '\\def'")
+    assert tr.log.contains("Not indexing '\\bar'")
+    assert tr.log.contains("Indexing '\\foo' (\\SpecialIndex)")
+    assert tr.log.contains("Indexing '\\%' as Length")
+    assert tr.log.contains("! Package doc Error: Doc element 'UnknownType' unknown.")
+    assert tr.log.contains("\\indexentry{!+=\\verb!*+!\\+\\texttt{\\string+}|hdclindex{2}{code}}{2}")
+    assert tr.log.contains("\\indexentry{\\bgroup =\\verb!*+!\\{+\\iffalse }\\fi |hdclindex{2}{code}}{2}")
+    assert tr.log.contains("\\indexentry{\\egroup =\\iffalse {\\fi \\verb!*+!\\}+|hdclindex{2}{code}}{2}")
+}
+
+test "doc environments scope DoNotIndex locally and record changes" {
+    let doc = TexDocState {}
+    let store = TexStore {}
+    let hooks = TexHooks {}
+    let tr = TexTranscript {}
+    assert doc_init_package(mut doc, mut store, mut hooks, mut tr, "").is_empty()
+    let _ = doc_exec_command(mut doc, mut store, mut tr, "CodelineIndex", "", 0, 1)
+    let _ = doc_exec_command(mut doc, mut store, mut tr, "RecordChanges", "", 0, 1)
+    doc.index_file_open = false
+    doc.glossary_file_open = false
+
+    let step = doc_begin_env(mut doc, mut store, mut tr, "macro", "{\\foo}", 0, 1)
+    assert step.error.is_empty()
+    assert doc.saved_macroname == "\\foo"
+    assert doc.saved_indexname == "foo"
+    assert doc_is_excluded(doc, "foo")
+    doc_record_change(mut doc, mut tr, "v1.0", "2026/01/01", "initial", 1)
+    assert doc_end_env(mut doc, "macro")
+    assert !doc_is_excluded(doc, "foo")
+    assert doc.saved_macroname.is_empty()
+    assert doc.glossary_entries[0] == "\\glossaryentry{v1.0>foo=\\verb!*+\\foo+:>initial|hdpindex{}}{1}"
+    doc_flush_page_entries(mut doc, mut tr)
+    assert tr.log.contains("\\glossaryentry{v1.0>foo=\\verb!*+\\foo+:>initial|hdpindex{}}{1}")
+}

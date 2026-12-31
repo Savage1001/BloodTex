@@ -1,0 +1,1606 @@
+namespace bloodtex
+
+// Native footmisc package support modeled on LaTeX2e's footmisc implementation
+// in required/latex-lab/latex-lab-footnotes.dtx (v0.8q) and BloodTex's current
+// footnote pipeline (cli.blood, layout.blood, packages.blood, references.blood).
+//
+// Supported real semantics in this module:
+//   - Option parsing in LaTeX2e \ProcessOptions declaration order:
+//       symbol, symbol*, ragged, perpage, marginal, flushmargin, hang, norule,
+//       stable, multiple
+//   - Footnote symbol sets and formatting:
+//       lamport, lamport*, lamport-robust, lamport*-robust, bringhurst,
+//       chicago, wiley, plus \DefineFNsymbols / \DefineFNsymbols* / \setfnsymbol
+//   - Robust out-of-range fallback to arabic numerals with warning (symbol*)
+//     vs LaTeX counter-too-large error (starred sets / non-robust symbol)
+//   - Per-page counter reset tracking (perpage, \MakePerPage[start]{footnote})
+//     and multi-pass page-settlement recomputation
+//   - Footnote layout geometry specs for layout_prepare_note:
+//       hang, marginal (-0.8em), flushmargin (0pt), explicit \footnotemargin,
+//       \hangfootparskip, \hangfootparindent, norule (+4 TeX pt footins skip),
+//       ragged (justify=false, line_penalty=50)
+//   - Multiple consecutive footnote mark separators (multiple, \multfootsep),
+//     without inserting a separator after \footnotetext, spaces, or body text
+//   - Moving-argument suppression for \footnote and \footnotemark (stable)
+//   - \footref label lookup and participation in multiple adjacency
+//
+// Explicitly unsupported real footmisc options (rejected with errors rather
+// than accepted as silent no-ops):
+//   - para: requires horizontal paragraph-mode footnote box assembly
+//   - side: requires marginpar insertion routing with collision avoidance
+//   - bottom, bottomfloats, abovefloats, belowfloats: require float-vs-footnote
+//     output-box reordering not yet implemented in layout.blood
+//   - splitrule: requires split-footnote continuation tracking
+//   - moveskip: requires output-box bottom-skip manipulation
+
+pub const FOOTMISC_MARGIN_DEFAULT: u64 = 0
+pub const FOOTMISC_MARGIN_FLUSH: u64 = 1
+pub const FOOTMISC_MARGIN_MARGINAL: u64 = 2
+pub const FOOTMISC_MARGIN_EXPLICIT: u64 = 3
+
+// 4 TeX pt converted to hundredths of a PDF bp (4 * 7200 / 7227 = 398.5 -> 399).
+pub const FOOTMISC_NORULE_SKIP_X100: u64 = 399
+
+pub struct FootmiscSymbolSet {
+    pub name: str,
+    pub symbols: Vec<str>,
+    pub starred: bool,
+}
+
+pub struct FootmiscMarkResult {
+    pub text: str,
+    pub error: str,
+    pub warning: str,
+}
+
+pub struct FootmiscLabelRef {
+    pub label: str,
+    pub mark: str,
+}
+
+pub struct FootmiscNoteAction {
+    pub suppressed: bool = false,
+    pub multiple_sep: str = "",
+    pub emit_mark: bool = false,
+    pub has_body: bool = false,
+    pub number: u64 = 0,
+    pub mark: str = "",
+    pub error: str = "",
+    pub warning: str = "",
+}
+
+pub struct FootmiscNoteRecord {
+    pub id: u64,
+    pub page: u64,
+    pub explicit: bool = false,
+    pub explicit_value: u64 = 0,
+    pub has_mark: bool = false,
+    pub has_body: bool = false,
+    pub suppressed: bool = false,
+    pub number: u64 = 0,
+    pub mark: str = "",
+    pub body: str = "",
+    pub multiple_sep: str = "",
+}
+
+pub struct FootmiscStreamResult {
+    pub text: str,
+    pub records: Vec<FootmiscNoteRecord>,
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>,
+}
+
+@derive(Copy)
+pub struct FootmiscNoteLayoutSpec {
+    pub size_pt: u64,
+    pub mark_x_x100: i64,
+    pub mark_box_width_x100: u64,
+    pub mark_right_aligned: bool,
+    pub first_indent_x100: u64,
+    pub hang_indent_x100: u64,
+    pub hang_parskip_x100: u64,
+    pub hang_parindent_x100: u64,
+    pub ragged: bool,
+    pub justify: bool,
+    pub line_penalty: u64,
+    pub draw_rule: bool,
+    pub footins_extra_x100: u64,
+}
+
+pub struct FootmiscState {
+    pub active: bool = false,
+    pub symbol_mode: bool = false,
+    pub robust: bool = false,
+    pub ragged: bool = false,
+    pub perpage: bool = false,
+    pub perpage_start: u64 = 1,
+    pub perpage_initialized: bool = false,
+    pub last_page: u64 = 0,
+    pub hang: bool = false,
+    pub hide_rule: bool = false,
+    pub stable: bool = false,
+    pub multiple: bool = false,
+    pub margin_mode: u64 = FOOTMISC_MARGIN_DEFAULT,
+    pub margin_x100: i64 = 0,
+    pub hangfootparskip_set: bool = false,
+    pub hangfootparskip_x100: u64 = 0,
+    pub hangfootparindent_x100: u64 = 0,
+    pub multfootsep: str = ",",
+    pub last_was_mark: bool = false,
+    pub symbol_style: str = "lamport*",
+    pub symbol_sets: Vec<FootmiscSymbolSet> = [],
+    pub out_of_range_warning: bool = false,
+    pub counter: u64 = 0,
+    pub next_note_id: u64 = 1,
+    pub errors: Vec<str> = [],
+    pub warnings: Vec<str> = [],
+    pub unsupported_options: Vec<str> = [],
+}
+
+priv fn footmisc_push_unique(mut items: Vec<str>, value: str) {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == value { return }
+        i += 1
+    }
+    items.push(value.clone())
+}
+
+priv fn footmisc_push_error(mut state: FootmiscState, msg: str) {
+    state.errors.push(msg.clone())
+}
+
+priv fn footmisc_push_warning(mut state: FootmiscState, msg: str) {
+    state.warnings.push(msg.clone())
+}
+
+priv fn footmisc_u64_str(value: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(value)
+    out.into_str_lossy()
+}
+
+priv fn footmisc_builtin_symbols() -> Vec<FootmiscSymbolSet> {
+    let lamport_9: Vec<str> = ["*", "†", "‡", "§", "¶", "‖", "**", "††", "‡‡"]
+    let lamport_16: Vec<str> = [
+        "*", "†", "‡", "§", "¶", "‖",
+        "**", "††", "‡‡", "§§", "¶¶",
+        "***", "†††", "‡‡‡", "§§§", "¶¶¶",
+    ]
+    let bringhurst: Vec<str> = ["*", "†", "‡", "§", "‖", "¶"]
+    let chicago: Vec<str> = ["*", "†", "‡", "§", "‖", "#"]
+    let wiley: Vec<str> = ["*", "**", "†", "‡", "§", "¶", "‖"]
+    [
+        FootmiscSymbolSet { name: "lamport", symbols: lamport_9.clone(), starred: true },
+        FootmiscSymbolSet { name: "lamport*", symbols: lamport_16.clone(), starred: true },
+        FootmiscSymbolSet { name: "lamport-robust", symbols: lamport_9, starred: false },
+        FootmiscSymbolSet { name: "lamport*-robust", symbols: lamport_16, starred: false },
+        FootmiscSymbolSet { name: "bringhurst", symbols: bringhurst, starred: false },
+        FootmiscSymbolSet { name: "chicago", symbols: chicago, starred: false },
+        FootmiscSymbolSet { name: "wiley", symbols: wiley, starred: false },
+    ]
+}
+
+priv fn footmisc_ensure_symbols(mut state: FootmiscState) {
+    if state.symbol_sets.is_empty() {
+        state.symbol_sets = footmisc_builtin_symbols()
+    }
+}
+
+priv fn footmisc_find_symbol_set(state: FootmiscState, name: str) -> u64 {
+    let i: u64 = 0
+    while i < state.symbol_sets.len() {
+        if state.symbol_sets[i].name == name { return i }
+        i += 1
+    }
+    state.symbol_sets.len()
+}
+
+priv fn footmisc_is_unsupported_option(name: str) -> bool {
+    name == "para" || name == "side" || name == "bottom" || name == "bottomfloats"
+        || name == "abovefloats" || name == "belowfloats" || name == "splitrule"
+        || name == "moveskip"
+}
+
+priv fn footmisc_is_supported_option(name: str) -> bool {
+    name == "symbol" || name == "symbol*" || name == "ragged" || name == "perpage"
+        || name == "marginal" || name == "flushmargin" || name == "hang"
+        || name == "norule" || name == "stable" || name == "multiple"
+}
+
+priv fn footmisc_unsupported_reason(name: str) -> str {
+    if name == "para" {
+        return "horizontal paragraph-mode footnote box assembly is not implemented in layout.blood"
+    }
+    if name == "side" {
+        return "marginpar footnote routing with collision avoidance is not implemented in layout.blood"
+    }
+    if name == "bottom" || name == "bottomfloats" || name == "abovefloats" || name == "belowfloats" {
+        return "float-vs-footnote output-box reordering is not implemented in layout.blood"
+    }
+    if name == "splitrule" {
+        return "split-footnote continuation tracking is not implemented in layout.blood"
+    }
+    if name == "moveskip" {
+        return "output-box bottom-skip manipulation is not implemented in layout.blood"
+    }
+    "option is not implemented"
+}
+
+priv fn footmisc_has_name(names: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i] == target { return true }
+        i += 1
+    }
+    false
+}
+
+/// Create a fresh footmisc state with built-in symbol sets and apply options.
+/// Returns the initialized state and the first error message (empty if valid).
+pub fn footmisc_init_state(options_raw: str) -> (FootmiscState, str) {
+    let state = FootmiscState {
+        active: true,
+        symbol_sets: footmisc_builtin_symbols(),
+    }
+    let err = footmisc_apply_options(mut state, options_raw)
+    (state, err)
+}
+
+/// Parse and apply package options in LaTeX2e \ProcessOptions declaration order.
+/// Unknown options, unexpected values, conflicts (para + side), and recognized
+/// options without BloodTex backend support produce explicit errors.
+pub fn footmisc_apply_options(mut state: FootmiscState, options_raw: str) -> str {
+    footmisc_ensure_symbols(mut state)
+    state.active = true
+    let parsed = pkg_parse_options(options_raw)
+    let seen: Vec<str> = []
+    let first_err = ""
+    let has_para = false
+    let has_side = false
+
+    let i: u64 = 0
+    while i < parsed.len() {
+        let opt = parsed[i]
+        let key = cli_trim_reference(opt.key)
+        if key.is_empty() {
+            i += 1
+            continue
+        }
+        if opt.has_value {
+            let msg = "Package footmisc Error: Option '$key' does not take a value."
+            footmisc_push_error(mut state, msg.clone())
+            if first_err.is_empty() { first_err = msg }
+            i += 1
+            continue
+        }
+        if !footmisc_is_supported_option(key) && !footmisc_is_unsupported_option(key) {
+            let msg = "Package footmisc Error: Unknown option '$key'."
+            footmisc_push_error(mut state, msg.clone())
+            if first_err.is_empty() { first_err = msg }
+            i += 1
+            continue
+        }
+        if key == "para" { has_para = true }
+        if key == "side" { has_side = true }
+        footmisc_push_unique(mut seen, key)
+        i += 1
+    }
+
+    if has_para && has_side {
+        let msg = "Package footmisc Error: Option 'side' incompatible with option 'para'."
+        footmisc_push_error(mut state, msg.clone())
+        if first_err.is_empty() { first_err = msg }
+    }
+
+    // Declaration order matches latex-lab-footnotes.dtx (footmisc.sty).
+    let order: Vec<str> = [
+        "symbol", "symbol*", "para", "side", "ragged", "perpage",
+        "bottom", "bottomfloats", "abovefloats", "belowfloats",
+        "marginal", "flushmargin", "hang", "norule", "splitrule",
+        "stable", "multiple", "moveskip",
+    ]
+    let oi: u64 = 0
+    while oi < order.len() {
+        let name = order[oi]
+        if !footmisc_has_name(seen, name) {
+            oi += 1
+            continue
+        }
+        if name == "symbol" {
+            state.symbol_mode = true
+        } else if name == "symbol*" {
+            state.symbol_mode = true
+            state.robust = true
+            state.symbol_style = "lamport*-robust"
+        } else if name == "ragged" {
+            state.ragged = true
+        } else if name == "perpage" {
+            state.perpage = true
+        } else if name == "marginal" {
+            state.margin_mode = FOOTMISC_MARGIN_MARGINAL
+            state.margin_x100 = 0
+        } else if name == "flushmargin" {
+            state.margin_mode = FOOTMISC_MARGIN_FLUSH
+            state.margin_x100 = 0
+        } else if name == "hang" {
+            state.hang = true
+        } else if name == "norule" {
+            state.hide_rule = true
+        } else if name == "stable" {
+            state.stable = true
+        } else if name == "multiple" {
+            state.multiple = true
+        } else if footmisc_is_unsupported_option(name) {
+            footmisc_push_unique(mut state.unsupported_options, name.clone())
+            let reason = footmisc_unsupported_reason(name)
+            let msg = "Package footmisc Error: Option '$name' is not supported by BloodTex ($reason)."
+            footmisc_push_error(mut state, msg.clone())
+            if first_err.is_empty() { first_err = msg }
+        }
+        oi += 1
+    }
+    first_err
+}
+
+/// Set \footnotemargin using TeX dimension parsing via text_dimension.
+pub fn footmisc_set_margin(mut state: FootmiscState, raw_dim: str, ctx: GraphicContext) -> str {
+    let trimmed = cli_trim_reference(raw_dim)
+    if trimmed == "0" {
+        state.margin_mode = FOOTMISC_MARGIN_FLUSH
+        state.margin_x100 = 0
+        return ""
+    }
+    if text_dimension(trimmed, ctx) is .Some(val) {
+        if val == 0 {
+            state.margin_mode = FOOTMISC_MARGIN_FLUSH
+            state.margin_x100 = 0
+        } else {
+            state.margin_mode = FOOTMISC_MARGIN_EXPLICIT
+            state.margin_x100 = val
+        }
+        return ""
+    }
+    let msg = "Package footmisc Error: Invalid \\footnotemargin dimension '$trimmed'."
+    footmisc_push_error(mut state, msg.clone())
+    msg
+}
+
+/// Set \hangfootparskip using TeX dimension parsing via text_dimension.
+pub fn footmisc_set_hangfootparskip(mut state: FootmiscState, raw_dim: str, ctx: GraphicContext) -> str {
+    let trimmed = cli_trim_reference(raw_dim)
+    if trimmed == "0" {
+        state.hangfootparskip_set = true
+        state.hangfootparskip_x100 = 0
+        return ""
+    }
+    if text_dimension(trimmed, ctx) is .Some(val) && val >= 0 {
+        state.hangfootparskip_set = true
+        state.hangfootparskip_x100 = val.to_u64()
+        return ""
+    }
+    let msg = "Package footmisc Error: Invalid \\hangfootparskip dimension '$trimmed'."
+    footmisc_push_error(mut state, msg.clone())
+    msg
+}
+
+/// Set \hangfootparindent using TeX dimension parsing via text_dimension.
+pub fn footmisc_set_hangfootparindent(mut state: FootmiscState, raw_dim: str, ctx: GraphicContext) -> str {
+    let trimmed = cli_trim_reference(raw_dim)
+    if trimmed == "0" {
+        state.hangfootparindent_x100 = 0
+        return ""
+    }
+    if text_dimension(trimmed, ctx) is .Some(val) && val >= 0 {
+        state.hangfootparindent_x100 = val.to_u64()
+        return ""
+    }
+    let msg = "Package footmisc Error: Invalid \\hangfootparindent dimension '$trimmed'."
+    footmisc_push_error(mut state, msg.clone())
+    msg
+}
+
+/// Set \multfootsep (default ",").
+pub fn footmisc_set_multfootsep(mut state: FootmiscState, sep: str) {
+    state.multfootsep = sep.clone()
+}
+
+/// Configure per-page resetting via \MakePerPage[start]{counter}.
+pub fn footmisc_make_per_page(mut state: FootmiscState, counter_name: str, start: i64) -> str {
+    let name = cli_trim_reference(counter_name)
+    if name != "footnote" {
+        let msg = "Package footmisc Error: \\MakePerPage only supports counter 'footnote' in BloodTex, got '$name'."
+        footmisc_push_error(mut state, msg.clone())
+        return msg
+    }
+    if start < 1 {
+        let msg = "Package footmisc Error: \\MakePerPage start value must be >= 1."
+        footmisc_push_error(mut state, msg.clone())
+        return msg
+    }
+    state.perpage = true
+    state.perpage_start = start.to_u64()
+    ""
+}
+
+/// Register or overwrite a named footnote symbol set (\DefineFNsymbols[*]).
+/// Returns a warning message when redeclaring an existing set.
+pub fn footmisc_define_symbols(mut state: FootmiscState, name: str, symbols: Vec<str>, starred: bool) -> str {
+    footmisc_ensure_symbols(mut state)
+    let clean_name = cli_trim_reference(name)
+    if clean_name.is_empty() {
+        let msg = "Package footmisc Error: Empty symbol style name in \\DefineFNsymbols."
+        footmisc_push_error(mut state, msg.clone())
+        return msg
+    }
+    let idx = footmisc_find_symbol_set(state, clean_name)
+    if idx < state.symbol_sets.len() {
+        state.symbol_sets[idx] = FootmiscSymbolSet { name: clean_name.clone(), symbols: symbols.clone(), starred }
+        let warn = "Package footmisc Warning: Redeclaring symbol style $clean_name."
+        footmisc_push_warning(mut state, warn.clone())
+        return warn
+    }
+    state.symbol_sets.push(FootmiscSymbolSet { name: clean_name, symbols: symbols.clone(), starred })
+    ""
+}
+
+priv fn footmisc_translate_symbol_token(raw: str) -> str {
+    let trimmed = cli_trim_reference(raw)
+    if trimmed.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '{' || b == '}' {
+            i += 1
+            continue
+        }
+        if b == '\\' && i + 1 < trimmed.len() {
+            if !cli_is_cmd_char(trimmed.byte(i + 1)) {
+                let next = trimmed.byte(i + 1)
+                if next == '|' {
+                    out.push_str("‖")
+                    i += 2
+                    continue
+                }
+                if next == '#' {
+                    out.push_byte('#')
+                    i += 2
+                    continue
+                }
+                if next == 'S' {
+                    out.push_str("§")
+                    i += 2
+                    continue
+                }
+                if next == 'P' {
+                    out.push_str("¶")
+                    i += 2
+                    continue
+                }
+                let step = 1 + uni_utf8_len(trimmed, i + 1)
+                out.push_str(trimmed[i + 1..i + step])
+                i += step
+                continue
+            }
+            let j = i + 1
+            while j < trimmed.len() && cli_is_cmd_char(trimmed.byte(j)) { j += 1 }
+            let cmd = trimmed[i + 1..j]
+            if cmd == "textasteriskcentered" { out.push_byte('*') }
+            else if cmd == "textdagger" || cmd == "dag" || cmd == "dagger" { out.push_str("†") }
+            else if cmd == "textdaggerdbl" || cmd == "ddag" || cmd == "ddagger" { out.push_str("‡") }
+            else if cmd == "textsection" || cmd == "S" || cmd == "mathsection" { out.push_str("§") }
+            else if cmd == "textparagraph" || cmd == "P" || cmd == "mathparagraph" { out.push_str("¶") }
+            else if cmd == "textbardbl" { out.push_str("‖") }
+            else {
+                out.push_byte('\\')
+                out.push_str(cmd)
+            }
+            i = j
+            continue
+        }
+        let step = uni_utf8_len(trimmed, i)
+        out.push_str(trimmed[i..i + step])
+        i += step
+    }
+    out.into_str_lossy()
+}
+
+priv fn footmisc_parse_symbol_list(raw_list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw_list.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw_list.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+            continue
+        }
+        if b == '{' {
+            let (ok, grp, after) = cli_read_braced(raw_list, i)
+            if ok {
+                let sym = footmisc_translate_symbol_token(grp)
+                if !sym.is_empty() { out.push(sym) }
+                i = after
+                continue
+            }
+        }
+        if b == '\\' && i + 1 < n {
+            if !cli_is_cmd_char(raw_list.byte(i + 1)) {
+                let step = 1 + uni_utf8_len(raw_list, i + 1)
+                out.push(footmisc_translate_symbol_token(raw_list[i..i + step]))
+                i += step
+                continue
+            }
+            let j = i + 1
+            while j < n && cli_is_cmd_char(raw_list.byte(j)) { j += 1 }
+            out.push(footmisc_translate_symbol_token(raw_list[i..j]))
+            i = j
+            continue
+        }
+        let step = uni_utf8_len(raw_list, i)
+        out.push(raw_list[i..i + step].clone())
+        i += step
+    }
+    out
+}
+
+priv fn footmisc_parse_symbol_pairs(raw_pairs: str) -> Vec<str> {
+    let tokens = footmisc_parse_symbol_list(raw_pairs)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i + 1 < tokens.len() {
+        out.push(tokens[i].clone())
+        i += 2
+    }
+    if i < tokens.len() {
+        out.push(tokens[i].clone())
+    }
+    out
+}
+
+/// Register a named symbol set from TeX list syntax, e.g. `* {**} {***} {****}`.
+pub fn footmisc_define_symbols_from_tex(mut state: FootmiscState, name: str, raw_list: str, starred: bool) -> str {
+    let symbols = footmisc_parse_symbol_list(raw_list)
+    footmisc_define_symbols(mut state, name, symbols, starred)
+}
+
+/// Register a named symbol set from \DefineFNsymbolsTM text/math pair syntax.
+pub fn footmisc_define_symbols_tm_from_tex(mut state: FootmiscState, name: str, raw_pairs: str, starred: bool) -> str {
+    let symbols = footmisc_parse_symbol_pairs(raw_pairs)
+    footmisc_define_symbols(mut state, name, symbols, starred)
+}
+
+/// Apply \renewcommand{\thefootnote}{...} transitions relevant to footmisc.
+pub fn footmisc_apply_thefootnote(mut state: FootmiscState, raw_def: str) {
+    if raw_def.contains("\\fnsymbol") || raw_def.contains("\\@fnsymbol") {
+        state.symbol_mode = true
+    } else if raw_def.contains("\\arabic") {
+        state.symbol_mode = false
+    }
+}
+
+/// Record any \label{...} declarations found in a footnote body with its mark.
+pub fn footmisc_record_labels_in_body(mut labels: Vec<FootmiscLabelRef>, body: str, mark: str) {
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        let b = body.byte(i)
+        if b == '%' {
+            while i < n && body.byte(i) != '\n' && body.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if b == '\\' && i + 1 < n {
+            if !cli_is_cmd_char(body.byte(i + 1)) {
+                i += 1 + uni_utf8_len(body, i + 1)
+                continue
+            }
+            let j = i + 1
+            while j < n && cli_is_cmd_char(body.byte(j)) { j += 1 }
+            let cmd = body[i + 1..j]
+            if cmd == "label" {
+                let (ok, label_raw, after) = cli_read_braced(body, j)
+                if ok {
+                    let lbl = cli_trim_reference(label_raw)
+                    if !lbl.is_empty() {
+                        let found = false
+                        let k: u64 = 0
+                        while k < labels.len() {
+                            if labels[k].label == lbl {
+                                labels[k].mark = mark.clone()
+                                found = true
+                                break
+                            }
+                            k += 1
+                        }
+                        if !found {
+                            labels.push(FootmiscLabelRef { label: lbl, mark: mark.clone() })
+                        }
+                    }
+                    i = after
+                    continue
+                }
+            }
+            i = j
+            continue
+        }
+        i += uni_utf8_len(body, i)
+    }
+}
+
+/// Select the active footnote symbol style (\setfnsymbol{name}).
+pub fn footmisc_set_fnsymbol(mut state: FootmiscState, name: str) -> str {
+    footmisc_ensure_symbols(mut state)
+    let clean = cli_trim_reference(name)
+    let idx = footmisc_find_symbol_set(state, clean)
+    if idx >= state.symbol_sets.len() {
+        let msg = "Package footmisc Error: Symbol style \"$clean\" not known."
+        footmisc_push_error(mut state, msg.clone())
+        return msg
+    }
+    state.symbol_style = clean
+    ""
+}
+
+pub fn footmisc_set_counter(mut state: FootmiscState, value: u64) {
+    state.counter = value
+}
+
+pub fn footmisc_add_counter(mut state: FootmiscState, delta: i64) {
+    let next = state.counter.to_i64() + delta
+    state.counter = if next > 0 { next.to_u64() } else { 0 }
+}
+
+/// Clear multiple-footnote adjacency after body text, whitespace, or \footnotetext.
+pub fn footmisc_reset_multiple(mut state: FootmiscState) {
+    state.last_was_mark = false
+}
+
+/// Format an explicit counter value according to active symbol / symbol* settings.
+pub fn footmisc_format_mark(mut state: FootmiscState, value: u64) -> FootmiscMarkResult {
+    footmisc_ensure_symbols(mut state)
+    if !state.symbol_mode {
+        return FootmiscMarkResult { text: footmisc_u64_str(value), error: "", warning: "" }
+    }
+    // Matches LaTeX \ifcase 0 (empty output).
+    if value == 0 {
+        return FootmiscMarkResult { text: "", error: "", warning: "" }
+    }
+    let idx = footmisc_find_symbol_set(state, state.symbol_style)
+    if idx >= state.symbol_sets.len() {
+        let style = state.symbol_style.clone()
+        let msg = "Package footmisc Error: Symbol style \"$style\" not known."
+        footmisc_push_error(mut state, msg.clone())
+        return FootmiscMarkResult { text: "", error: msg, warning: "" }
+    }
+    let set = state.symbol_sets[idx]
+    if value <= set.symbols.len() {
+        return FootmiscMarkResult { text: set.symbols[value - 1].clone(), error: "", warning: "" }
+    }
+    if !set.starred && state.robust {
+        let warn = "Footnote number $value out of range"
+        state.out_of_range_warning = true
+        footmisc_push_warning(mut state, warn.clone())
+        return FootmiscMarkResult { text: footmisc_u64_str(value), error: "", warning: warn }
+    }
+    let err = "LaTeX Error: Counter too large."
+    footmisc_push_error(mut state, err.clone())
+    FootmiscMarkResult { text: "", error: err, warning: "" }
+}
+
+/// Format the current footnote counter value.
+pub fn footmisc_format_thefootnote(mut state: FootmiscState) -> FootmiscMarkResult {
+    footmisc_format_mark(mut state, state.counter)
+}
+
+/// Advance page state for perpage footnote numbering.
+/// Resets the counter to (perpage_start - 1) when entering a new page.
+pub fn footmisc_begin_page(mut state: FootmiscState, page_no: u64) {
+    if !state.perpage { return }
+    if !state.perpage_initialized || page_no != state.last_page {
+        state.counter = if state.perpage_start > 0 { state.perpage_start - 1 } else { 0 }
+        state.last_page = page_no
+        state.perpage_initialized = true
+    }
+}
+
+/// Compute the semantic action for a \footnote, \footnotemark, or \footnotetext.
+/// Call this instead of incrementing footnote_no directly in layout.blood.
+pub fn footmisc_step_note(
+    mut state: FootmiscState,
+    page_no: u64,
+    has_opt: bool,
+    opt_raw: str,
+    moving: bool,
+    emit_mark: bool,
+    has_body: bool,
+) -> FootmiscNoteAction {
+    // Under stable, \footnote and \footnotemark are suppressed in moving arguments.
+    if state.stable && moving && emit_mark {
+        return FootmiscNoteAction { suppressed: true }
+    }
+
+    let multiple_sep = ""
+    if emit_mark {
+        if state.multiple && state.last_was_mark {
+            multiple_sep = state.multfootsep.clone()
+        }
+        if !has_opt {
+            footmisc_begin_page(mut state, page_no)
+            state.counter += 1
+        }
+    }
+
+    let number = if has_opt {
+        tab_parse_u64(cli_trim_reference(opt_raw))
+    } else if state.counter > 0 {
+        state.counter
+    } else {
+        1
+    }
+
+    let fmt = footmisc_format_mark(mut state, number)
+
+    // Only emitted marks arm the multiple-footnote separator; \footnotetext clears it.
+    state.last_was_mark = emit_mark
+
+    FootmiscNoteAction {
+        suppressed: false,
+        multiple_sep,
+        emit_mark,
+        has_body,
+        number,
+        mark: fmt.text,
+        error: fmt.error,
+        warning: fmt.warning,
+    }
+}
+
+priv fn footmisc_page_counter_lookup(pages: Vec<u64>, counts: Vec<u64>, page: u64) -> u64 {
+    let i: u64 = 0
+    while i < pages.len() {
+        if pages[i] == page { return i }
+        i += 1
+    }
+    pages.len()
+}
+
+/// Multi-pass per-page recomputation for footnote records once final settled page
+/// numbers are known (handles non-monotonic page order from floats or reflow).
+pub fn footmisc_resolve_perpage_records(
+    mut state: FootmiscState,
+    mut records: Vec<FootmiscNoteRecord>,
+    settled_pages: Vec<u64>,
+) {
+    let pages: Vec<u64> = []
+    let counts: Vec<u64> = []
+    let base = if state.perpage_start > 0 { state.perpage_start - 1 } else { 0 }
+    let global_counter: u64 = 0
+
+    let i: u64 = 0
+    while i < records.len() {
+        if i < settled_pages.len() {
+            records[i].page = settled_pages[i]
+        }
+        if records[i].suppressed {
+            i += 1
+            continue
+        }
+        let number: u64 = 0
+        if records[i].explicit {
+            number = records[i].explicit_value
+        } else if records[i].has_mark {
+            if state.perpage {
+                let p = records[i].page
+                let slot = footmisc_page_counter_lookup(pages, counts, p)
+                if slot >= pages.len() {
+                    pages.push(p)
+                    counts.push(base + 1)
+                    number = base + 1
+                } else {
+                    counts[slot] += 1
+                    number = counts[slot]
+                }
+            } else {
+                global_counter += 1
+                number = global_counter
+            }
+        } else {
+            // \footnotetext reuses the most recent counter value on its page (or global).
+            if state.perpage {
+                let slot = footmisc_page_counter_lookup(pages, counts, records[i].page)
+                number = if slot < counts.len() { counts[slot] } else { base + 1 }
+            } else {
+                number = if global_counter > 0 { global_counter } else { 1 }
+            }
+        }
+        records[i].number = number
+        let fmt = footmisc_format_mark(mut state, number)
+        records[i].mark = fmt.text
+        i += 1
+    }
+}
+
+/// Resolve \footnotemargin in hundredths of a PDF point at the footnote font size.
+pub fn footmisc_resolve_margin_x100(state: FootmiscState, note_size_pt: u64) -> i64 {
+    if state.margin_mode == FOOTMISC_MARGIN_FLUSH {
+        return 0
+    }
+    if state.margin_mode == FOOTMISC_MARGIN_MARGINAL {
+        return -(note_size_pt * 80).to_i64()
+    }
+    if state.margin_mode == FOOTMISC_MARGIN_EXPLICIT {
+        return state.margin_x100
+    }
+    // Standard LaTeX / footmisc default: 1.8em in the footnote font.
+    (note_size_pt * 180).to_i64()
+}
+
+/// Compute exact footnote marker and body placement geometry for layout_prepare_note.
+pub fn footmisc_note_layout_spec(
+    state: FootmiscState,
+    note_size_pt: u64,
+    baseline_x100: u64,
+    mark_width_x100: u64,
+) -> FootmiscNoteLayoutSpec {
+    let margin = footmisc_resolve_margin_x100(state, note_size_pt)
+    let mark_x: i64 = 0
+    let mark_box: u64 = 0
+    let right_aligned = false
+    let first_indent: u64 = 0
+    let hang_indent: u64 = 0
+    let hang_parskip: u64 = 0
+    let hang_parindent: u64 = 0
+
+    if state.hang {
+        // latex-lab-footnotes.dtx: \ifdim\footnotemargin>\z@ -> hb@xt@\footnotemargin{\@makefnmark\hss}
+        // otherwise natural mark width; \llap places it left of \leftmargin = box width.
+        let box_w = if margin > 0 { margin.to_u64() } else { mark_width_x100 }
+        mark_x = 0
+        mark_box = box_w
+        right_aligned = false
+        first_indent = box_w
+        hang_indent = box_w
+        hang_parskip = if state.hangfootparskip_set { state.hangfootparskip_x100 } else { baseline_x100 / 2 }
+        hang_parindent = state.hangfootparindent_x100
+    } else if margin > 0 {
+        // Right-aligned inside \hb@xt@\footnotemargin{\hss\@makefnmark}; continuation lines start at 0.
+        let m = margin.to_u64()
+        mark_x = if m > mark_width_x100 { (m - mark_width_x100).to_i64() } else { 0 }
+        mark_box = m
+        right_aligned = true
+        first_indent = m
+        hang_indent = 0
+    } else if margin == 0 {
+        // flushmargin: \llap{\@makefnmark}; text starts at 0.
+        mark_x = -(mark_width_x100.to_i64())
+        mark_box = mark_width_x100
+        right_aligned = false
+        first_indent = 0
+        hang_indent = 0
+    } else {
+        // marginal / negative explicit: \llap{\hb@xt@{-\footnotemargin}{\@makefnmark\hss}}.
+        mark_x = margin
+        mark_box = (-margin).to_u64()
+        right_aligned = false
+        first_indent = 0
+        hang_indent = 0
+    }
+
+    FootmiscNoteLayoutSpec {
+        size_pt: note_size_pt,
+        mark_x_x100: mark_x,
+        mark_box_width_x100: mark_box,
+        mark_right_aligned: right_aligned,
+        first_indent_x100: first_indent,
+        hang_indent_x100: hang_indent,
+        hang_parskip_x100: hang_parskip,
+        hang_parindent_x100: hang_parindent,
+        ragged: state.ragged,
+        justify: !state.ragged,
+        line_penalty: if state.ragged { 50 } else { 10 },
+        draw_rule: !state.hide_rule,
+        footins_extra_x100: if state.hide_rule { FOOTMISC_NORULE_SKIP_X100 } else { 0 },
+    }
+}
+
+/// Apply token-level footnote body formatting for active footmisc options.
+pub fn footmisc_format_text_body(body: str, state: FootmiscState) -> str {
+    if state.ragged && !body.contains("\\raggedright") && !body.contains("\\RaggedRight") {
+        let out = std.bytes.Bytes.new()
+        out.push_str("\\raggedright ")
+        out.push_str(body)
+        return out.into_str_lossy()
+    }
+    body.clone()
+}
+
+priv fn footmisc_is_moving_cmd(cmd: str) -> bool {
+    cmd == "part" || cmd == "chapter" || cmd == "section" || cmd == "subsection"
+        || cmd == "subsubsection" || cmd == "paragraph" || cmd == "subparagraph"
+        || cmd == "caption"
+}
+
+pub fn footmisc_lookup_label(labels: Vec<FootmiscLabelRef>, target: str) -> (bool, str) {
+    let i: u64 = 0
+    while i < labels.len() {
+        if labels[i].label == target {
+            return (true, labels[i].mark.clone())
+        }
+        i += 1
+    }
+    (false, "")
+}
+
+priv fn footmisc_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn footmisc_process_stream_inner(
+    mut state: FootmiscState,
+    tex: str,
+    labels: Vec<FootmiscLabelRef>,
+    ctx: GraphicContext,
+    has_ctx: bool,
+    moving: bool,
+    mut page_no: u64,
+    mut records: Vec<FootmiscNoteRecord>,
+    mut errors: Vec<str>,
+    mut warnings: Vec<str>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = tex.len()
+    let i: u64 = 0
+    while i < n {
+        let b = tex.byte(i)
+        if b == '%' {
+            let start = i
+            while i < n && tex.byte(i) != '\n' && tex.byte(i) != '\r' { i += 1 }
+            out.push_str(tex[start..i])
+            continue
+        }
+        if footmisc_is_ws(b) {
+            footmisc_reset_multiple(mut state)
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if b != '\\' || i + 1 >= n {
+            footmisc_reset_multiple(mut state)
+            let step = uni_utf8_len(tex, i)
+            out.push_str(tex[i..i + step])
+            i += step
+            continue
+        }
+        if !cli_is_cmd_char(tex.byte(i + 1)) {
+            footmisc_reset_multiple(mut state)
+            let step = 1 + uni_utf8_len(tex, i + 1)
+            out.push_str(tex[i..i + step])
+            i += step
+            continue
+        }
+        let j = i + 1
+        while j < n && cli_is_cmd_char(tex.byte(j)) { j += 1 }
+        let cmd = tex[i + 1..j]
+
+        if cmd == "clearpage" || cmd == "cleardoublepage" || cmd == "newpage" {
+            footmisc_reset_multiple(mut state)
+            page_no += 1
+            out.push_str(tex[i..j])
+            i = j
+            continue
+        }
+
+        if cmd == "MakePerPage" {
+            let (has_opt, opt, opt_end) = cli_read_opt_bracket(tex, j)
+            let (ok, counter_raw, after) = cli_read_braced(tex, if has_opt { opt_end } else { j })
+            if ok {
+                let start_val: i64 = 1
+                if has_opt {
+                    let (parsed_ok, v) = layout_parse_signed_int(opt)
+                    start_val = if parsed_ok { v } else { 0 }
+                }
+                let err = footmisc_make_per_page(mut state, counter_raw, start_val)
+                if !err.is_empty() { errors.push(err) }
+                footmisc_reset_multiple(mut state)
+                i = after
+                continue
+            }
+        }
+
+        if cmd == "setfnsymbol" {
+            let (ok, style_raw, after) = cli_read_braced(tex, j)
+            if ok {
+                let err = footmisc_set_fnsymbol(mut state, style_raw)
+                if !err.is_empty() { errors.push(err) }
+                footmisc_reset_multiple(mut state)
+                i = after
+                continue
+            }
+        }
+
+        if cmd == "DefineFNsymbols" || cmd == "DefineFNsymbolsTM" {
+            let pos = j
+            let starred = pos < n && tex.byte(pos) == '*'
+            if starred { pos += 1 }
+            let (ok_name, name_raw, a1) = cli_read_braced(tex, pos)
+            let (has_mode, _, a2) = if cmd == "DefineFNsymbols" { cli_read_opt_bracket(tex, a1) } else { (false, "", a1) }
+            let (ok_list, list_raw, after) = cli_read_braced(tex, if has_mode { a2 } else { a1 })
+            if ok_name && ok_list {
+                let warn = if cmd == "DefineFNsymbolsTM" {
+                    footmisc_define_symbols_tm_from_tex(mut state, name_raw, list_raw, starred)
+                } else {
+                    footmisc_define_symbols_from_tex(mut state, name_raw, list_raw, starred)
+                }
+                if !warn.is_empty() {
+                    if warn.starts_with("Package footmisc Error:") { errors.push(warn) }
+                    else { warnings.push(warn) }
+                }
+                footmisc_reset_multiple(mut state)
+                i = after
+                continue
+            }
+        }
+
+        if cmd == "renewcommand" {
+            let (ok_t, target, a1) = footmisc_read_macro_target(tex, j)
+            if ok_t && (target == "\\multfootsep" || target == "\\thefootnote") {
+                let (ok_val, val_raw, after) = cli_read_braced(tex, a1)
+                if ok_val {
+                    if target == "\\multfootsep" {
+                        footmisc_set_multfootsep(mut state, val_raw)
+                    } else {
+                        footmisc_apply_thefootnote(mut state, val_raw)
+                    }
+                    footmisc_reset_multiple(mut state)
+                    i = after
+                    continue
+                }
+            }
+        }
+
+        if has_ctx && cmd == "setlength" {
+            let (ok_name, name_raw, a1) = cli_read_braced(tex, j)
+            let (ok_val, val_raw, after) = cli_read_braced(tex, a1)
+            if ok_name && ok_val {
+                let lname = cli_trim_reference(name_raw)
+                if lname == "\\footnotemargin" || lname == "\\hangfootparskip" || lname == "\\hangfootparindent" {
+                    let err = if lname == "\\footnotemargin" {
+                        footmisc_set_margin(mut state, val_raw, ctx)
+                    } else if lname == "\\hangfootparskip" {
+                        footmisc_set_hangfootparskip(mut state, val_raw, ctx)
+                    } else {
+                        footmisc_set_hangfootparindent(mut state, val_raw, ctx)
+                    }
+                    if !err.is_empty() { errors.push(err) }
+                    footmisc_reset_multiple(mut state)
+                    i = after
+                    continue
+                }
+            }
+        }
+
+        if state.stable && footmisc_is_moving_cmd(cmd) {
+            footmisc_reset_multiple(mut state)
+            out.push_str(tex[i..j])
+            let pos = j
+            if pos < n && tex.byte(pos) == '*' {
+                out.push_byte('*')
+                pos += 1
+            }
+            let (has_opt, opt, opt_end) = cli_read_opt_bracket(tex, pos)
+            if has_opt {
+                out.push_byte('[')
+                out.push_str(footmisc_process_stream_inner(mut state, opt, labels, ctx, has_ctx, true, mut page_no, mut records, mut errors, mut warnings))
+                out.push_byte(']')
+                pos = opt_end
+            }
+            let (ok_body, body, after) = cli_read_braced(tex, pos)
+            if ok_body {
+                out.push_byte('{')
+                out.push_str(footmisc_process_stream_inner(mut state, body, labels, ctx, has_ctx, true, mut page_no, mut records, mut errors, mut warnings))
+                out.push_byte('}')
+                i = after
+                continue
+            }
+            i = pos
+            continue
+        }
+
+        if cmd == "footref" {
+            let (ok, label_raw, after) = cli_read_braced(tex, j)
+            if ok {
+                let label = cli_trim_reference(label_raw)
+                let (found, mark) = footmisc_lookup_label(labels, label)
+                if state.multiple && state.last_was_mark {
+                    out.push_str("\\textsuperscript{")
+                    out.push_str(state.multfootsep)
+                    out.push_byte('}')
+                }
+                if found {
+                    out.push_str("\\textsuperscript{")
+                    out.push_str(mark)
+                    out.push_byte('}')
+                } else {
+                    out.push_str("\\footref{")
+                    out.push_str(label)
+                    out.push_byte('}')
+                }
+                state.last_was_mark = true
+                i = after
+                continue
+            }
+        }
+
+        if cmd == "footnote" || cmd == "footnotemark" || cmd == "footnotetext" {
+            let (has_opt, opt, opt_end) = cli_read_opt_bracket(tex, j)
+            let at = if has_opt { opt_end } else { j }
+            let emit_mark = cmd != "footnotetext"
+            let has_body = cmd != "footnotemark"
+            let (ok, body, after) = if has_body { cli_read_braced(tex, at) } else { (true, "", at) }
+            if ok {
+                let action = footmisc_step_note(mut state, page_no, has_opt, opt, moving, emit_mark, has_body)
+                if !action.error.is_empty() { errors.push(action.error.clone()) }
+                if !action.warning.is_empty() { warnings.push(action.warning.clone()) }
+                let formatted_body = if has_body { footmisc_format_text_body(body, state) } else { "" }
+                let rec_id = state.next_note_id
+                state.next_note_id += 1
+                records.push(FootmiscNoteRecord {
+                    id: rec_id,
+                    page: page_no,
+                    explicit: has_opt,
+                    explicit_value: if has_opt { tab_parse_u64(cli_trim_reference(opt)) } else { 0 },
+                    has_mark: emit_mark,
+                    has_body,
+                    suppressed: action.suppressed,
+                    number: action.number,
+                    mark: action.mark.clone(),
+                    body: formatted_body.clone(),
+                    multiple_sep: action.multiple_sep.clone(),
+                })
+                if !action.suppressed {
+                    if !action.multiple_sep.is_empty() {
+                        out.push_str("\\textsuperscript{")
+                        out.push_str(action.multiple_sep)
+                        out.push_byte('}')
+                    }
+                    out.push_byte('\\')
+                    out.push_str(cmd)
+                    if state.symbol_mode || state.perpage || has_opt {
+                        out.push_byte('[')
+                        out.push_str(action.mark)
+                        out.push_byte(']')
+                    }
+                    if has_body {
+                        out.push_byte('{')
+                        out.push_str(formatted_body)
+                        out.push_byte('}')
+                    }
+                }
+                i = after
+                continue
+            }
+        }
+
+        footmisc_reset_multiple(mut state)
+        out.push_str(tex[i..j])
+        i = j
+    }
+    out.into_str_lossy()
+}
+
+pub fn footmisc_read_dim_assign(src: str, start: u64) -> (bool, str, u64) {
+    let n = src.len()
+    let i = start
+    while i < n && footmisc_is_ws(src.byte(i)) { i += 1 }
+    if i < n && src.byte(i) == '=' {
+        i += 1
+        while i < n && footmisc_is_ws(src.byte(i)) { i += 1 }
+    }
+    let val_start = i
+    while i < n {
+        let b = src.byte(i)
+        if footmisc_is_ws(b) || b == '\\' || b == '}' || b == '%' { break }
+        i += 1
+    }
+    if i == val_start { return (false, "", start) }
+    let val = src[val_start..i].clone()
+    let after = i
+    while after < n && footmisc_is_ws(src.byte(after)) { after += 1 }
+    if after + 6 <= n && src[after..after + 6] == "\\relax" {
+        let next = after + 6
+        if next >= n || !cli_is_cmd_char(src.byte(next)) {
+            after = next
+        }
+    }
+    (true, val, after)
+}
+
+pub fn footmisc_read_macro_target(src: str, start: u64) -> (bool, str, u64) {
+    let n = src.len()
+    let (ok_br, br_raw, after_br) = cli_read_braced(src, start)
+    if ok_br {
+        return (true, cli_trim_reference(br_raw), after_br)
+    }
+    let pos = start
+    while pos < n && footmisc_is_ws(src.byte(pos)) { pos += 1 }
+    if pos < n && src.byte(pos) == '\\' {
+        let k = pos + 1
+        while k < n && cli_is_cmd_char(src.byte(k)) { k += 1 }
+        if k > pos + 1 {
+            return (true, src[pos..k].clone(), k)
+        }
+    }
+    (false, "", start)
+}
+
+/// Scan a document preamble for \PassOptionsToPackage, \usepackage/\RequirePackage
+/// loading `footmisc`, and preamble-level footmisc configuration commands.
+/// Returns an inactive FootmiscState when `footmisc` is not loaded.
+pub fn footmisc_scan_preamble(tex: str, limit: u64, ctx: GraphicContext) -> FootmiscState {
+    let state = FootmiscState {}
+    if limit == 0 { return state }
+    let n = if limit <= tex.len() { limit } else { tex.len() }
+    let pre = tex[0..n]
+    let passed: Vec<str> = []
+    let loaded_opts = ""
+    let i: u64 = 0
+    while i < n {
+        let b = pre.byte(i)
+        if b == '%' {
+            while i < n && pre.byte(i) != '\n' && pre.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if b != '\\' || i + 1 >= n {
+            i += uni_utf8_len(pre, i)
+            continue
+        }
+        if !cli_is_cmd_char(pre.byte(i + 1)) {
+            i += 1 + uni_utf8_len(pre, i + 1)
+            continue
+        }
+        let j = i + 1
+        while j < n && cli_is_cmd_char(pre.byte(j)) { j += 1 }
+        let cmd = pre[i + 1..j]
+
+        if cmd == "PassOptionsToPackage" {
+            let (ok_o, opts_raw, a1) = cli_read_braced(pre, j)
+            let (ok_t, target_raw, after) = cli_read_braced(pre, a1)
+            if ok_o && ok_t {
+                let targets = pkg_split_names(target_raw)
+                let ti: u64 = 0
+                while ti < targets.len() {
+                    if targets[ti] == "footmisc" {
+                        let part = cli_trim_reference(opts_raw)
+                        if !part.is_empty() {
+                            passed.push(part)
+                        }
+                    }
+                    ti += 1
+                }
+                i = after
+                continue
+            }
+        } else if cmd == "usepackage" || cmd == "RequirePackage" {
+            let (has_opt, opt_raw, a1) = cli_read_opt_bracket(pre, j)
+            let (ok_p, names_raw, after) = cli_read_braced(pre, if has_opt { a1 } else { j })
+            if ok_p {
+                let names = pkg_split_names(names_raw)
+                let ni: u64 = 0
+                while ni < names.len() {
+                    if names[ni] == "footmisc" {
+                        let merged = std.bytes.Bytes.new()
+                        let pi: u64 = 0
+                        while pi < passed.len() {
+                            if !merged.is_empty() { merged.push_byte(',') }
+                            merged.push_str(passed[pi])
+                            pi += 1
+                        }
+                        let cur_opt = cli_trim_reference(opt_raw)
+                        if !cur_opt.is_empty() {
+                            if !merged.is_empty() { merged.push_byte(',') }
+                            merged.push_str(cur_opt)
+                        }
+                        let eff_opts = merged.into_str_lossy()
+                        if !state.active {
+                            let (init, _) = footmisc_init_state(eff_opts.clone())
+                            state = init
+                            loaded_opts = eff_opts
+                        } else if !eff_opts.is_empty() && eff_opts != loaded_opts {
+                            footmisc_push_error(mut state, "Package footmisc Error: Option clash for package 'footmisc'.")
+                        }
+                    }
+                    ni += 1
+                }
+                i = after
+                continue
+            }
+        } else if state.active && cmd == "MakePerPage" {
+            let (has_opt, opt, a1) = cli_read_opt_bracket(pre, j)
+            let (ok_c, counter_raw, after) = cli_read_braced(pre, if has_opt { a1 } else { j })
+            if ok_c {
+                let start_val: i64 = 1
+                if has_opt {
+                    let (parsed_ok, v) = layout_parse_signed_int(opt)
+                    start_val = if parsed_ok { v } else { 0 }
+                }
+                let _ = footmisc_make_per_page(mut state, counter_raw, start_val)
+                i = after
+                continue
+            }
+        } else if state.active && cmd == "setfnsymbol" {
+            let (ok_s, style_raw, after) = cli_read_braced(pre, j)
+            if ok_s {
+                let _ = footmisc_set_fnsymbol(mut state, style_raw)
+                i = after
+                continue
+            }
+        } else if state.active && (cmd == "DefineFNsymbols" || cmd == "DefineFNsymbolsTM") {
+            let pos = j
+            let starred = pos < n && pre.byte(pos) == '*'
+            if starred { pos += 1 }
+            let (ok_n, name_raw, a1) = cli_read_braced(pre, pos)
+            let (has_m, _, a2) = if cmd == "DefineFNsymbols" { cli_read_opt_bracket(pre, a1) } else { (false, "", a1) }
+            let (ok_l, list_raw, after) = cli_read_braced(pre, if has_m { a2 } else { a1 })
+            if ok_n && ok_l {
+                if cmd == "DefineFNsymbolsTM" {
+                    let _ = footmisc_define_symbols_tm_from_tex(mut state, name_raw, list_raw, starred)
+                } else {
+                    let _ = footmisc_define_symbols_from_tex(mut state, name_raw, list_raw, starred)
+                }
+                i = after
+                continue
+            }
+        } else if state.active && cmd == "renewcommand" {
+            let (ok_t, target, a1) = footmisc_read_macro_target(pre, j)
+            if ok_t && (target == "\\multfootsep" || target == "\\hangfootparskip" || target == "\\hangfootparindent" || target == "\\thefootnote") {
+                let (ok_v, val_raw, after) = cli_read_braced(pre, a1)
+                if ok_v {
+                    if target == "\\multfootsep" {
+                        footmisc_set_multfootsep(mut state, val_raw)
+                    } else if target == "\\hangfootparskip" {
+                        let _ = footmisc_set_hangfootparskip(mut state, val_raw, ctx)
+                    } else if target == "\\hangfootparindent" {
+                        let _ = footmisc_set_hangfootparindent(mut state, val_raw, ctx)
+                    } else {
+                        footmisc_apply_thefootnote(mut state, val_raw)
+                    }
+                    i = after
+                    continue
+                }
+            }
+        } else if state.active && cmd == "setlength" {
+            let (ok_l, name_raw, a1) = cli_read_braced(pre, j)
+            let (ok_v, val_raw, after) = cli_read_braced(pre, a1)
+            if ok_l && ok_v {
+                let lname = cli_trim_reference(name_raw)
+                if lname == "\\footnotemargin" {
+                    let _ = footmisc_set_margin(mut state, val_raw, ctx)
+                    i = after
+                    continue
+                } else if lname == "\\hangfootparskip" {
+                    let _ = footmisc_set_hangfootparskip(mut state, val_raw, ctx)
+                    i = after
+                    continue
+                } else if lname == "\\hangfootparindent" {
+                    let _ = footmisc_set_hangfootparindent(mut state, val_raw, ctx)
+                    i = after
+                    continue
+                }
+            }
+        } else if state.active && cmd == "footnotemargin" {
+            let (ok_d, val_raw, after) = footmisc_read_dim_assign(pre, j)
+            if ok_d {
+                let _ = footmisc_set_margin(mut state, val_raw, ctx)
+                i = after
+                continue
+            }
+        }
+        i = j
+    }
+    state
+}
+
+/// Token-format a TeX stream under active footmisc options (symbol/symbol*,
+/// perpage, multiple, stable, ragged, \MakePerPage, \setfnsymbol,
+/// \DefineFNsymbols, \multfootsep, \footnotemargin, \footref).
+pub fn footmisc_process_tex_stream(
+    mut state: FootmiscState,
+    tex: str,
+    labels: Vec<FootmiscLabelRef>,
+    ctx: GraphicContext,
+    has_ctx: bool,
+) -> FootmiscStreamResult {
+    footmisc_ensure_symbols(mut state)
+    let page_no: u64 = 1
+    let records: Vec<FootmiscNoteRecord> = []
+    let errors: Vec<str> = []
+    let warnings: Vec<str> = []
+    let text = footmisc_process_stream_inner(
+        mut state, tex, labels, ctx, has_ctx, false,
+        mut page_no, mut records, mut errors, mut warnings,
+    )
+    FootmiscStreamResult { text, records, errors, warnings }
+}
+
+test "footmisc option parser enforces declaration order and rejects unsupported options" {
+    let (s1, err1) = footmisc_init_state("symbol,symbol*,marginal,flushmargin,hang,norule,ragged,perpage,stable,multiple")
+    assert err1.is_empty()
+    assert s1.symbol_mode && s1.robust && s1.symbol_style == "lamport*-robust"
+    assert s1.margin_mode == FOOTMISC_MARGIN_FLUSH
+    assert s1.hang && s1.hide_rule && s1.ragged && s1.perpage && s1.stable && s1.multiple
+
+    // Real footmisc names use hang/para; hanging/paragraph are unknown options.
+    let (_, bad_hang) = footmisc_init_state("hanging")
+    assert bad_hang.contains("Unknown option 'hanging'")
+    let (_, bad_para_name) = footmisc_init_state("paragraph")
+    assert bad_para_name.contains("Unknown option 'paragraph'")
+    let (_, bad_val) = footmisc_init_state("symbol=wiley")
+    assert bad_val.contains("does not take a value")
+
+    // Recognized unsupported options return explicit errors instead of no-ops.
+    let (s_para, err_para) = footmisc_init_state("para")
+    assert err_para.contains("not supported by BloodTex")
+    assert s_para.unsupported_options.len() == 1 && s_para.unsupported_options[0] == "para"
+
+    let (s_conflict, err_conflict) = footmisc_init_state("para,side")
+    assert err_conflict.contains("incompatible")
+    assert s_conflict.unsupported_options.len() == 2
+
+    let (_, err_bottom) = footmisc_init_state("bottom,abovefloats,splitrule,moveskip")
+    assert err_bottom.contains("not supported by BloodTex")
+}
+
+test "footmisc formats built-in and custom symbol sets with robust fallback" {
+    let (strict, err) = footmisc_init_state("symbol")
+    assert err.is_empty()
+    assert footmisc_format_mark(mut strict, 0).text.is_empty()
+    assert footmisc_format_mark(mut strict, 1).text == "*"
+    assert footmisc_format_mark(mut strict, 2).text == "†"
+    assert footmisc_format_mark(mut strict, 16).text == "¶¶¶"
+    assert footmisc_format_mark(mut strict, 17).error.contains("Counter too large")
+
+    let (rob, err2) = footmisc_init_state("symbol*")
+    assert err2.is_empty()
+    assert footmisc_format_mark(mut rob, 6).text == "‖"
+    let overflow = footmisc_format_mark(mut rob, 17)
+    assert overflow.text == "17"
+    assert overflow.warning.contains("out of range")
+    assert overflow.error.is_empty()
+    assert rob.out_of_range_warning
+
+    assert footmisc_set_fnsymbol(mut rob, "wiley").is_empty()
+    assert footmisc_format_mark(mut rob, 2).text == "**"
+    assert footmisc_format_mark(mut rob, 8).text == "8"
+    assert footmisc_set_fnsymbol(mut rob, "chicago").is_empty()
+    assert footmisc_format_mark(mut rob, 6).text == "#"
+    assert footmisc_set_fnsymbol(mut rob, "bringhurst").is_empty()
+    assert footmisc_format_mark(mut rob, 6).text == "¶"
+    assert footmisc_set_fnsymbol(mut rob, "nonexistent").contains("not known")
+
+    assert footmisc_define_symbols_from_tex(mut strict, "stars", "* {**} {***} {****}", false).is_empty()
+    assert footmisc_set_fnsymbol(mut strict, "stars").is_empty()
+    assert footmisc_format_mark(mut strict, 3).text == "***"
+    let redecl = footmisc_define_symbols_from_tex(mut strict, "stars*", "* {**} {\\textdagger}", true)
+    assert redecl.is_empty()
+    assert footmisc_set_fnsymbol(mut strict, "stars*").is_empty()
+    assert footmisc_format_mark(mut strict, 3).text == "†"
+    assert footmisc_format_mark(mut strict, 4).error.contains("Counter too large")
+}
+
+test "footmisc perpage resets across pages and recomputes settled pages" {
+    let (state, err) = footmisc_init_state("perpage")
+    assert err.is_empty()
+    assert footmisc_make_per_page(mut state, "section", 1).contains("only supports counter 'footnote'")
+    assert footmisc_make_per_page(mut state, "footnote", 0).contains(">= 1")
+    assert footmisc_make_per_page(mut state, "footnote", 5).is_empty()
+
+    let a1 = footmisc_step_note(mut state, 1, false, "", false, true, true)
+    let a2 = footmisc_step_note(mut state, 1, true, "9", false, true, true)
+    let a3 = footmisc_step_note(mut state, 1, false, "", false, true, true)
+    let b1 = footmisc_step_note(mut state, 2, false, "", false, true, true)
+    assert a1.number == 5 && a2.number == 9 && a3.number == 6 && b1.number == 5
+
+    // Multi-pass settlement handles non-monotonic pages (e.g. deferred floats).
+    let (pp, _) = footmisc_init_state("perpage,symbol*")
+    let records: Vec<FootmiscNoteRecord> = [
+        FootmiscNoteRecord { id: 1, page: 1, has_mark: true, has_body: true },
+        FootmiscNoteRecord { id: 2, page: 1, has_mark: true, has_body: true },
+        FootmiscNoteRecord { id: 3, page: 2, has_mark: true, has_body: true },
+        FootmiscNoteRecord { id: 4, page: 1, has_mark: true, has_body: true },
+    ]
+    footmisc_resolve_perpage_records(mut pp, mut records, [1, 2, 2, 1])
+    assert records[0].number == 1 && records[0].mark == "*"
+    assert records[1].number == 1 && records[1].mark == "*"
+    assert records[2].number == 2 && records[2].mark == "†"
+    assert records[3].number == 2 && records[3].mark == "†"
+}
+
+test "footmisc layout specs match hang, marginal, flushmargin, norule, and ragged" {
+    let ctx = GraphicContext { width: 468, size: 8, line: 46800, column: 46800, text: 46800, height: 64800, sheet_w: 61200, sheet_h: 79200 }
+    let (def, _) = footmisc_init_state("")
+    let ds = footmisc_note_layout_spec(def, 8, 950, 400)
+    assert ds.first_indent_x100 == 1440 && ds.hang_indent_x100 == 0
+    assert ds.mark_x_x100 == 1040 && ds.mark_right_aligned && ds.draw_rule && ds.justify
+
+    let (hang, _) = footmisc_init_state("hang,norule,ragged")
+    let hs = footmisc_note_layout_spec(hang, 8, 1000, 400)
+    assert hs.first_indent_x100 == 1440 && hs.hang_indent_x100 == 1440
+    assert hs.mark_x_x100 == 0 && !hs.mark_right_aligned
+    assert hs.hang_parskip_x100 == 500 && hs.hang_parindent_x100 == 0
+    assert !hs.draw_rule && hs.footins_extra_x100 == FOOTMISC_NORULE_SKIP_X100
+    assert hs.ragged && !hs.justify && hs.line_penalty == 50
+
+    let (marg, _) = footmisc_init_state("marginal")
+    let ms = footmisc_note_layout_spec(marg, 10, 1200, 450)
+    assert ms.mark_x_x100 == -800 && ms.mark_box_width_x100 == 800
+    assert ms.first_indent_x100 == 0 && ms.hang_indent_x100 == 0
+
+    let (flush, _) = footmisc_init_state("flushmargin")
+    let fs = footmisc_note_layout_spec(flush, 10, 1200, 450)
+    assert fs.mark_x_x100 == -450 && fs.first_indent_x100 == 0
+
+    // text_dimension converts TeX pt (1/72.27 in) to PDF bp x100 (16 * 7200 / 7227 = 1594).
+    assert footmisc_set_margin(mut hang, "2em", ctx).is_empty()
+    let custom = footmisc_note_layout_spec(hang, 8, 1000, 400)
+    assert custom.first_indent_x100 == 1594 && custom.hang_indent_x100 == 1594
+}
+
+test "footmisc token stream handles multiple, footref, stable, and ragged" {
+    let ctx = GraphicContext { width: 468, size: 10, line: 46800, column: 46800, text: 46800, height: 64800, sheet_w: 61200, sheet_h: 79200 }
+    let (state, err) = footmisc_init_state("multiple,stable,ragged")
+    assert err.is_empty()
+    let labels: Vec<FootmiscLabelRef> = [FootmiscLabelRef { label: "fn:a", mark: "1" }]
+    let tex = "\\section[Short\\footnote{drop}]{Long\\footnote{drop2}}Word\\footnote{A}\\footnote{B}\\footref{fn:a} gap\\footnote{C}\\footnotetext{F}\\footnote{D}"
+    let res = footmisc_process_tex_stream(mut state, tex, labels, ctx, true)
+    assert res.errors.is_empty()
+    assert !res.text.contains("drop")
+    assert res.text.contains("\\footnote{\\raggedright A}\\textsuperscript{,}\\footnote{\\raggedright B}\\textsuperscript{,}\\textsuperscript{1}")
+    assert res.text.contains("gap\\footnote{\\raggedright C}")
+    assert res.text.contains("\\footnotetext{\\raggedright F}\\footnote{\\raggedright D}")
+    assert res.records[0].suppressed && res.records[1].suppressed
+    assert res.records[2].number == 1 && res.records[2].multiple_sep.is_empty()
+    assert res.records[3].number == 2 && res.records[3].multiple_sep == ","
+    assert res.records[4].number == 3 && res.records[4].multiple_sep.is_empty()
+}
+
+test "footmisc stream supports MakePerPage, multfootsep, comments, and symbol*" {
+    let ctx = GraphicContext { width: 468, size: 10, line: 46800, column: 46800, text: 46800, height: 64800, sheet_w: 61200, sheet_h: 79200 }
+    let (state, err) = footmisc_init_state("symbol*,perpage,multiple")
+    assert err.is_empty()
+    let tex = "\\renewcommand{\\multfootsep}{;}\\MakePerPage{footnote}% \\footnote{ignored}\nA\\footnote{One}\\footnote{Two}\\clearpage B\\footnote{Three}"
+    let res = footmisc_process_tex_stream(mut state, tex, [], ctx, true)
+    assert res.errors.is_empty()
+    assert res.text.contains("% \\footnote{ignored}")
+    assert res.text.contains("A\\footnote[*]{One}\\textsuperscript{;}\\footnote[†]{Two}")
+    assert res.text.contains("\\clearpage B\\footnote[*]{Three}")
+    assert res.records.len() == 3
+    assert res.records[0].mark == "*" && res.records[1].mark == "†" && res.records[2].mark == "*"
+}
+
+test "footmisc scans preamble options, commands, clashes, and footnote labels" {
+    let ctx = GraphicContext { width: 344, size: 8, line: 34400, column: 34400, text: 34400, height: 55000, sheet_w: 61200, sheet_h: 79200 }
+    let absent = "\\documentclass{article}\\usepackage{amsmath}\\begin{document}Hi\\footnote{A}\\end{document}"
+    assert !footmisc_scan_preamble(absent, absent.len(), ctx).active
+
+    let pre = "\\documentclass{article}\n\\PassOptionsToPackage{hang,norule}{footmisc}\n\\usepackage[symbol*,perpage,multiple]{amsmath,footmisc}\n\\DefineFNsymbolsTM{pairs}{\\textasteriskcentered * \\textdagger \\dagger}\n\\setfnsymbol{pairs}\n\\MakePerPage[5]{footnote}\n\\footnotemargin=2em\\relax\n\\renewcommand\\multfootsep{;}\n\\begin{document}"
+    let st = footmisc_scan_preamble(pre, pre.len(), ctx)
+    assert st.active && st.errors.is_empty()
+    assert st.hang && st.hide_rule && st.symbol_mode && st.robust && st.perpage && st.multiple
+    assert st.perpage_start == 5 && st.multfootsep == ";"
+    assert st.symbol_style == "pairs"
+    assert st.margin_mode == FOOTMISC_MARGIN_EXPLICIT && st.margin_x100 == 1594
+    assert footmisc_format_mark(mut st, 1).text == "*"
+    assert footmisc_format_mark(mut st, 2).text == "†"
+    assert footmisc_format_mark(mut st, 3).text == "3"
+
+    let clash = "\\usepackage[symbol]{footmisc}\\usepackage[perpage]{footmisc}\\begin{document}"
+    let cs = footmisc_scan_preamble(clash, clash.len(), ctx)
+    assert cs.errors.len() == 1 && cs.errors[0].contains("Option clash")
+
+    let labels: Vec<FootmiscLabelRef> = []
+    footmisc_record_labels_in_body(mut labels, "% \\label{ignored}\nNote \\label{fn:one} text \\label{fn:two}.", "†")
+    let (ok1, m1) = footmisc_lookup_label(labels, "fn:one")
+    let (ok_ig, _) = footmisc_lookup_label(labels, "ignored")
+    assert ok1 && m1 == "†" && !ok_ig
+}

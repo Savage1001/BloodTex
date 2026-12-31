@@ -1,0 +1,1064 @@
+namespace bloodtex
+
+// Native LaTeX2e socket and plug management (base/ltsockets.dtx v0.9g) backed
+// solely by TexStore via tex_assign so group scoping matches TeX semantics.
+//
+// Design:
+//   - All socket state lives in TexStore under "socket:*" keys:
+//       "socket:debug"               TEX_BOOL  (global: g__socket_debug_bool)
+//       "socket:args:<name>"         TEX_COUNT (global: c__socket_<name>_args_int)
+//       "socket:plug:<name>"         TEX_TOKS  (local:  l__socket_<name>_plug_str)
+//       "socket:plugs:<name>"        TEX_TOKS  (local:  l__socket_<name>_plugs_seq,
+//                                               length-prefixed encoding)
+//       "socket:def:<len>:<n>:<p>"   TEX_MACRO (local:  __socket_<n>_plug_<p>:w,
+//                                               \long, non-protected)
+//     Using tex_assign makes \AssignSocketPlug, \NewSocketPlug,
+//     \socket_set_plug:nnn, and \socket_get_plug:nN obey TeX groups
+//     automatically while \DebugSocketsOn/Off stay global and \NewSocket is
+//     restricted to top-level (store.groups.is_empty()).
+//   - primitives.blood owns TexMachine / tex_expand_run, so this module exposes
+//     a small staged API:
+//       1. tex_socket_arg_plan(store, cmd, src, after) parses header arguments
+//          and marks e-expandable args (SOCK_EXPAND_FULL) vs literal args
+//          (SOCK_EXPAND_NONE).
+//       2. tex_socket_dispatch_expanded(store, cmd, args, src, after_header, line)
+//          executes the command; for \UseSocket / \socket_use:* /
+//          \socket_use_expandable:* it consumes the socket's declared arity
+//          arguments from src[after_header..], substitutes them into the active
+//          plug body via tex_substitute, and returns expand: true for on-demand
+//          re-expansion.
+//       3. tex_socket_dispatch(...) wraps both steps without macro expansion.
+
+pub const SOCK_EXPAND_NONE: u8 = 0
+pub const SOCK_EXPAND_FULL: u8 = 1
+
+priv const SOCK_KEY_DEBUG: str = "socket:debug"
+
+pub struct TexSocketArgPlan {
+    pub handled: bool = false,
+    pub next: u64 = 0,
+    pub args: Vec<str> = [],
+    pub modes: Vec<u8> = [],
+    pub error: str = "",
+}
+
+pub struct TexSocketStep {
+    pub next: u64 = 0,
+    pub text: str = "",
+    pub expand: bool = false,
+    pub logs: Vec<str> = [],
+    pub show_stop: bool = false,
+    pub show_cmd: str = "",
+    pub show_name: str = "",
+    pub error: str = "",
+    pub error_help: str = "",
+    pub fatal: bool = false,
+}
+
+// ---------- Internal key and sequence encoding helpers ----------
+
+priv fn sock_args_key(name: str) -> str {
+    "socket:args:$name"
+}
+
+priv fn sock_plug_key(name: str) -> str {
+    "socket:plug:$name"
+}
+
+priv fn sock_plugs_key(name: str) -> str {
+    "socket:plugs:$name"
+}
+
+priv fn sock_def_key(name: str, plug: str) -> str {
+    "socket:def:${name.len()}:$name:$plug"
+}
+
+priv fn sock_encode_seq(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        out.push_u64(item.len())
+        out.push_byte(':')
+        out.push_str(item)
+    }
+    out.into_str_lossy()
+}
+
+priv fn sock_decode_seq(raw: str) -> Vec<str> {
+    let items: Vec<str> = []
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let num_start = i
+        while i < n && raw.byte(i) >= '0' && raw.byte(i) <= '9' { i += 1 }
+        if i == num_start || i >= n || raw.byte(i) != ':' { break }
+        let len: u64 = 0
+        let k = num_start
+        let overflow = false
+        while k < i {
+            let d = (raw.byte(k) - '0').to_u64()
+            if len > (n - i - 1) / 10 + 1 {
+                overflow = true
+                break
+            }
+            len = len * 10 + d
+            k += 1
+        }
+        i += 1
+        if overflow || i + len > n { break }
+        items.push(raw[i..i + len].clone())
+        i += len
+    }
+    items
+}
+
+priv fn sock_join_csv(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(items[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn sock_step_len(src: str, i: u64) -> u64 {
+    let step = uni_utf8_len(src, i)
+    if step == 0 { 1 } else { step }
+}
+
+priv fn sock_trim_ws(s: str) -> str {
+    let lo: u64 = 0
+    let hi = s.len()
+    while lo < hi && uni_is_ascii_ws(s.byte(lo)) { lo += 1 }
+    while hi > lo && uni_is_ascii_ws(s.byte(hi - 1)) { hi -= 1 }
+    if lo >= hi { return "" }
+    s[lo..hi].clone()
+}
+
+priv fn sock_parse_arity(raw: str) -> (bool, u64) {
+    let s = sock_trim_ws(raw)
+    if s.is_empty() { return (false, 0) }
+    let i: u64 = 0
+    if s.byte(0) == '+' {
+        i = 1
+        if i >= s.len() { return (false, 0) }
+    }
+    let val: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return (false, 0) }
+        val = val * 10 + (b - '0').to_u64()
+        if val > 9 { return (false, 0) }
+        i += 1
+    }
+    (true, val)
+}
+
+// ---------- Token scanning and expl3 body normalization ----------
+
+priv fn sock_read_group(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    if !store.special_codes { return cli_read_braced(src, start) }
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || tex_category(store, src.byte(p).to_u64()) != 1 {
+        return (false, "", start)
+    }
+    let i = p + 1
+    let depth: u64 = 1
+    while i < src.len() {
+        let cat = tex_category(store, src.byte(i).to_u64())
+        if cat == 0 {
+            i = tex_command_end(store, src, i)
+            continue
+        }
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 1 {
+            depth += 1
+        } else if cat == 2 {
+            depth -= 1
+            if depth == 0 { return (true, src[p + 1..i].clone(), i + 1) }
+        }
+        i += sock_step_len(src, i)
+    }
+    (false, "", start)
+}
+
+priv fn sock_read_arg(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 { return sock_read_group(store, src, p) }
+    let end = if cat == 0 { tex_command_end(store, src, p) } else { p + sock_step_len(src, p) }
+    (true, src[p..end].clone(), end)
+}
+
+priv fn sock_read_n(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 13 {
+        let end = p + sock_step_len(src, p)
+        let ch = src[p..end]
+        return (true, "active:$ch", end)
+    }
+    if cat != 0 { return (false, "", start) }
+    let end = tex_command_end(store, src, p)
+    (true, src[p + 1..end].clone(), end)
+}
+
+// Normalize plug body tokens recorded under \ExplSyntaxOn (where catcode 32
+// is ignored and '~' has catcode 10) so later display and execution under
+// \ExplSyntaxOff emit real spaces instead of literal '~'.
+priv fn sock_normalize_plug_body(store: TexStore, body: str) -> str {
+    if !store.special_codes || tex_category(store, 32) != 9 {
+        return body.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = body.len()
+    let after_cw = false
+    while i < n {
+        let b = body.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 14 {
+            while i < n && body.byte(i) != 10 && body.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 9 {
+            i += 1
+            continue
+        }
+        if cat == 10 || b == 10 || b == 13 {
+            after_cw = false
+            out.push_byte(' ')
+            i += 1
+            continue
+        }
+        if cat == 0 {
+            let end = tex_command_end(store, body, i)
+            out.push_str(body[i..end])
+            after_cw = i + 1 < end && tex_category(store, body.byte(i + 1).to_u64()) == 11
+            i = end
+            continue
+        }
+        if after_cw && cat == 11 {
+            out.push_byte(' ')
+        }
+        after_cw = false
+        let step = sock_step_len(body, i)
+        let k: u64 = 0
+        while k < step && i + k < n {
+            out.push_byte(body.byte(i + k))
+            k += 1
+        }
+        i += step
+    }
+    out.into_str_lossy()
+}
+
+// ---------- State query helpers ----------
+
+pub fn tex_socket_debug_enabled(store: TexStore) -> bool {
+    let idx = tex_binding(store, SOCK_KEY_DEBUG)
+    idx < store.rows.len() && store.rows[idx].value != 0
+}
+
+pub fn tex_socket_exists(store: TexStore, name: str) -> bool {
+    let idx = tex_binding(store, sock_plug_key(name))
+    idx < store.rows.len()
+}
+
+pub fn tex_socket_arity(store: TexStore, name: str) -> (bool, u64) {
+    if !tex_socket_exists(store, name) { return (false, 0) }
+    let idx = tex_binding(store, sock_args_key(name))
+    if idx >= store.rows.len() || store.rows[idx].value < 0 { return (false, 0) }
+    (true, store.rows[idx].value.to_u64())
+}
+
+pub fn tex_socket_current_plug(store: TexStore, name: str) -> (bool, str) {
+    let idx = tex_binding(store, sock_plug_key(name))
+    if idx >= store.rows.len() { return (false, "") }
+    (true, store.rows[idx].body.clone())
+}
+
+pub fn tex_socket_plugs(store: TexStore, name: str) -> Vec<str> {
+    let idx = tex_binding(store, sock_plugs_key(name))
+    if idx >= store.rows.len() { return [] }
+    sock_decode_seq(store.rows[idx].body)
+}
+
+pub fn tex_socket_plug_exists(store: TexStore, name: str, plug: str) -> bool {
+    let idx = tex_binding(store, sock_def_key(name, plug))
+    idx < store.rows.len()
+}
+
+pub fn tex_socket_plug_assigned(store: TexStore, name: str, plug: str) -> bool {
+    let (ok, cur) = tex_socket_current_plug(store, name)
+    ok && cur == plug
+}
+
+pub fn tex_socket_plug_body(store: TexStore, name: str, plug: str) -> (bool, str) {
+    let idx = tex_binding(store, sock_def_key(name, plug))
+    if idx >= store.rows.len() { return (false, "") }
+    (true, store.rows[idx].body.clone())
+}
+
+priv fn sock_format_meaning(store: TexStore, arity: u64, body: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\\long macro:")
+    let max_args = if arity > 9 { 9 } else { arity }
+    for k in 0..max_args {
+        out.push_byte('#')
+        out.push_u64(k + 1)
+    }
+    out.push_str("->")
+    out.push_str(tex_display_tokens(store, body))
+    out.into_str_lossy()
+}
+
+pub fn tex_socket_format_log(store: TexStore, name: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    lines.push("Socket $name:")
+    if !tex_socket_exists(store, name) {
+        lines.push("Socket is not declared!")
+        return lines
+    }
+    let (_, arity) = tex_socket_arity(store, name)
+    let plugs = tex_socket_plugs(store, name)
+    let (_, cur_plug) = tex_socket_current_plug(store, name)
+    let (_, body) = tex_socket_plug_body(store, name, cur_plug)
+    lines.push("    number of inputs = $arity")
+    lines.push("    available plugs = ${sock_join_csv(plugs)}")
+    lines.push("    current plug = $cur_plug")
+    lines.push("    definition = ${sock_format_meaning(store, arity, body)}")
+    lines.push("")
+    lines
+}
+
+// ---------- Debug and error message helpers (verbatim from ltsockets.dtx) ----------
+
+priv fn sock_push_debug(store: TexStore, mut logs: Vec<str>, msg: str, line: u64) {
+    if !tex_socket_debug_enabled(store) { return }
+    if line > 0 {
+        logs.push("[Sockets] ==> $msg on input line $line")
+    } else {
+        logs.push("[Sockets] ==> $msg")
+    }
+}
+
+priv fn sock_latex_error(next: u64, msg: str, help: str) -> TexSocketStep {
+    let logs: Vec<str> = []
+    logs.push("! LaTeX socket Error: $msg")
+    logs.push(help.clone())
+    TexSocketStep {
+        next,
+        logs,
+        error: msg.clone(),
+        error_help: help.clone(),
+        fatal: false,
+    }
+}
+
+priv fn sock_err_already_declared(next: u64, name: str) -> TexSocketStep {
+    sock_latex_error(
+        next,
+        "Socket '$name' already declared!",
+        "A socket can only be declared once. The name '$name' is already taken. Use \\ShowSocket {$name} to see its definition.",
+    )
+}
+
+priv fn sock_err_undeclared(next: u64, name: str) -> TexSocketStep {
+    sock_latex_error(
+        next,
+        "Socket '$name' undeclared!",
+        "You tried to use a socket that was not declared before.",
+    )
+}
+
+priv fn sock_err_not_top_level(next: u64) -> TexSocketStep {
+    sock_latex_error(
+        next,
+        "Sockets can only be declared at top-level!",
+        "It is not allowed to declare sockets inside a group. Move the declaration to the top-level.",
+    )
+}
+
+priv fn sock_err_plug_already_declared(next: u64, name: str, plug: str) -> TexSocketStep {
+    sock_latex_error(
+        next,
+        "Plug '$plug' for socket '$name' already declared!",
+        "You can't change an existing plug with \\NewSocketPlug and it is normally not sensible to do so. Use the L3 programming layer function \\socket_set_plug:nnn if you really have to.",
+    )
+}
+
+priv fn sock_err_plug_undeclared(next: u64, name: str, plug: str) -> TexSocketStep {
+    sock_latex_error(
+        next,
+        "Plug '$plug' for socket '$name' undeclared!",
+        "The plug name is unknown. Is the name misspelled or did you intend to assign it to a different socket?",
+    )
+}
+
+priv fn sock_fatal(msg: str) -> TexSocketStep {
+    TexSocketStep { error: msg.clone(), fatal: true }
+}
+
+// ---------- Core state mutations (respecting TexStore groups) ----------
+
+priv fn sock_write_plug_def(mut store: TexStore, name: str, plug: str, arity: u64, body: str) {
+    tex_assign(mut store, TexBinding {
+        name: sock_def_key(name, plug),
+        kind: TEX_MACRO,
+        value: CMDHOOK_FLAG_LONG,
+        arity,
+        body: body.clone(),
+    }, false)
+}
+
+priv fn sock_append_plug_name(mut store: TexStore, name: str, plug: str) {
+    let plugs = tex_socket_plugs(store, name)
+    plugs.push(plug.clone())
+    tex_assign(mut store, TexBinding {
+        name: sock_plugs_key(name),
+        kind: TEX_TOKS,
+        body: sock_encode_seq(plugs),
+    }, false)
+}
+
+priv fn sock_new_plug_into(mut store: TexStore, name: str, plug: str, body: str, next: u64, line: u64, mut logs: Vec<str>) -> (bool, TexSocketStep) {
+    if !tex_socket_exists(store, name) {
+        return (false, sock_err_undeclared(next, name))
+    }
+    if tex_socket_plug_exists(store, name, plug) {
+        return (false, sock_err_plug_already_declared(next, name, plug))
+    }
+    let (_, arity) = tex_socket_arity(store, name)
+    sock_write_plug_def(mut store, name, plug, arity, body)
+    sock_append_plug_name(mut store, name, plug)
+    sock_push_debug(store, mut logs, "Plug '$plug' for socket '$name' declared", line)
+    (true, TexSocketStep { next })
+}
+
+priv fn sock_assign_plug_into(mut store: TexStore, name: str, plug: str, next: u64, line: u64, mut logs: Vec<str>) -> (bool, TexSocketStep) {
+    if !tex_socket_exists(store, name) {
+        return (false, sock_err_undeclared(next, name))
+    }
+    if !tex_socket_plug_exists(store, name, plug) {
+        return (false, sock_err_plug_undeclared(next, name, plug))
+    }
+    let (_, old_plug) = tex_socket_current_plug(store, name)
+    sock_push_debug(store, mut logs, "Replacing plug '$old_plug' with '$plug' in socket '$name'", line)
+    tex_assign(mut store, TexBinding {
+        name: sock_plug_key(name),
+        kind: TEX_TOKS,
+        body: plug.clone(),
+    }, false)
+    (true, TexSocketStep { next })
+}
+
+// ---------- Command classification ----------
+
+priv fn sock_is_use_cmd(cmd: str) -> bool {
+    cmd == "UseSocket"
+        || cmd == "socket_use:nw"
+        || cmd == "socket_use:n"
+        || cmd == "socket_use:nn"
+        || cmd == "socket_use:nnn"
+        || cmd == "socket_use:nnnn"
+        || cmd == "socket_use_expandable:nw"
+        || cmd == "socket_use_expandable:n"
+}
+
+priv fn sock_is_expandable_use(cmd: str) -> bool {
+    cmd == "socket_use_expandable:nw" || cmd == "socket_use_expandable:n"
+}
+
+priv fn sock_cond_info(cmd: str) -> (bool, u64, u64, str) {
+    // Returns (matched, kind: 1=exist 2=plug_exist 3=plug_assigned, name_args, form).
+    if cmd == "IfSocketExistsTF" || cmd == "socket_if_exist:nTF" { return (true, 1, 1, "TF") }
+    if cmd == "IfSocketExistsT" || cmd == "socket_if_exist:nT" { return (true, 1, 1, "T") }
+    if cmd == "IfSocketExistsF" || cmd == "socket_if_exist:nF" { return (true, 1, 1, "F") }
+    if cmd == "socket_if_exist_p:n" { return (true, 1, 1, "p") }
+
+    if cmd == "IfSocketPlugExistsTF" || cmd == "socket_if_plug_exist:nnTF" { return (true, 2, 2, "TF") }
+    if cmd == "IfSocketPlugExistsT" || cmd == "socket_if_plug_exist:nnT" { return (true, 2, 2, "T") }
+    if cmd == "IfSocketPlugExistsF" || cmd == "socket_if_plug_exist:nnF" { return (true, 2, 2, "F") }
+    if cmd == "socket_if_plug_exist_p:nn" { return (true, 2, 2, "p") }
+
+    if cmd == "IfSocketPlugAssignedTF" || cmd == "socket_if_plug_assigned:nnTF" { return (true, 3, 2, "TF") }
+    if cmd == "IfSocketPlugAssignedT" || cmd == "socket_if_plug_assigned:nnT" { return (true, 3, 2, "T") }
+    if cmd == "IfSocketPlugAssignedF" || cmd == "socket_if_plug_assigned:nnF" { return (true, 3, 2, "F") }
+    if cmd == "socket_if_plug_assigned_p:nn" { return (true, 3, 2, "p") }
+    (false, 0, 0, "")
+}
+
+pub fn tex_socket_is_command(cmd: str) -> bool {
+    if cmd == "NewSocket" || cmd == "socket_new:nn"
+        || cmd == "NewSocketPlug" || cmd == "socket_new_plug:nnn" || cmd == "socket_set_plug:nnn"
+        || cmd == "AssignSocketPlug" || cmd == "socket_assign_plug:nn"
+        || cmd == "ShowSocket" || cmd == "socket_show:n"
+        || cmd == "LogSocket" || cmd == "socket_log:n"
+        || cmd == "DebugSocketsOn" || cmd == "socket_debug_on:"
+        || cmd == "DebugSocketsOff" || cmd == "socket_debug_off:"
+        || cmd == "socket_get_plug:nN"
+        || sock_is_use_cmd(cmd) {
+        return true
+    }
+    let (is_cond, _, _, _) = sock_cond_info(cmd)
+    is_cond
+}
+
+pub fn tex_socket_is_expandable(cmd: str) -> bool {
+    if sock_is_expandable_use(cmd) { return true }
+    let (is_cond, _, _, _) = sock_cond_info(cmd)
+    is_cond
+}
+
+// ---------- Staged argument planning and dispatch ----------
+
+priv fn sock_push_arg(mut plan: TexSocketArgPlan, val: str, mode: u8) {
+    plan.args.push(val.clone())
+    plan.modes.push(mode)
+}
+
+// Parse header arguments for a socket command and annotate which arguments
+// require full (e-type / csname) expansion before dispatch. For \UseSocket and
+// \socket_use:* variants, only the socket name is parsed here because the
+// number of trailing plug inputs is only known after expanding and looking up
+// the socket name.
+pub fn tex_socket_arg_plan(store: TexStore, cmd: str, src: str, after: u64) -> TexSocketArgPlan {
+    let plan = TexSocketArgPlan { next: after }
+    if !tex_socket_is_command(cmd) { return plan }
+    plan.handled = true
+
+    if cmd == "DebugSocketsOn" || cmd == "socket_debug_on:"
+        || cmd == "DebugSocketsOff" || cmd == "socket_debug_off:" {
+        return plan
+    }
+
+    if cmd == "ShowSocket" || cmd == "socket_show:n"
+        || cmd == "LogSocket" || cmd == "socket_log:n"
+        || sock_is_use_cmd(cmd) {
+        let (ok1, a1, p1) = sock_read_arg(store, src, after)
+        if !ok1 {
+            plan.error = "Missing socket name for \\$cmd"
+            return plan
+        }
+        sock_push_arg(mut plan, a1, SOCK_EXPAND_FULL)
+        plan.next = p1
+        return plan
+    }
+
+    if cmd == "NewSocket" || cmd == "socket_new:nn"
+        || cmd == "AssignSocketPlug" || cmd == "socket_assign_plug:nn" {
+        let (ok1, a1, p1) = sock_read_arg(store, src, after)
+        let (ok2, a2, p2) = sock_read_arg(store, src, p1)
+        if !ok1 || !ok2 {
+            plan.error = "Missing arguments for \\$cmd"
+            return plan
+        }
+        sock_push_arg(mut plan, a1, SOCK_EXPAND_FULL)
+        sock_push_arg(mut plan, a2, SOCK_EXPAND_FULL)
+        plan.next = p2
+        return plan
+    }
+
+    if cmd == "NewSocketPlug" || cmd == "socket_new_plug:nnn" || cmd == "socket_set_plug:nnn" {
+        let (ok1, a1, p1) = sock_read_arg(store, src, after)
+        let (ok2, a2, p2) = sock_read_arg(store, src, p1)
+        let (ok3, a3, p3) = sock_read_arg(store, src, p2)
+        if !ok1 || !ok2 || !ok3 {
+            plan.error = "Missing arguments for \\$cmd"
+            return plan
+        }
+        sock_push_arg(mut plan, a1, SOCK_EXPAND_FULL)
+        sock_push_arg(mut plan, a2, SOCK_EXPAND_FULL)
+        sock_push_arg(mut plan, a3, SOCK_EXPAND_NONE)
+        plan.next = p3
+        return plan
+    }
+
+    if cmd == "socket_get_plug:nN" {
+        let (ok1, a1, p1) = sock_read_arg(store, src, after)
+        let (ok2, var_name, p2) = sock_read_n(store, src, p1)
+        if !ok1 || !ok2 {
+            plan.error = "Missing arguments for \\$cmd"
+            return plan
+        }
+        sock_push_arg(mut plan, a1, SOCK_EXPAND_FULL)
+        sock_push_arg(mut plan, var_name, SOCK_EXPAND_NONE)
+        plan.next = p2
+        return plan
+    }
+
+    let (is_cond, _, name_args, form) = sock_cond_info(cmd)
+    if is_cond {
+        let p = after
+        for _ in 0..name_args {
+            let (ok, a, np) = sock_read_arg(store, src, p)
+            if !ok {
+                plan.error = "Missing arguments for \\$cmd"
+                return plan
+            }
+            sock_push_arg(mut plan, a, SOCK_EXPAND_FULL)
+            p = np
+        }
+        if form == "T" || form == "F" {
+            let (ok, b1, np) = sock_read_arg(store, src, p)
+            if !ok {
+                plan.error = "Missing conditional branch for \\$cmd"
+                return plan
+            }
+            sock_push_arg(mut plan, b1, SOCK_EXPAND_NONE)
+            p = np
+        } else if form == "TF" {
+            let (ok1, b1, p1) = sock_read_arg(store, src, p)
+            let (ok2, b2, p2) = sock_read_arg(store, src, p1)
+            if !ok1 || !ok2 {
+                plan.error = "Missing conditional branches for \\$cmd"
+                return plan
+            }
+            sock_push_arg(mut plan, b1, SOCK_EXPAND_NONE)
+            sock_push_arg(mut plan, b2, SOCK_EXPAND_NONE)
+            p = p2
+        }
+        plan.next = p
+        return plan
+    }
+
+    plan.handled = false
+    plan
+}
+
+pub fn tex_socket_dispatch_expanded(
+    mut store: TexStore,
+    cmd: str,
+    args: Vec<str>,
+    src: str,
+    after_header: u64,
+    line: u64,
+) -> TexSocketStep {
+    if cmd == "DebugSocketsOn" || cmd == "socket_debug_on:" {
+        tex_assign(mut store, TexBinding { name: SOCK_KEY_DEBUG, kind: TEX_BOOL, value: 1 }, true)
+        return TexSocketStep { next: after_header }
+    }
+    if cmd == "DebugSocketsOff" || cmd == "socket_debug_off:" {
+        tex_assign(mut store, TexBinding { name: SOCK_KEY_DEBUG, kind: TEX_BOOL, value: 0 }, true)
+        return TexSocketStep { next: after_header }
+    }
+
+    if cmd == "NewSocket" || cmd == "socket_new:nn" {
+        if args.len() < 2 { return sock_fatal("Missing arguments for \\$cmd") }
+        let name = sock_trim_ws(args[0])
+        if tex_socket_exists(store, name) {
+            return sock_err_already_declared(after_header, name)
+        }
+        if !store.groups.is_empty() {
+            return sock_err_not_top_level(after_header)
+        }
+        let (ok_arity, arity) = sock_parse_arity(args[1])
+        if !ok_arity {
+            return sock_fatal("Invalid socket input count '${args[1]}' (expected 0..9)")
+        }
+        let logs: Vec<str> = []
+        tex_assign(mut store, TexBinding {
+            name: sock_plug_key(name), kind: TEX_TOKS, body: "",
+        }, false)
+        tex_assign(mut store, TexBinding {
+            name: sock_plugs_key(name), kind: TEX_TOKS, body: "",
+        }, false)
+        tex_assign(mut store, TexBinding {
+            name: sock_args_key(name), kind: TEX_COUNT, value: arity.to_i64(),
+        }, true)
+        let (ok_noop, err_noop) = sock_new_plug_into(mut store, name, "noop", "", after_header, line, mut logs)
+        if !ok_noop { return err_noop }
+        if arity == 1 {
+            let (ok_id, err_id) = sock_new_plug_into(mut store, name, "identity", "#1", after_header, line, mut logs)
+            if !ok_id { return err_id }
+            let (ok_asg, err_asg) = sock_assign_plug_into(mut store, name, "identity", after_header, line, mut logs)
+            if !ok_asg { return err_asg }
+        } else {
+            let (ok_asg, err_asg) = sock_assign_plug_into(mut store, name, "noop", after_header, line, mut logs)
+            if !ok_asg { return err_asg }
+        }
+        sock_push_debug(store, mut logs, "Socket '$name' declared with $arity input(s)", line)
+        return TexSocketStep { next: after_header, logs }
+    }
+
+    if cmd == "NewSocketPlug" || cmd == "socket_new_plug:nnn" {
+        if args.len() < 3 { return sock_fatal("Missing arguments for \\$cmd") }
+        let name = sock_trim_ws(args[0])
+        let plug = sock_trim_ws(args[1])
+        let body = sock_normalize_plug_body(store, args[2])
+        let logs: Vec<str> = []
+        let (ok, err_step) = sock_new_plug_into(mut store, name, plug, body, after_header, line, mut logs)
+        if !ok { return err_step }
+        return TexSocketStep { next: after_header, logs }
+    }
+
+    if cmd == "socket_set_plug:nnn" {
+        if args.len() < 3 { return sock_fatal("Missing arguments for \\$cmd") }
+        let name = sock_trim_ws(args[0])
+        let plug = sock_trim_ws(args[1])
+        if !tex_socket_exists(store, name) {
+            return sock_err_undeclared(after_header, name)
+        }
+        if !tex_socket_plug_exists(store, name, plug) {
+            return sock_err_plug_undeclared(after_header, name, plug)
+        }
+        let (_, arity) = tex_socket_arity(store, name)
+        let body = sock_normalize_plug_body(store, args[2])
+        sock_write_plug_def(mut store, name, plug, arity, body)
+        let logs: Vec<str> = []
+        sock_push_debug(store, mut logs, "Plug '$plug' for socket '$name' changed", line)
+        return TexSocketStep { next: after_header, logs }
+    }
+
+    if cmd == "AssignSocketPlug" || cmd == "socket_assign_plug:nn" {
+        if args.len() < 2 { return sock_fatal("Missing arguments for \\$cmd") }
+        let name = sock_trim_ws(args[0])
+        let plug = sock_trim_ws(args[1])
+        let logs: Vec<str> = []
+        let (ok, err_step) = sock_assign_plug_into(mut store, name, plug, after_header, line, mut logs)
+        if !ok { return err_step }
+        return TexSocketStep { next: after_header, logs }
+    }
+
+    if cmd == "socket_get_plug:nN" {
+        if args.len() < 2 { return sock_fatal("Missing arguments for \\$cmd") }
+        let name = sock_trim_ws(args[0])
+        let var_name = args[1]
+        if !tex_socket_exists(store, name) {
+            return sock_err_undeclared(after_header, name)
+        }
+        let (_, cur_plug) = tex_socket_current_plug(store, name)
+        tex_assign(mut store, TexBinding {
+            name: var_name.clone(),
+            kind: TEX_MACRO,
+            value: 0,
+            arity: 0,
+            body: cur_plug,
+        }, false)
+        return TexSocketStep { next: after_header }
+    }
+
+    if cmd == "ShowSocket" || cmd == "socket_show:n"
+        || cmd == "LogSocket" || cmd == "socket_log:n" {
+        if args.len() < 1 { return sock_fatal("Missing socket name for \\$cmd") }
+        let name = sock_trim_ws(args[0])
+        let logs = tex_socket_format_log(store, name)
+        let is_show = cmd == "ShowSocket" || cmd == "socket_show:n"
+        if is_show {
+            logs.push("! .")
+        }
+        return TexSocketStep {
+            next: after_header,
+            logs,
+            show_stop: is_show,
+            show_cmd: if is_show { cmd.clone() } else { "" },
+            show_name: if is_show { name } else { "" },
+        }
+    }
+
+    if sock_is_use_cmd(cmd) {
+        if args.len() < 1 { return sock_fatal("Missing socket name for \\$cmd") }
+        let name = sock_trim_ws(args[0])
+        let (ok_arity, arity) = tex_socket_arity(store, name)
+        if !ok_arity {
+            return sock_err_undeclared(after_header, name)
+        }
+        let (_, cur_plug) = tex_socket_current_plug(store, name)
+        let (ok_body, body) = tex_socket_plug_body(store, name, cur_plug)
+        if !ok_body {
+            return sock_err_plug_undeclared(after_header, name, cur_plug)
+        }
+        let plug_args: Vec<str> = []
+        let p = after_header
+        for _ in 0..arity {
+            let (ok_arg, val, np) = sock_read_arg(store, src, p)
+            if !ok_arg {
+                return sock_fatal("Missing argument for socket '$name' (expects $arity)")
+            }
+            plug_args.push(val)
+            p = np
+        }
+        let logs: Vec<str> = []
+        if !sock_is_expandable_use(cmd) {
+            sock_push_debug(
+                store,
+                mut logs,
+                "Socket '$name' containing plug '$cur_plug' used",
+                line,
+            )
+        }
+        let result = tex_substitute(body, plug_args)
+        return TexSocketStep {
+            next: p,
+            text: result,
+            expand: true,
+            logs,
+        }
+    }
+
+    let (is_cond, kind, name_args, form) = sock_cond_info(cmd)
+    if is_cond {
+        let name = if args.len() >= 1 { sock_trim_ws(args[0]) } else { "" }
+        let plug = if name_args >= 2 && args.len() >= 2 { sock_trim_ws(args[1]) } else { "" }
+        let yes = if kind == 1 {
+            tex_socket_exists(store, name)
+        } else if kind == 2 {
+            tex_socket_plug_exists(store, name, plug)
+        } else {
+            tex_socket_plug_assigned(store, name, plug)
+        }
+        if form == "p" {
+            return TexSocketStep {
+                next: after_header,
+                text: if yes { "\\c_true_bool" } else { "\\c_false_bool" },
+                expand: false,
+            }
+        }
+        if form == "T" {
+            let branch = if name_args < args.len() { args[name_args].clone() } else { "" }
+            return TexSocketStep {
+                next: after_header,
+                text: if yes { branch } else { "" },
+                expand: yes,
+            }
+        }
+        if form == "F" {
+            let branch = if name_args < args.len() { args[name_args].clone() } else { "" }
+            return TexSocketStep {
+                next: after_header,
+                text: if !yes { branch } else { "" },
+                expand: !yes,
+            }
+        }
+        let t_branch = if name_args < args.len() { args[name_args].clone() } else { "" }
+        let f_branch = if name_args + 1 < args.len() { args[name_args + 1].clone() } else { "" }
+        return TexSocketStep {
+            next: after_header,
+            text: if yes { t_branch } else { f_branch },
+            expand: true,
+        }
+    }
+
+    TexSocketStep {}
+}
+
+pub fn tex_socket_dispatch(
+    mut store: TexStore,
+    cmd: str,
+    src: str,
+    after: u64,
+    line: u64,
+    expand_only: bool,
+) -> TexSocketStep {
+    if expand_only && !tex_socket_is_expandable(cmd) {
+        return TexSocketStep {}
+    }
+    let plan = tex_socket_arg_plan(store, cmd, src, after)
+    if !plan.handled { return TexSocketStep {} }
+    if !plan.error.is_empty() { return sock_fatal(plan.error) }
+    tex_socket_dispatch_expanded(mut store, cmd, plan.args, src, plan.next, line)
+}
+
+// ---------- Native unit tests (derived from base/testfiles/sockets-000..002) ----------
+
+test "socket defaults, show/log formatting, and use semantics (sockets-000)" {
+    let store = TexStore {}
+    let s0 = tex_socket_dispatch(mut store, "NewSocket", "{foo0}{0}", 0, 10, false)
+    let s1 = tex_socket_dispatch(mut store, "NewSocket", "{foo1}{1}", 0, 11, false)
+    let s2 = tex_socket_dispatch(mut store, "socket_new:nn", "{foo2}{2}", 0, 12, false)
+    let s3 = tex_socket_dispatch(mut store, "socket_new:nn", "{foo3}{3}", 0, 13, false)
+    assert s0.error.is_empty() && s1.error.is_empty() && s2.error.is_empty() && s3.error.is_empty()
+
+    let show0 = tex_socket_dispatch(mut store, "ShowSocket", "{foo0}", 0, 15, false)
+    assert show0.show_stop && show0.show_cmd == "ShowSocket" && show0.show_name == "foo0"
+    assert show0.logs.len() == 7
+    assert show0.logs[0] == "Socket foo0:"
+    assert show0.logs[1] == "    number of inputs = 0"
+    assert show0.logs[2] == "    available plugs = noop"
+    assert show0.logs[3] == "    current plug = noop"
+    assert show0.logs[4] == "    definition = \\long macro:->"
+    assert show0.logs[5] == ""
+    assert show0.logs[6] == "! ."
+
+    let log1 = tex_socket_dispatch(mut store, "LogSocket", "{foo1}", 0, 16, false)
+    assert !log1.show_stop && log1.logs.len() == 6
+    assert log1.logs[1] == "    number of inputs = 1"
+    assert log1.logs[2] == "    available plugs = noop, identity"
+    assert log1.logs[3] == "    current plug = identity"
+    assert log1.logs[4] == "    definition = \\long macro:#1->#1"
+
+    let log2 = tex_socket_dispatch(mut store, "socket_log:n", "{foo2}", 0, 17, false)
+    assert log2.logs[4] == "    definition = \\long macro:#1#2->"
+    let log3 = tex_socket_dispatch(mut store, "socket_log:n", "{foo3}", 0, 18, false)
+    assert log3.logs[4] == "    definition = \\long macro:#1#2#3->"
+
+    let u0 = tex_socket_dispatch(mut store, "UseSocket", "{foo0}", 0, 20, false)
+    assert u0.error.is_empty() && u0.text == "" && u0.expand
+    let u1_src = "{foo1}{ \\typeout{AAA} \\count1 = 99 }"
+    let u1 = tex_socket_dispatch(mut store, "UseSocket", u1_src, 0, 21, false)
+    assert u1.error.is_empty() && u1.text == " \\typeout{AAA} \\count1 = 99 " && u1.next == u1_src.len()
+    let u2_src = "{foo2}{ \\typeout{AAA} }{ \\typeout{BBB}  \\count1 = 88 }"
+    let u2 = tex_socket_dispatch(mut store, "socket_use:n", u2_src, 0, 22, false)
+    assert u2.error.is_empty() && u2.text == "" && u2.next == u2_src.len()
+    let u3_src = "{foo3}{a}{b}{c}"
+    let u3 = tex_socket_dispatch(mut store, "socket_use:nnnn", u3_src, 0, 23, false)
+    assert u3.error.is_empty() && u3.text == "" && u3.next == u3_src.len()
+}
+
+test "socket errors, set_plug, expl3 whitespace, and group scoping (sockets-001)" {
+    let store = TexStore {}
+
+    tex_group_open(mut store)
+    let grp = tex_socket_dispatch(mut store, "NewSocket", "{foo}{0}", 0, 8, false)
+    assert !grp.fatal && grp.error == "Sockets can only be declared at top-level!"
+    assert !tex_socket_exists(store, "foo")
+    tex_group_close(mut store)
+
+    assert tex_socket_dispatch(mut store, "NewSocket", "{foo}{0}", 0, 10, false).error.is_empty()
+    let dup = tex_socket_dispatch(mut store, "NewSocket", "{foo}{0}", 0, 12, false)
+    assert !dup.fatal && dup.error == "Socket 'foo' already declared!"
+
+    let bad_asg = tex_socket_dispatch(mut store, "AssignSocketPlug", "{foo}{undefined}", 0, 14, false)
+    assert !bad_asg.fatal && bad_asg.error == "Plug 'undefined' for socket 'foo' undeclared!"
+    assert tex_socket_plug_assigned(store, "foo", "noop")
+
+    assert tex_socket_dispatch(mut store, "NewSocketPlug", "{foo}{default}{\\typeout{A socket plug}}", 0, 16, false).error.is_empty()
+    let dup_plug = tex_socket_dispatch(mut store, "NewSocketPlug", "{foo}{default}{\\typeout{redef}}", 0, 18, false)
+    assert !dup_plug.fatal && dup_plug.error == "Plug 'default' for socket 'foo' already declared!"
+
+    // Simulate \ExplSyntaxOn catcodes (space=9, '~'=10).
+    store.special_codes = true
+    tex_assign(mut store, TexBinding { name: "cat:32", kind: TEX_CATCODE, value: 9 }, false)
+    tex_assign(mut store, TexBinding { name: "cat:126", kind: TEX_CATCODE, value: 10 }, false)
+    let set_noop = tex_socket_dispatch(mut store, "socket_set_plug:nnn", "{foo}{noop}{\\typeout{modified~ noop}}", 0, 21, false)
+    assert set_noop.error.is_empty()
+    tex_assign(mut store, TexBinding { name: "cat:32", kind: TEX_CATCODE, value: 10 }, false)
+    tex_assign(mut store, TexBinding { name: "cat:126", kind: TEX_CATCODE, value: 13 }, false)
+
+    let log_foo = tex_socket_dispatch(mut store, "LogSocket", "{foo}", 0, 25, false)
+    assert log_foo.logs[2] == "    available plugs = noop, default"
+    assert log_foo.logs[3] == "    current plug = noop"
+    assert log_foo.logs[4] == "    definition = \\long macro:->\\typeout {modified noop}"
+
+    assert tex_socket_dispatch(mut store, "AssignSocketPlug", "{foo}{default}", 0, 27, false).error.is_empty()
+    assert tex_socket_dispatch(mut store, "UseSocket", "{foo}", 0, 30, false).text == "\\typeout{A socket plug}"
+
+    // Group-scoped assignment, new plug, and set_plug all revert on close.
+    tex_group_open(mut store)
+    assert tex_socket_dispatch(mut store, "AssignSocketPlug", "{foo}{noop}", 0, 33, false).error.is_empty()
+    assert tex_socket_dispatch(mut store, "UseSocket", "{foo}", 0, 35, false).text == "\\typeout{modified noop}"
+    assert tex_socket_dispatch(mut store, "NewSocketPlug", "{foo}{localplug}{LOCAL}", 0, 36, false).error.is_empty()
+    assert tex_socket_plug_exists(store, "foo", "localplug")
+    assert tex_socket_plugs(store, "foo").len() == 3
+    tex_group_close(mut store)
+
+    assert tex_socket_dispatch(mut store, "UseSocket", "{foo}", 0, 39, false).text == "\\typeout{A socket plug}"
+    assert !tex_socket_plug_exists(store, "foo", "localplug")
+    assert tex_socket_plugs(store, "foo").len() == 2
+}
+
+test "debug tracing, get_plug, expandable use, and conditionals (sockets-002)" {
+    let store = TexStore {}
+    tex_expl_syntax(mut store, true)
+    tex_group_open(mut store)
+    let _ = tex_socket_dispatch(mut store, "DebugSocketsOn", "", 0, 8, false)
+    tex_group_close(mut store)
+    // Debug flag is global.
+    assert tex_socket_debug_enabled(store)
+
+    let decl = tex_socket_dispatch(mut store, "NewSocket", "{foo}{0}", 0, 12, false)
+    assert decl.logs.len() == 3
+    assert decl.logs[0] == "[Sockets] ==> Plug 'noop' for socket 'foo' declared on input line 12"
+    assert decl.logs[1] == "[Sockets] ==> Replacing plug '' with 'noop' in socket 'foo' on input line 12"
+    assert decl.logs[2] == "[Sockets] ==> Socket 'foo' declared with 0 input(s) on input line 12"
+
+    let pdecl = tex_socket_dispatch(mut store, "NewSocketPlug", "{foo}{default}{OK}", 0, 18, false)
+    assert pdecl.logs[0] == "[Sockets] ==> Plug 'default' for socket 'foo' declared on input line 18"
+
+    let pasg = tex_socket_dispatch(mut store, "AssignSocketPlug", "{foo}{default}", 0, 29, false)
+    assert pasg.logs[0] == "[Sockets] ==> Replacing plug 'noop' with 'default' in socket 'foo' on input line 29"
+
+    let used = tex_socket_dispatch(mut store, "UseSocket", "{foo}", 0, 32, false)
+    assert used.logs[0] == "[Sockets] ==> Socket 'foo' containing plug 'default' used on input line 32"
+    assert used.text == "OK"
+
+    // Expandable variant emits no debug output and works when expand_only is true.
+    let exp_used = tex_socket_dispatch(mut store, "socket_use_expandable:n", "{foo}", 0, 33, true)
+    assert exp_used.logs.is_empty() && exp_used.text == "OK"
+    assert tex_socket_dispatch(mut store, "UseSocket", "{foo}", 0, 33, true).next == 0
+
+    // get_plug sets local variable and leaves it untouched on undeclared socket.
+    let g1 = tex_socket_dispatch(mut store, "socket_get_plug:nN", "{foo}\\l_tmpa_tl", 0, 36, false)
+    assert g1.error.is_empty()
+    let idx = tex_binding(store, "l_tmpa_tl")
+    assert idx < store.rows.len() && store.rows[idx].body == "default"
+
+    let g2 = tex_socket_dispatch(mut store, "socket_get_plug:nN", "{unknown}\\l_tmpa_tl", 0, 40, false)
+    assert !g2.fatal && g2.error == "Socket 'unknown' undeclared!"
+    assert store.rows[tex_binding(store, "l_tmpa_tl")].body == "default"
+
+    let _ = tex_socket_dispatch(mut store, "DebugSocketsOff", "", 0, 55, false)
+    assert !tex_socket_debug_enabled(store)
+    assert tex_socket_dispatch(mut store, "UseSocket", "{foo}", 0, 58, false).logs.is_empty()
+
+    // Conditionals.
+    assert tex_socket_dispatch(mut store, "IfSocketExistsTF", "{foo}{Y}{N}", 0, 62, true).text == "Y"
+    assert tex_socket_dispatch(mut store, "IfSocketExistsTF", "{bar}{Y}{N}", 0, 63, true).text == "N"
+    assert tex_socket_dispatch(mut store, "IfSocketExistsT", "{foo}{Y}", 0, 64, true).text == "Y"
+    assert tex_socket_dispatch(mut store, "IfSocketExistsF", "{foo}{N}", 0, 65, true).text == ""
+    assert tex_socket_dispatch(mut store, "socket_if_exist_p:n", "{foo}", 0, 66, true).text == "\\c_true_bool"
+    assert tex_socket_dispatch(mut store, "socket_if_exist_p:n", "{bar}", 0, 67, true).text == "\\c_false_bool"
+
+    assert tex_socket_dispatch(mut store, "IfSocketPlugExistsTF", "{foo}{default}{Y}{N}", 0, 68, true).text == "Y"
+    assert tex_socket_dispatch(mut store, "IfSocketPlugExistsTF", "{foo}{undefined}{Y}{N}", 0, 69, true).text == "N"
+    assert tex_socket_dispatch(mut store, "IfSocketPlugExistsT", "{foo}{default}{Y}", 0, 70, true).text == "Y"
+    assert tex_socket_dispatch(mut store, "IfSocketPlugExistsF", "{foo}{default}{N}", 0, 71, true).text == ""
+    assert tex_socket_dispatch(mut store, "socket_if_plug_exist_p:nn", "{foo}{default}", 0, 72, true).text == "\\c_true_bool"
+
+    assert tex_socket_dispatch(mut store, "IfSocketPlugAssignedTF", "{foo}{default}{Y}{N}", 0, 74, true).text == "Y"
+    assert tex_socket_dispatch(mut store, "IfSocketPlugAssignedTF", "{foo}{noop}{Y}{N}", 0, 75, true).text == "N"
+    assert tex_socket_dispatch(mut store, "IfSocketPlugAssignedT", "{foo}{default}{Y}", 0, 76, true).text == "Y"
+    assert tex_socket_dispatch(mut store, "IfSocketPlugAssignedF", "{foo}{default}{N}", 0, 77, true).text == ""
+    assert tex_socket_dispatch(mut store, "socket_if_plug_assigned_p:nn", "{foo}{noop}", 0, 78, true).text == "\\c_false_bool"
+}
+
+test "arg plan expansion modes, parameter substitution, and undeclared show" {
+    let store = TexStore {}
+    tex_expl_syntax(mut store, true)
+    let p_new = tex_socket_arg_plan(store, "NewSocket", "{\\sname}{\\snum}", 0)
+    assert p_new.handled && p_new.modes.len() == 2
+    assert p_new.modes[0] == SOCK_EXPAND_FULL && p_new.modes[1] == SOCK_EXPAND_FULL
+
+    let p_plug = tex_socket_arg_plan(store, "NewSocketPlug", "{\\s}{\\p}{code #1}", 0)
+    assert p_plug.handled && p_plug.modes.len() == 3
+    assert p_plug.modes[0] == SOCK_EXPAND_FULL
+    assert p_plug.modes[1] == SOCK_EXPAND_FULL
+    assert p_plug.modes[2] == SOCK_EXPAND_NONE
+
+    let p_get = tex_socket_arg_plan(store, "socket_get_plug:nN", "{\\s}\\l_out_tl", 0)
+    assert p_get.handled && p_get.args[1] == "l_out_tl" && p_get.modes[1] == SOCK_EXPAND_NONE
+
+    let p_cond = tex_socket_arg_plan(store, "IfSocketPlugAssignedTF", "{\\s}{\\p}{T}{F}", 0)
+    assert p_cond.handled && p_cond.modes.len() == 4
+    assert p_cond.modes[0] == SOCK_EXPAND_FULL && p_cond.modes[1] == SOCK_EXPAND_FULL
+    assert p_cond.modes[2] == SOCK_EXPAND_NONE && p_cond.modes[3] == SOCK_EXPAND_NONE
+
+    let p_use = tex_socket_arg_plan(store, "UseSocket", "{pair}xy", 0)
+    assert p_use.handled && p_use.args.len() == 1 && p_use.modes[0] == SOCK_EXPAND_FULL
+
+    assert tex_socket_dispatch(mut store, "NewSocket", "{pair}{2}", 0, 1, false).error.is_empty()
+    assert tex_socket_dispatch(mut store, "NewSocketPlug", "{pair}{ab}{[#1|#2|##]}", 0, 2, false).error.is_empty()
+    assert tex_socket_dispatch(mut store, "AssignSocketPlug", "{pair}{ab}", 0, 3, false).error.is_empty()
+    let used = tex_socket_dispatch(mut store, "socket_use:nnn", "{pair}xy", 0, 4, false)
+    assert used.error.is_empty() && used.text == "[x|y|#]" && used.next == 8 && used.expand
+
+    // Showing an undeclared socket is not an error.
+    let missing = tex_socket_dispatch(mut store, "LogSocket", "{nope}", 0, 5, false)
+    assert missing.error.is_empty() && missing.logs.len() == 2
+    assert missing.logs[0] == "Socket nope:" && missing.logs[1] == "Socket is not declared!"
+}

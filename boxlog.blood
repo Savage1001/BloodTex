@@ -1,0 +1,1896 @@
+namespace bloodtex
+
+// TeX-style \showoutput / \tracingoutput diagnostic rendering derived strictly
+// from the native DocumentLayout emitted by BloodTex. Only materialized pages,
+// standard class frame boxes, baseline rows, text runs/glyphs, rules, vectors,
+// images, links, kerns, and realized spacing are emitted; no TeX output-routine
+// specials, writes, penalties, or hook boxes that BloodTex does not retain are
+// synthesized.
+
+@derive(Copy)
+pub struct BoxLogOptions {
+    pub per_glyph: bool = true,
+    pub show_box_depth: u64 = 1000,
+    pub show_box_breadth: u64 = 1000,
+    pub include_rules: bool = true,
+    pub include_vectors: bool = true,
+    pub include_images: bool = true,
+    pub include_links: bool = true,
+}
+
+priv const BOXLOG_KIND_BG_RULE: u64 = 0
+priv const BOXLOG_KIND_IMAGE: u64 = 1
+priv const BOXLOG_KIND_RULE: u64 = 2
+priv const BOXLOG_KIND_VECTOR: u64 = 3
+priv const BOXLOG_KIND_ROW: u64 = 4
+priv const BOXLOG_KIND_LINK: u64 = 5
+
+// Sorted top-level page elements. Background rules and link annotations are
+// overlays and do not advance the vertical flow baseline.
+@derive(Copy)
+priv struct BoxLogPageItem {
+    kind: u64,
+    index: u64,
+    top_y_x100: u64,
+    left_x_x100: u64,
+    order: u64,
+}
+
+@derive(Copy)
+priv struct BoxLogLineRef {
+    line_index: u64,
+    y_x100: u64,
+    x_x100: u64,
+}
+
+@derive(Copy)
+priv struct BoxLogRow {
+    start: u64,
+    end: u64,
+    baseline_y_x100: u64,
+    min_x_x100: u64,
+    max_x_x100: u64,
+    height_sp: u64,
+    depth_sp: u64,
+}
+
+@derive(Copy)
+priv struct BoxLogStandardFrame {
+    active: bool,
+    left_bp_x100: u64,
+    body_top_bp_x100: u64,
+    body_bottom_bp_x100: u64,
+    text_w_sp: u64,
+    text_h_sp: u64,
+    head_h_sp: u64,
+    head_sep_sp: u64,
+    foot_skip_sp: u64,
+    top_margin_sp: i64,
+    side_margin_sp: i64,
+    inner_h_sp: u64,
+    outer_h_sp: i64,
+    outer_w_sp: i64,
+    parindent_bp_x100: u64,
+    parindent_sp: u64,
+}
+
+// Convert hundredths of a PDF big point (bp_x100) to hundredths of a TeX point.
+priv fn boxlog_bp_to_pt_x100(bp_x100: u64) -> u64 {
+    (bp_x100 * 7227 + 3600) / 7200
+}
+
+// Convert hundredths of a PDF big point to TeX scaled points (1/65536 pt).
+priv fn boxlog_bp_to_sp(bp_x100: u64) -> u64 {
+    (bp_x100 * 65536 * 7227 + 360000) / 720000
+}
+
+priv fn boxlog_bp_to_sp_signed(bp_x100: i64) -> i64 {
+    if bp_x100 < 0 {
+        -(boxlog_bp_to_sp((-bp_x100).to_u64()).to_i64())
+    } else {
+        boxlog_bp_to_sp(bp_x100.to_u64()).to_i64()
+    }
+}
+
+// Convert hundredths of a TeX point to TeX scaled points.
+priv fn boxlog_pt_x100_to_sp(pt_x100: u64) -> u64 {
+    (pt_x100 * 65536 + 50) / 100
+}
+
+priv fn boxlog_pt_x100_to_sp_signed(pt_x100: i64) -> i64 {
+    if pt_x100 < 0 {
+        -(boxlog_pt_x100_to_sp((-pt_x100).to_u64()).to_i64())
+    } else {
+        boxlog_pt_x100_to_sp(pt_x100.to_u64()).to_i64()
+    }
+}
+
+// Scale a font-space metric in millionths of an em to TeX scaled points.
+priv fn boxlog_em_to_sp(em_1e6: u64, font_sp: u64) -> u64 {
+    (em_1e6 * font_sp + 500000) / 1000000
+}
+
+// Convert thousandths of a PDF big point (used by tracking_x1000) to TeX sp.
+priv fn boxlog_bp_x1000_to_sp_signed(bp_x1000: i64) -> i64 {
+    let neg = bp_x1000 < 0
+    let mag: u64 = if neg { (-bp_x1000).to_u64() } else { bp_x1000.to_u64() }
+    let sp = (mag * 65536 * 7227 + 3600000) / 7200000
+    if neg { -(sp.to_i64()) } else { sp.to_i64() }
+}
+
+// Format a non-negative value in hundredths of a TeX point, keeping at least
+// one fractional digit (matching TeX box-log style: 10.0, 14.4, 10.95).
+priv fn boxlog_push_pt_x100_raw(mut out: std.bytes.Bytes, pt_x100: u64) {
+    out.push_u64(pt_x100 / 100)
+    out.push_byte('.')
+    let frac = pt_x100 % 100
+    if frac == 0 {
+        out.push_byte('0')
+    } else if frac % 10 == 0 {
+        out.push_u64(frac / 10)
+    } else {
+        if frac < 10 { out.push_byte('0') }
+        out.push_u64(frac)
+    }
+}
+
+priv fn boxlog_push_bp_as_pt(mut out: std.bytes.Bytes, bp_x100: u64) {
+    boxlog_push_pt_x100_raw(mut out, boxlog_bp_to_pt_x100(bp_x100))
+}
+
+// Format an integer-or-decimal font size suffix (e.g. 10, 10.95, 14.4).
+priv fn boxlog_push_size_tag(mut out: std.bytes.Bytes, pt_x100: u64) {
+    out.push_u64(pt_x100 / 100)
+    let frac = pt_x100 % 100
+    if frac > 0 {
+        out.push_byte('.')
+        if frac % 10 == 0 {
+            out.push_u64(frac / 10)
+        } else {
+            if frac < 10 { out.push_byte('0') }
+            out.push_u64(frac)
+        }
+    }
+}
+
+// Knuth print_scaled for exact TeX scaled-point values (e.g. line_width_sp,
+// OpenType kerning deltas, and tracking).
+priv fn boxlog_push_sp(mut out: std.bytes.Bytes, sp: i64) {
+    let neg = sp < 0
+    let magnitude: u64 = if neg { (-sp).to_u64() } else { sp.to_u64() }
+    if neg { out.push_byte('-') }
+    out.push_u64(magnitude / 65536)
+    out.push_byte('.')
+    let f = (magnitude % 65536) * 10 + 5
+    let delta: u64 = 10
+    let active = true
+    while active {
+        if delta > 65536 {
+            f += 32768
+            if f >= 50000 { f -= 50000 } else { f = 0 }
+        }
+        out.push_u64(f / 65536)
+        f = 10 * (f % 65536)
+        delta *= 10
+        if f <= delta { active = false }
+    }
+}
+
+priv fn boxlog_push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    for _ in 0..depth { out.push_byte('.') }
+}
+
+priv fn boxlog_push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let digits = "0123456789abcdef"
+    out.push_byte(digits.byte((b / 16).to_u64()))
+    out.push_byte(digits.byte((b % 16).to_u64()))
+}
+
+priv fn boxlog_push_glyph(mut out: std.bytes.Bytes, text: str, start: u64, end: u64, cp: u64, valid: bool) {
+    if !valid && start < text.len() {
+        out.push_str("^^")
+        boxlog_push_hex_byte(mut out, text.byte(start))
+    } else if cp < 32 {
+        out.push_str("^^")
+        out.push_byte((cp + 64).to_u8())
+    } else if cp == 127 {
+        out.push_str("^^?")
+    } else if end > start && end <= text.len() {
+        out.push_str(text[start..end])
+    }
+}
+
+priv fn boxlog_push_escaped_run(mut out: std.bytes.Bytes, text: str) {
+    let i: u64 = 0
+    while i < text.len() {
+        let d = uni_decode_at(text, i)
+        if d.byte_len == 0 {
+            out.push_str("^^")
+            boxlog_push_hex_byte(mut out, text.byte(i))
+            i += 1
+        } else {
+            let next = i + d.byte_len
+            boxlog_push_glyph(mut out, text, i, next, d.codepoint, d.valid)
+            i = next
+        }
+    }
+}
+
+priv fn boxlog_line_x_x100(line: PositionedLine) -> u64 {
+    line.x * 100 + line.x_fraction
+}
+
+priv fn boxlog_line_y_x100(line: PositionedLine) -> u64 {
+    line.y * 100 + line.y_fraction
+}
+
+// Effective font size in bp_x100, matching pdf.blood font selection.
+priv fn boxlog_effective_bp_x100(doc: DocumentLayout, line: PositionedLine) -> u64 {
+    if line.effective_x10000 > 0 { return (line.effective_x10000 + 50) / 100 }
+    let face_idx = pdf_text_slot(doc.text_faces, line.font_id)
+    if face_idx < doc.text_faces.len() {
+        return text_scaled_size_x100(line.font_size, doc.text_faces[face_idx].scale)
+    }
+    if line.font_id >= FONT_TIMES {
+        return text_size_x100(line.font_size)
+    }
+    line.font_size * 100
+}
+
+// Effective font size in TeX scaled points without round-tripping through bp.
+priv fn boxlog_font_pt_sp(doc: DocumentLayout, line: PositionedLine) -> u64 {
+    if line.effective_x10000 > 0 {
+        return (line.effective_x10000 * 65536 * 7227 + 36000000) / 72000000
+    }
+    let face_idx = pdf_text_slot(doc.text_faces, line.font_id)
+    let tex_x100 = text_optical_size_x100(line.font_size)
+    if face_idx < doc.text_faces.len() {
+        let scale = doc.text_faces[face_idx].scale
+        return (tex_x100 * 65536 * scale + 50 * FONT_SCALE_ONE) / (100 * FONT_SCALE_ONE)
+    }
+    (tex_x100 * 65536 + 50) / 100
+}
+
+// Effective font size in hundredths of a TeX point for the NFSS font tag.
+priv fn boxlog_font_pt_x100(doc: DocumentLayout, line: PositionedLine) -> u64 {
+    if line.effective_x10000 > 0 {
+        return (line.effective_x10000 * 7227 + 360000) / 720000
+    }
+    let face_idx = pdf_text_slot(doc.text_faces, line.font_id)
+    let tex_size = text_optical_size_x100(line.font_size)
+    if face_idx < doc.text_faces.len() {
+        return (tex_size * doc.text_faces[face_idx].scale + FONT_SCALE_ONE / 2) / FONT_SCALE_ONE
+    }
+    tex_size
+}
+
+priv fn boxlog_push_font_tag(mut out: std.bytes.Bytes, doc: DocumentLayout, line: PositionedLine) {
+    out.push_byte('\\')
+    let face_idx = pdf_text_slot(doc.text_faces, line.font_id)
+    if face_idx < doc.text_faces.len() {
+        let name = doc.text_faces[face_idx].font.name
+        let slot = font_slot(line.font_id) % 4
+        let ss = if slot == 1 { "bx/n" } else if slot == 2 { "m/it" } else if slot == 3 { "bx/it" } else { "m/n" }
+        out.push_str("TU/")
+        out.push_str(if name.is_empty() { "user" } else { name })
+        out.push_byte('/')
+        out.push_str(ss)
+    } else if line.font_id >= 1000000 {
+        out.push_str("TU/fallback/m/n")
+    } else if line.font_id >= FONT_TIMES && line.font_id < FONT_TIMES + 4 {
+        let sub = line.font_id - FONT_TIMES
+        if sub == FONT_BOLD { out.push_str("OT1/ptm/bx/n") }
+        else if sub == FONT_ITALIC { out.push_str("OT1/ptm/m/it") }
+        else if sub == FONT_BOLD_ITALIC { out.push_str("OT1/ptm/bx/it") }
+        else { out.push_str("OT1/ptm/m/n") }
+    } else if line.font_id >= FONT_TIMES {
+        let slot = font_slot(line.font_id) % 4
+        let ss = if slot == 1 { "bx/n" } else if slot == 2 { "m/it" } else if slot == 3 { "bx/it" } else { "m/n" }
+        out.push_str("TU/user/")
+        out.push_str(ss)
+    } else {
+        let face = cm_face(line.font_id, line.font_size)
+        if face >= CM_TEXT_FACE_COUNT {
+            let style = cm_math_style(face)
+            if style == FONT_MATH_ITALIC { out.push_str("OML/cmm/m/it") }
+            else if style == FONT_MATH_SYMBOL { out.push_str("OMS/cmsy/m/n") }
+            else if style == FONT_MATH_EXTENSION { out.push_str("OMX/cmex/m/n") }
+            else if style == FONT_BLACKBOARD { out.push_str("U/msb/m/n") }
+            else if style == FONT_FRAKTUR { out.push_str("U/euf/m/n") }
+            else if style == FONT_AMS_SYMBOL { out.push_str("U/msa/m/n") }
+            else if style == FONT_MATH_BOLD { out.push_str("OML/cmm/b/it") }
+            else if style == FONT_MATH_BOLD_SYMBOL { out.push_str("OMS/cmsy/b/n") }
+            else { out.push_str("OML/cmm/m/it") }
+        } else {
+            let style = cm_style(face)
+            if style == FONT_BOLD { out.push_str("OT1/cmr/bx/n") }
+            else if style == FONT_ITALIC { out.push_str("OT1/cmr/m/it") }
+            else if style == FONT_BOLD_ITALIC { out.push_str("OT1/cmr/bx/it") }
+            else if style == FONT_MONO { out.push_str("OT1/cmtt/m/n") }
+            else if style == FONT_MONO_BOLD { out.push_str("OT1/cmtt/bx/n") }
+            else if style == FONT_SANS { out.push_str("OT1/cmss/m/n") }
+            else if style == FONT_SANS_BOLD { out.push_str("OT1/cmss/bx/n") }
+            else if style == FONT_SANS_ITALIC { out.push_str("OT1/cmss/m/it") }
+            else if style == FONT_SANS_BOLD_ITALIC { out.push_str("OT1/cmss/bx/it") }
+            else if style == FONT_SMALLCAPS { out.push_str("OT1/cmr/m/sc") }
+            else if style == FONT_SLANTED { out.push_str("OT1/cmr/m/sl") }
+            else { out.push_str("OT1/cmr/m/n") }
+        }
+    }
+    out.push_byte('/')
+    boxlog_push_size_tag(mut out, boxlog_font_pt_x100(doc, line))
+}
+
+// Exact Computer Modern glyph heights (millionths of an em) from cmr10.tfm,
+// with monospace cap/ascender height matching metrics.blood's CMTT descriptors.
+priv fn boxlog_cm_glyph_height_em1e6(cp: u64, is_mono: bool) -> u64 {
+    if is_mono {
+        if (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9')
+            || cp == 'b' || cp == 'd' || cp == 'f' || cp == 'h' || cp == 'i'
+            || cp == 'j' || cp == 'k' || cp == 'l' || cp == 't'
+            || cp == '!' || cp == '"' || cp == '#' || cp == '$' || cp == '%'
+            || cp == '&' || cp == '\'' || cp == '(' || cp == ')' || cp == '*'
+            || cp == '/' || cp == '?' || cp == '@' || cp == '[' || cp == '\\'
+            || cp == ']' || cp == '^' || cp == '`' || cp == '{' || cp == '|'
+            || cp == '}' {
+            return 611111
+        }
+        return 430555
+    }
+    if cp >= 'A' && cp <= 'Z' { return 683332 }
+    if cp >= '0' && cp <= '9' { return 644444 }
+    if cp == 't' { return 615080 }
+    if cp == 'i' || cp == 'j' || cp == '_' || cp == '~' { return 667859 }
+    if cp == 'b' || cp == 'd' || cp == 'f' || cp == 'h' || cp == 'k' || cp == 'l'
+        || cp == '!' || cp == '"' || cp == '#' || cp == '&' || cp == '\''
+        || cp == '?' || cp == '@' || cp == '\\' || cp == '^' || cp == '`'
+        || cp == '}' {
+        return 694444
+    }
+    if cp == '$' || cp == '%' || cp == '(' || cp == ')' || cp == '*'
+        || cp == '/' || cp == '[' || cp == ']' {
+        return 750000
+    }
+    if cp == '+' { return 583334 }
+    if cp == '<' || cp == '>' { return 500000 }
+    if cp == '=' { return 366875 }
+    if cp == ',' || cp == '.' { return 105556 }
+    430555
+}
+
+// Exact Computer Modern glyph depths (millionths of an em) from cmr10.tfm,
+// with monospace descender depth matching metrics.blood's CMTT descriptors.
+priv fn boxlog_cm_glyph_depth_em1e6(cp: u64, is_mono: bool) -> u64 {
+    if is_mono {
+        if cp == 'g' || cp == 'j' || cp == 'p' || cp == 'q' || cp == 'y'
+            || cp == 'Q' || cp == ',' || cp == ';' || cp == '(' || cp == ')'
+            || cp == '/' || cp == '[' || cp == ']' {
+            return 222222
+        }
+        return 0
+    }
+    if cp == '(' || cp == ')' || cp == '/' || cp == '[' || cp == ']' { return 250000 }
+    if cp == 'g' || cp == 'j' || cp == 'p' || cp == 'q' || cp == 'y' || cp == 'Q'
+        || cp == ',' || cp == ';' || cp == '#' || cp == '<' || cp == '>' {
+        return 194444
+    }
+    if cp == '+' { return 83334 }
+    if cp == '$' || cp == '%' { return 55555 }
+    0
+}
+
+// Computer Modern interword space glue (space, stretch, shrink in 1e-6 em)
+// from each style's TFM fontdimen 2/3/4 parameters. Unverified styles return
+// zero stretch/shrink so no ungrounded elasticity is emitted.
+priv fn boxlog_cm_space_glue_em1e6(face: u64) -> (u64, u64, u64) {
+    let style = cm_style(face)
+    if style == FONT_MONO || style == FONT_MONO_BOLD { return (524995, 0, 0) }
+    if style == FONT_BODY || style == FONT_SANS || style == FONT_SLANTED {
+        return (333333, 166666, 111111)
+    }
+    if style == FONT_BOLD { return (383331, 191666, 127777) }
+    if style == FONT_ITALIC { return (357776, 153333, 102221) }
+    if style == FONT_SMALLCAPS { return (377774, 174998, 116666) }
+    (cm_advance(face, 32) * 1000, 0, 0)
+}
+
+// Return (width_sp, stretch_sp, shrink_sp) for a space glyph in this line.
+priv fn boxlog_space_glue_sp(doc: DocumentLayout, fonts: FontMetrics, line: PositionedLine) -> (i64, u64, u64) {
+    let font_sp = boxlog_font_pt_sp(doc, line)
+    let slot = font_slot(line.font_id)
+    let base_sp: u64 = 0
+    let stretch_sp: u64 = 0
+    let shrink_sp: u64 = 0
+    let natural = line.word_space_x100 == 0 && line.tracking_x1000 == 0
+    if slot < fonts.faces.len() && !fonts.faces[slot].widths.is_empty() {
+        base_sp = (fonts.faces[slot].widths[32] * font_sp + FONT_SCALE_ONE / 2) / FONT_SCALE_ONE
+    } else if line.font_id >= FONT_TIMES && line.font_id < FONT_TIMES + 4 {
+        base_sp = (times_advance(line.font_id, 32) * font_sp + 500) / 1000
+    } else if line.font_id < CM_TEXT_FACE_COUNT {
+        let face = cm_face(line.font_id, line.font_size)
+        let (sp_em, st_em, sh_em) = boxlog_cm_space_glue_em1e6(face)
+        base_sp = boxlog_em_to_sp(sp_em, font_sp)
+        if natural {
+            stretch_sp = boxlog_em_to_sp(st_em, font_sp)
+            shrink_sp = boxlog_em_to_sp(sh_em, font_sp)
+        }
+    } else {
+        base_sp = boxlog_bp_to_sp(layout_text_width_x100(" ", line.font_id, line.font_size))
+    }
+    let delta_sp: i64 = 0
+    if line.word_space_x100 != 0 && (font_bound(fonts, line.font_id) || !layout_has_non_ascii(line.text)) {
+        delta_sp = boxlog_bp_to_sp_signed(line.word_space_x100)
+    }
+    let track_sp: i64 = if line.tracking_x1000 != 0 {
+        boxlog_bp_x1000_to_sp_signed(line.tracking_x1000)
+    } else { 0 }
+    (base_sp.to_i64() + delta_sp + track_sp, stretch_sp, shrink_sp)
+}
+
+priv fn boxlog_line_width_x100(doc: DocumentLayout, fonts: FontMetrics, line: PositionedLine) -> u64 {
+    if line.measured_x100 > 0 { return line.measured_x100 }
+    if line.math_atom && line.native_code > 0 {
+        let face = cm_face(line.font_id, line.font_size)
+        let adv = cm_math_advance(face, line.native_code - 1)
+        if adv > 0 {
+            let eff = boxlog_effective_bp_x100(doc, line)
+            return (adv * eff + 500) / 1000
+        }
+    }
+    let bound = font_bound(fonts, line.font_id)
+    let base = if bound {
+        font_measure(fonts, line.text, line.font_id, line.font_size)
+    } else {
+        layout_text_width_x100(line.text, line.font_id, line.font_size)
+    }
+    let extra: i64 = 0
+    if line.word_space_x100 != 0 && (bound || !layout_has_non_ascii(line.text)) {
+        extra = layout_count_ascii_spaces(line.text).to_i64() * line.word_space_x100
+    }
+    let total = base.to_i64() + extra
+    if total > 0 { total.to_u64() } else { 0 }
+}
+
+priv fn boxlog_line_width_sp(doc: DocumentLayout, fonts: FontMetrics, line: PositionedLine) -> u64 {
+    if line.measured_x100 > 0 { return boxlog_bp_to_sp(line.measured_x100) }
+    let font_sp = boxlog_font_pt_sp(doc, line)
+    if line.math_atom && line.native_code > 0 {
+        let face = cm_face(line.font_id, line.font_size)
+        let adv = cm_math_advance(face, line.native_code - 1)
+        if adv > 0 { return (adv * font_sp + 500) / 1000 }
+    }
+    if font_bound(fonts, line.font_id) {
+        return boxlog_bp_to_sp(boxlog_line_width_x100(doc, fonts, line))
+    }
+    let face = cm_face(line.font_id, line.font_size)
+    let is_times = line.font_id >= FONT_TIMES && line.font_id < FONT_TIMES + 4
+    let is_cm = line.font_id < CM_TEXT_FACE_COUNT
+    let (space_sp, _, _) = boxlog_space_glue_sp(doc, fonts, line)
+    let track_sp = if line.tracking_x1000 != 0 {
+        boxlog_bp_x1000_to_sp_signed(line.tracking_x1000)
+    } else { 0 }
+    let total: i64 = 0
+    let text = line.text
+    let i: u64 = 0
+    let prev_non_empty = false
+    while i < text.len() {
+        let d = uni_decode_at(text, i)
+        let step: u64 = if d.byte_len == 0 { 1 } else { d.byte_len }
+        if d.valid && d.codepoint == 32 {
+            total += space_sp
+        } else {
+            if prev_non_empty && track_sp != 0 { total += track_sp }
+            let cp = d.codepoint
+            let adv_em: u64 = if cp >= 32 && cp <= 126 {
+                if is_times { times_advance(line.font_id, cp) }
+                else if is_cm { cm_advance(face, cp) }
+                else { 500 }
+            } else {
+                500
+            }
+            total += ((adv_em * font_sp + 500) / 1000).to_i64()
+        }
+        prev_non_empty = !(d.valid && d.codepoint == 32)
+        i += step
+    }
+    let eff_sp = font_sp.to_i64()
+    for adj in line.adjustments {
+        if adj.advance != 0 {
+            let prod = adj.advance * eff_sp
+            total += (prod + if prod < 0 { -500000 } else { 500000 }) / 1000000
+        }
+    }
+    if total > 0 { total.to_u64() } else { 0 }
+}
+
+priv fn boxlog_line_extents_sp(doc: DocumentLayout, fonts: FontMetrics, line: PositionedLine) -> (u64, u64) {
+    let font_sp = boxlog_font_pt_sp(doc, line)
+    if line.math_atom && line.native_code > 0 {
+        let face = cm_face(line.font_id, line.font_size)
+        let (h_em, d_em) = cm_math_extents(face, line.native_code - 1)
+        return ((h_em * font_sp + 500) / 1000, (d_em * font_sp + 500) / 1000)
+    }
+    let slot = font_slot(line.font_id)
+    let source = if slot < fonts.runs.len() { fonts.runs[slot].source } else { slot }
+    if source < fonts.faces.len() && !fonts.faces[source].ink.is_empty() {
+        let max_h: u64 = 0
+        let max_d: u64 = 0
+        let i: u64 = 0
+        while i < line.text.len() {
+            let d = uni_decode_at(line.text, i)
+            if d.byte_len == 0 { break }
+            let pos = font_code_index(fonts.faces[source], d.codepoint)
+            if pos < fonts.faces[source].ink.len() {
+                let ink = fonts.faces[source].ink[pos]
+                if ink.ascent > max_h { max_h = ink.ascent }
+                if ink.descent > max_d { max_d = ink.descent }
+            }
+            i += d.byte_len
+        }
+        return (boxlog_em_to_sp(max_h, font_sp), boxlog_em_to_sp(max_d, font_sp))
+    }
+    if line.font_id < CM_TEXT_FACE_COUNT {
+        let face = cm_face(line.font_id, line.font_size)
+        let style = cm_style(face)
+        let is_mono = style == FONT_MONO || style == FONT_MONO_BOLD
+        let max_h: u64 = 0
+        let max_d: u64 = 0
+        let i: u64 = 0
+        while i < line.text.len() {
+            let d = uni_decode_at(line.text, i)
+            if d.byte_len == 0 { break }
+            let h = boxlog_cm_glyph_height_em1e6(d.codepoint, is_mono)
+            let dp = boxlog_cm_glyph_depth_em1e6(d.codepoint, is_mono)
+            if h > max_h { max_h = h }
+            if dp > max_d { max_d = dp }
+            i += d.byte_len
+        }
+        return (boxlog_em_to_sp(max_h, font_sp), boxlog_em_to_sp(max_d, font_sp))
+    }
+    (
+        boxlog_bp_to_sp(fixed_text_extent(fonts, line, true)),
+        boxlog_bp_to_sp(fixed_text_extent(fonts, line, false)),
+    )
+}
+
+priv fn boxlog_line_ref_less(a: BoxLogLineRef, b: BoxLogLineRef) -> bool {
+    if a.y_x100 != b.y_x100 { return a.y_x100 > b.y_x100 }
+    if a.x_x100 != b.x_x100 { return a.x_x100 < b.x_x100 }
+    a.line_index < b.line_index
+}
+
+// Stable iterative merge sort for line references (top-to-bottom, left-to-right).
+priv fn boxlog_sort_line_refs(mut items: Vec<BoxLogLineRef>) {
+    let n = items.len()
+    if n < 2 { return }
+    let buf: Vec<BoxLogLineRef> = []
+    for item in items { buf.push(item) }
+    let width: u64 = 1
+    while width < n {
+        let lo: u64 = 0
+        while lo < n {
+            let mid = lo + width
+            if mid > n { mid = n }
+            let hi = mid + width
+            if hi > n { hi = n }
+            let i = lo
+            let j = mid
+            let k = lo
+            while i < mid && j < hi {
+                if boxlog_line_ref_less(items[j], items[i]) {
+                    buf[k] = items[j]
+                    j += 1
+                } else {
+                    buf[k] = items[i]
+                    i += 1
+                }
+                k += 1
+            }
+            while i < mid { buf[k] = items[i]; i += 1; k += 1 }
+            while j < hi { buf[k] = items[j]; j += 1; k += 1 }
+            lo += width * 2
+        }
+        for p in 0..n { items[p] = buf[p] }
+        width *= 2
+    }
+}
+
+priv fn boxlog_page_item_less(a: BoxLogPageItem, b: BoxLogPageItem) -> bool {
+    if a.top_y_x100 != b.top_y_x100 { return a.top_y_x100 > b.top_y_x100 }
+    if a.left_x_x100 != b.left_x_x100 { return a.left_x_x100 < b.left_x_x100 }
+    if a.kind != b.kind { return a.kind < b.kind }
+    a.order < b.order
+}
+
+// Stable iterative merge sort for vertical page items.
+priv fn boxlog_sort_page_items(mut items: Vec<BoxLogPageItem>) {
+    let n = items.len()
+    if n < 2 { return }
+    let buf: Vec<BoxLogPageItem> = []
+    for item in items { buf.push(item) }
+    let width: u64 = 1
+    while width < n {
+        let lo: u64 = 0
+        while lo < n {
+            let mid = lo + width
+            if mid > n { mid = n }
+            let hi = mid + width
+            if hi > n { hi = n }
+            let i = lo
+            let j = mid
+            let k = lo
+            while i < mid && j < hi {
+                if boxlog_page_item_less(items[j], items[i]) {
+                    buf[k] = items[j]
+                    j += 1
+                } else {
+                    buf[k] = items[i]
+                    i += 1
+                }
+                k += 1
+            }
+            while i < mid { buf[k] = items[i]; i += 1; k += 1 }
+            while j < hi { buf[k] = items[j]; j += 1; k += 1 }
+            lo += width * 2
+        }
+        for p in 0..n { items[p] = buf[p] }
+        width *= 2
+    }
+}
+
+pub fn boxlog_page_label(doc: DocumentLayout, page_index: u64) -> str {
+    if page_index < doc.page_records.len() {
+        let lbl = doc.page_records[page_index].label()
+        if !lbl.is_empty() { return lbl }
+    }
+    if page_index < doc.page_labels.len() && !doc.page_labels[page_index].is_empty() {
+        return doc.page_labels[page_index].clone()
+    }
+    "${page_index + 1}"
+}
+
+priv fn boxlog_effective_frame(doc: DocumentLayout, page_index: u64) -> PageFrame {
+    let sheet = doc.frame.clone()
+    let geo_idx: u64 = 0
+    geometry_advance(mut sheet, mut geo_idx, doc.geometry_changes, page_index)
+    if sheet.width == 0 && doc.page_width > 0 { sheet.width = doc.page_width }
+    if sheet.height == 0 && doc.page_height > 0 { sheet.height = doc.page_height }
+    sheet
+}
+
+// Derive standard class page-box geometry strictly from PageFrame fields.
+// Returns active: false for non-standard/custom layouts or degenerate frames.
+priv fn boxlog_standard_frame_for_page(sheet: PageFrame, page_index: u64) -> BoxLogStandardFrame {
+    let empty = BoxLogStandardFrame {
+        active: false,
+        left_bp_x100: 0,
+        body_top_bp_x100: 0,
+        body_bottom_bp_x100: 0,
+        text_w_sp: 0,
+        text_h_sp: 0,
+        head_h_sp: 0,
+        head_sep_sp: 0,
+        foot_skip_sp: 0,
+        top_margin_sp: 0,
+        side_margin_sp: 0,
+        inner_h_sp: 0,
+        outer_h_sp: 0,
+        outer_w_sp: 0,
+        parindent_bp_x100: 0,
+        parindent_sp: 0,
+    }
+    if !sheet.standard || sheet.width == 0 || sheet.height == 0 { return empty }
+    let text_w_bp_x100 = if sheet.text_width_x100 > 0 { sheet.text_width_x100 } else { sheet.text_width * 100 }
+    if text_w_bp_x100 == 0 || sheet.text_height_x100 == 0 { return empty }
+
+    let one_in_pt_x100: i64 = 7227
+    let text_w_pt_x100 = boxlog_bp_to_pt_x100(text_w_bp_x100)
+    let text_h_pt_x100 = boxlog_bp_to_pt_x100(sheet.text_height_x100)
+    let head_h_pt_x100 = boxlog_bp_to_pt_x100(sheet.head_height_x100)
+    let head_sep_bp_x100 = if sheet.head_sep_x100 > 0 { sheet.head_sep_x100 } else { sheet.headsep * 100 }
+    let head_sep_pt_x100 = boxlog_bp_to_pt_x100(head_sep_bp_x100)
+    let foot_skip_bp_x100 = if sheet.foot_skip_x100 > 0 { sheet.foot_skip_x100 } else { sheet.footskip * 100 }
+    let foot_skip_pt_x100 = boxlog_bp_to_pt_x100(foot_skip_bp_x100)
+    let top_abs_bp_x100 = if sheet.top_x100 > 0 { sheet.top_x100 } else { sheet.top * 100 }
+    let top_abs_pt_x100 = boxlog_bp_to_pt_x100(top_abs_bp_x100)
+    let left_abs_bp_x100 = if page_index % 2 == 0 {
+        if sheet.odd_left_x100 > 0 { sheet.odd_left_x100 } else { sheet.odd_left * 100 }
+    } else {
+        if sheet.even_left_x100 > 0 { sheet.even_left_x100 } else { sheet.even_left * 100 }
+    }
+    let left_abs_pt_x100 = boxlog_bp_to_pt_x100(left_abs_bp_x100)
+
+    let top_margin_pt_x100 = top_abs_pt_x100.to_i64() - one_in_pt_x100 - head_h_pt_x100.to_i64() - head_sep_pt_x100.to_i64()
+    let side_margin_pt_x100 = left_abs_pt_x100.to_i64() - one_in_pt_x100
+    let inner_h_pt_x100 = head_h_pt_x100 + head_sep_pt_x100 + text_h_pt_x100 + foot_skip_pt_x100
+    let outer_h_pt_x100 = top_margin_pt_x100 + inner_h_pt_x100.to_i64()
+    let outer_w_pt_x100 = side_margin_pt_x100 + text_w_pt_x100.to_i64()
+    if inner_h_pt_x100 == 0 || outer_h_pt_x100 <= 0 || outer_w_pt_x100 <= 0 { return empty }
+
+    let body_top_bp_x100 = if sheet.height > sheet.top { (sheet.height - sheet.top) * 100 } else { 0 }
+    let body_bottom_bp_x100 = if body_top_bp_x100 > sheet.text_height_x100 {
+        body_top_bp_x100 - sheet.text_height_x100
+    } else { 0 }
+    BoxLogStandardFrame {
+        active: true,
+        left_bp_x100: sheet.left(page_index) * 100,
+        body_top_bp_x100,
+        body_bottom_bp_x100,
+        text_w_sp: boxlog_pt_x100_to_sp(text_w_pt_x100),
+        text_h_sp: boxlog_pt_x100_to_sp(text_h_pt_x100),
+        head_h_sp: boxlog_pt_x100_to_sp(head_h_pt_x100),
+        head_sep_sp: boxlog_pt_x100_to_sp(head_sep_pt_x100),
+        foot_skip_sp: boxlog_pt_x100_to_sp(foot_skip_pt_x100),
+        top_margin_sp: boxlog_pt_x100_to_sp_signed(top_margin_pt_x100),
+        side_margin_sp: boxlog_pt_x100_to_sp_signed(side_margin_pt_x100),
+        inner_h_sp: boxlog_pt_x100_to_sp(inner_h_pt_x100),
+        outer_h_sp: boxlog_pt_x100_to_sp_signed(outer_h_pt_x100),
+        outer_w_sp: boxlog_pt_x100_to_sp_signed(outer_w_pt_x100),
+        parindent_bp_x100: sheet.indent * 100,
+        parindent_sp: sheet.indent * 65536,
+    }
+}
+
+priv fn boxlog_push_frame_shift(mut out: std.bytes.Bytes, x_bp_x100: u64, in_frame: bool, frame_left_bp_x100: u64, use_sp: bool) {
+    if in_frame {
+        let rel = x_bp_x100.to_i64() - frame_left_bp_x100.to_i64()
+        if rel != 0 {
+            out.push_str(", shifted ")
+            if use_sp {
+                boxlog_push_sp(mut out, boxlog_bp_to_sp_signed(rel))
+            } else if rel < 0 {
+                out.push_byte('-')
+                boxlog_push_bp_as_pt(mut out, (-rel).to_u64())
+            } else {
+                boxlog_push_bp_as_pt(mut out, rel.to_u64())
+            }
+        }
+    } else if x_bp_x100 > 0 {
+        out.push_str(", shifted ")
+        if use_sp {
+            boxlog_push_sp(mut out, boxlog_bp_to_sp(x_bp_x100).to_i64())
+        } else {
+            boxlog_push_bp_as_pt(mut out, x_bp_x100)
+        }
+    }
+}
+
+priv fn boxlog_push_dim(mut out: std.bytes.Bytes, bp_x100: u64, use_sp: bool) {
+    if use_sp {
+        boxlog_push_sp(mut out, boxlog_bp_to_sp(bp_x100).to_i64())
+    } else {
+        boxlog_push_bp_as_pt(mut out, bp_x100)
+    }
+}
+
+priv fn boxlog_push_vbox_header(mut out: std.bytes.Bytes, depth: u64, h_sp: i64, d_sp: i64, w_sp: i64) {
+    boxlog_push_indent(mut out, depth)
+    out.push_str("\\vbox(")
+    boxlog_push_sp(mut out, h_sp)
+    out.push_byte('+')
+    boxlog_push_sp(mut out, d_sp)
+    out.push_str(")x")
+    boxlog_push_sp(mut out, w_sp)
+}
+
+priv fn boxlog_emit_vgap_sp(mut out: std.bytes.Bytes, depth: u64, delta_sp: i64) {
+    if delta_sp > 0 {
+        boxlog_push_indent(mut out, depth)
+        out.push_str("\\glue ")
+        boxlog_push_sp(mut out, delta_sp)
+        out.push_byte('\n')
+    } else if delta_sp < 0 {
+        boxlog_push_indent(mut out, depth)
+        out.push_str("\\kern")
+        boxlog_push_sp(mut out, delta_sp)
+        out.push_byte('\n')
+    }
+}
+
+priv fn boxlog_push_rgb(mut out: std.bytes.Bytes, r: u64, g: u64, b: u64) {
+    out.push_str(" [rgb ")
+    out.push_u64(r)
+    out.push_byte(',')
+    out.push_u64(g)
+    out.push_byte(',')
+    out.push_u64(b)
+    out.push_byte(']')
+}
+
+priv fn boxlog_push_stroke_width(mut out: std.bytes.Bytes, lw_sp: i64, lw_x100: u64) {
+    if lw_sp != 0 {
+        boxlog_push_sp(mut out, lw_sp)
+    } else {
+        boxlog_push_bp_as_pt(mut out, if lw_x100 == 0 { 40 } else { lw_x100 })
+    }
+}
+
+priv fn boxlog_vector_bounds(v: PageVector) -> (u64, u64, u64, u64) {
+    if v.kind == 1 {
+        let left = if v.x1_x100 > v.x2_x100 { v.x1_x100 - v.x2_x100 } else { 0 }
+        let bottom = if v.y1_x100 > v.y2_x100 { v.y1_x100 - v.y2_x100 } else { 0 }
+        let top = v.y1_x100 + v.y2_x100
+        return (left, top, v.x2_x100 * 2, top - bottom)
+    }
+    let min_x = if v.x1_x100 < v.x2_x100 { v.x1_x100 } else { v.x2_x100 }
+    let max_x = if v.x1_x100 > v.x2_x100 { v.x1_x100 } else { v.x2_x100 }
+    let min_y = if v.y1_x100 < v.y2_x100 { v.y1_x100 } else { v.y2_x100 }
+    let max_y = if v.y1_x100 > v.y2_x100 { v.y1_x100 } else { v.y2_x100 }
+    if v.corners_sp.len() == 4 {
+        let cx1 = if v.corners_sp[0] > 0 { (v.corners_sp[0].to_u64() * 100 + 32768) / 65536 } else { 0 }
+        let cy1 = if v.corners_sp[1] > 0 { (v.corners_sp[1].to_u64() * 100 + 32768) / 65536 } else { 0 }
+        let cx2 = if v.corners_sp[2] > 0 { (v.corners_sp[2].to_u64() * 100 + 32768) / 65536 } else { 0 }
+        let cy2 = if v.corners_sp[3] > 0 { (v.corners_sp[3].to_u64() * 100 + 32768) / 65536 } else { 0 }
+        let lx = if cx1 < cx2 { cx1 } else { cx2 }
+        let rx = if cx1 > cx2 { cx1 } else { cx2 }
+        let by = if cy1 < cy2 { cy1 } else { cy2 }
+        let ty = if cy1 > cy2 { cy1 } else { cy2 }
+        return (lx, ty, rx - lx, ty - by)
+    }
+    (min_x, max_y, max_x - min_x, max_y - min_y)
+}
+
+priv fn boxlog_emit_kern_sp(mut out: std.bytes.Bytes, depth: u64, sp: i64) {
+    boxlog_push_indent(mut out, depth)
+    out.push_str("\\kern")
+    boxlog_push_sp(mut out, sp)
+    out.push_byte('\n')
+}
+
+priv fn boxlog_emit_line_nodes(
+    mut out: std.bytes.Bytes,
+    doc: DocumentLayout,
+    fonts: FontMetrics,
+    line: PositionedLine,
+    depth: u64,
+    options: BoxLogOptions,
+    mut emitted: u64,
+) -> bool {
+    if !options.per_glyph {
+        if emitted >= options.show_box_breadth {
+            boxlog_push_indent(mut out, depth)
+            out.push_str("etc.\n")
+            return false
+        }
+        boxlog_push_indent(mut out, depth)
+        boxlog_push_font_tag(mut out, doc, line)
+        out.push_byte(' ')
+        boxlog_push_escaped_run(mut out, line.text)
+        if line.math_atom && line.native_code > 0 {
+            out.push_str(" (code ")
+            out.push_u64(line.native_code - 1)
+            out.push_byte(')')
+        }
+        out.push_byte('\n')
+        emitted += 1
+        return true
+    }
+
+    let eff_pt_sp = boxlog_font_pt_sp(doc, line).to_i64()
+    let track_sp = if line.tracking_x1000 != 0 { boxlog_bp_x1000_to_sp_signed(line.tracking_x1000) } else { 0 }
+    let (space_sp, stretch_sp, shrink_sp) = boxlog_space_glue_sp(doc, fonts, line)
+    let adj_idx: u64 = 0
+    let i: u64 = 0
+    let text = line.text
+    while i < text.len() {
+        while adj_idx < line.adjustments.len() && line.adjustments[adj_idx].offset < i {
+            adj_idx += 1
+        }
+        if adj_idx < line.adjustments.len() && line.adjustments[adj_idx].offset == i {
+            let adv = line.adjustments[adj_idx].advance
+            adj_idx += 1
+            if adv != 0 {
+                let prod = adv * eff_pt_sp
+                let kern_sp = (prod + if prod < 0 { -500000 } else { 500000 }) / 1000000
+                if kern_sp != 0 {
+                    if emitted >= options.show_box_breadth {
+                        boxlog_push_indent(mut out, depth)
+                        out.push_str("etc.\n")
+                        return false
+                    }
+                    boxlog_emit_kern_sp(mut out, depth, kern_sp)
+                    emitted += 1
+                }
+            }
+        }
+        if emitted >= options.show_box_breadth {
+            boxlog_push_indent(mut out, depth)
+            out.push_str("etc.\n")
+            return false
+        }
+        let d = uni_decode_at(text, i)
+        let step: u64 = if d.byte_len == 0 { 1 } else { d.byte_len }
+        let next = i + step
+        if d.valid && d.codepoint == 32 {
+            boxlog_push_indent(mut out, depth)
+            out.push_str("\\glue ")
+            boxlog_push_sp(mut out, space_sp)
+            if stretch_sp > 0 {
+                out.push_str(" plus ")
+                boxlog_push_sp(mut out, stretch_sp.to_i64())
+            }
+            if shrink_sp > 0 {
+                out.push_str(" minus ")
+                boxlog_push_sp(mut out, shrink_sp.to_i64())
+            }
+            out.push_byte('\n')
+            emitted += 1
+        } else {
+            boxlog_push_indent(mut out, depth)
+            boxlog_push_font_tag(mut out, doc, line)
+            out.push_byte(' ')
+            boxlog_push_glyph(mut out, text, i, next, d.codepoint, d.valid)
+            if line.math_atom && line.native_code > 0 && d.byte_len == text.len() {
+                out.push_str(" (code ")
+                out.push_u64(line.native_code - 1)
+                out.push_byte(')')
+            }
+            out.push_byte('\n')
+            emitted += 1
+            if track_sp != 0 && next < text.len() {
+                if emitted >= options.show_box_breadth {
+                    boxlog_push_indent(mut out, depth)
+                    out.push_str("etc.\n")
+                    return false
+                }
+                boxlog_emit_kern_sp(mut out, depth, track_sp)
+                emitted += 1
+            }
+        }
+        i = next
+    }
+    true
+}
+
+priv fn boxlog_emit_row(
+    mut out: std.bytes.Bytes,
+    doc: DocumentLayout,
+    fonts: FontMetrics,
+    refs: Vec<BoxLogLineRef>,
+    row: BoxLogRow,
+    depth: u64,
+    options: BoxLogOptions,
+    sf: BoxLogStandardFrame,
+    is_header: bool,
+    is_footer: bool,
+) {
+    let all_page_label = true
+    let has_ws = false
+    let ws_uniform = true
+    let ws_val: i64 = 0
+    for k in row.start..row.end {
+        let ln = doc.lines[refs[k].line_index]
+        if !ln.page_label { all_page_label = false }
+        if ln.word_space_x100 != 0 {
+            if !has_ws {
+                has_ws = true
+                ws_val = ln.word_space_x100
+            } else if ln.word_space_x100 != ws_val {
+                ws_uniform = false
+            }
+        }
+    }
+
+    let in_frame = sf.active
+    let span_frame = in_frame && row.min_x_x100 >= sf.left_bp_x100
+    let row_origin_bp_x100 = if span_frame { sf.left_bp_x100 } else { row.min_x_x100 }
+    let row_content_w_sp: u64 = if row.max_x_x100 > row.min_x_x100 {
+        boxlog_bp_to_sp(row.max_x_x100 - row.min_x_x100)
+    } else { 0 }
+    let row_end_rel_sp: u64 = if span_frame && row.max_x_x100 > sf.left_bp_x100 {
+        boxlog_bp_to_sp(row.max_x_x100 - sf.left_bp_x100)
+    } else { row_content_w_sp }
+    let use_frame_width = span_frame && row_end_rel_sp <= sf.text_w_sp + 32768
+    let row_w_sp: u64 = if use_frame_width { sf.text_w_sp } else { row_content_w_sp }
+
+    boxlog_push_indent(mut out, depth)
+    out.push_str("\\hbox(")
+    boxlog_push_sp(mut out, row.height_sp.to_i64())
+    out.push_byte('+')
+    boxlog_push_sp(mut out, row.depth_sp.to_i64())
+    out.push_str(")x")
+    boxlog_push_sp(mut out, row_w_sp.to_i64())
+    if in_frame {
+        if !span_frame && row.min_x_x100 != sf.left_bp_x100 {
+            boxlog_push_frame_shift(mut out, row.min_x_x100, true, sf.left_bp_x100, true)
+        }
+    } else if row.min_x_x100 > 0 {
+        out.push_str(", shifted ")
+        boxlog_push_sp(mut out, boxlog_bp_to_sp(row.min_x_x100).to_i64())
+    }
+    if has_ws && ws_uniform {
+        out.push_str(", word_space ")
+        boxlog_push_sp(mut out, boxlog_bp_to_sp_signed(ws_val))
+    }
+    if all_page_label && row.end > row.start {
+        out.push_str(" [page_label]")
+    }
+    out.push_byte('\n')
+
+    if depth >= options.show_box_depth { return }
+    let child_depth = depth + 1
+    let cur_x_sp: i64 = 0
+    let emitted: u64 = 0
+    for k in row.start..row.end {
+        let ln = doc.lines[refs[k].line_index]
+        let lx = boxlog_line_x_x100(ln)
+        let lw_sp = boxlog_line_width_sp(doc, fonts, ln)
+        let used_indent = false
+        if k == row.start && span_frame && lx > row_origin_bp_x100 {
+            let offset_bp_x100 = lx - row_origin_bp_x100
+            if emitted >= options.show_box_breadth {
+                boxlog_push_indent(mut out, child_depth)
+                out.push_str("etc.\n")
+                return
+            }
+            if !is_header && !is_footer && !all_page_label
+                && sf.parindent_sp > 0 && offset_bp_x100 == sf.parindent_bp_x100 {
+                boxlog_push_indent(mut out, child_depth)
+                out.push_str("\\hbox(0.0+0.0)x")
+                boxlog_push_sp(mut out, sf.parindent_sp.to_i64())
+                out.push_byte('\n')
+                cur_x_sp = sf.parindent_sp.to_i64()
+                used_indent = true
+                emitted += 1
+            } else {
+                let off_sp = boxlog_bp_to_sp(offset_bp_x100).to_i64()
+                boxlog_push_indent(mut out, child_depth)
+                out.push_str("\\glue ")
+                boxlog_push_sp(mut out, off_sp)
+                out.push_byte('\n')
+                cur_x_sp = off_sp
+                emitted += 1
+            }
+        }
+        if !used_indent && !(k == row.start && span_frame && lx > row_origin_bp_x100) {
+            let lx_rel_sp = boxlog_bp_to_sp_signed(lx.to_i64() - row_origin_bp_x100.to_i64())
+            let diff_sp = lx_rel_sp - cur_x_sp
+            if diff_sp >= 656 {
+                if emitted >= options.show_box_breadth {
+                    boxlog_push_indent(mut out, child_depth)
+                    out.push_str("etc.\n")
+                    return
+                }
+                boxlog_push_indent(mut out, child_depth)
+                out.push_str("\\glue ")
+                boxlog_push_sp(mut out, diff_sp)
+                out.push_byte('\n')
+                cur_x_sp = lx_rel_sp
+                emitted += 1
+            } else if diff_sp <= -656 {
+                if emitted >= options.show_box_breadth {
+                    boxlog_push_indent(mut out, child_depth)
+                    out.push_str("etc.\n")
+                    return
+                }
+                boxlog_push_indent(mut out, child_depth)
+                out.push_str("\\kern")
+                boxlog_push_sp(mut out, diff_sp)
+                out.push_byte('\n')
+                cur_x_sp = lx_rel_sp
+                emitted += 1
+            }
+        }
+        let wrap_raise = ln.math_atom && ln.native_raise > 0
+        let wrap_tf = ln.transform is .Some(_)
+        if wrap_raise || wrap_tf {
+            if emitted >= options.show_box_breadth {
+                boxlog_push_indent(mut out, child_depth)
+                out.push_str("etc.\n")
+                return
+            }
+            let (lh_sp, ld_sp) = boxlog_line_extents_sp(doc, fonts, ln)
+            boxlog_push_indent(mut out, child_depth)
+            out.push_str("\\hbox(")
+            boxlog_push_sp(mut out, lh_sp.to_i64())
+            out.push_byte('+')
+            boxlog_push_sp(mut out, ld_sp.to_i64())
+            out.push_str(")x")
+            boxlog_push_sp(mut out, lw_sp.to_i64())
+            if wrap_raise {
+                out.push_str(", shifted -")
+                boxlog_push_sp(mut out, boxlog_bp_to_sp(ln.native_raise).to_i64())
+            }
+            if ln.transform is .Some(tr) {
+                out.push_str(" [transform ")
+                out.push_i64(tr.a_x1000)
+                out.push_byte(' ')
+                out.push_i64(tr.b_x1000)
+                out.push_byte(' ')
+                out.push_i64(tr.c_x1000)
+                out.push_byte(' ')
+                out.push_i64(tr.d_x1000)
+                out.push_byte(']')
+            }
+            out.push_byte('\n')
+            emitted += 1
+            if child_depth < options.show_box_depth {
+                let inner_emitted: u64 = 0
+                let _ = boxlog_emit_line_nodes(mut out, doc, fonts, ln, child_depth + 1, options, mut inner_emitted)
+            }
+        } else {
+            if !boxlog_emit_line_nodes(mut out, doc, fonts, ln, child_depth, options, mut emitted) {
+                return
+            }
+        }
+        cur_x_sp += lw_sp.to_i64()
+    }
+    if is_footer && use_frame_width && sf.text_w_sp.to_i64() > cur_x_sp {
+        if emitted >= options.show_box_breadth {
+            boxlog_push_indent(mut out, child_depth)
+            out.push_str("etc.\n")
+            return
+        }
+        boxlog_push_indent(mut out, child_depth)
+        out.push_str("\\glue ")
+        boxlog_push_sp(mut out, sf.text_w_sp.to_i64() - cur_x_sp)
+        out.push_byte('\n')
+    }
+}
+
+priv fn boxlog_emit_rule(
+    mut out: std.bytes.Bytes, rule: PageRule, depth: u64, in_frame: bool, frame_left_bp_x100: u64, use_sp: bool,
+) {
+    boxlog_push_indent(mut out, depth)
+    out.push_str("\\rule(")
+    boxlog_push_dim(mut out, rule.h_x100, use_sp)
+    out.push_str("+0.0)x")
+    boxlog_push_dim(mut out, rule.w_x100, use_sp)
+    boxlog_push_frame_shift(mut out, rule.x_x100, in_frame, frame_left_bp_x100, use_sp)
+    if rule.is_stroke {
+        out.push_str(" [stroke ")
+        boxlog_push_stroke_width(mut out, rule.line_width_sp, rule.line_width_x100)
+        out.push_byte(']')
+    }
+    if rule.background { out.push_str(" [background]") }
+    if rule.r != 0 || rule.g != 0 || rule.b != 0 {
+        boxlog_push_rgb(mut out, rule.r, rule.g, rule.b)
+    }
+    out.push_byte('\n')
+}
+
+priv fn boxlog_emit_vector(
+    mut out: std.bytes.Bytes, v: PageVector, depth: u64, in_frame: bool, frame_left_bp_x100: u64, use_sp: bool,
+) {
+    let (vx, _, vw, vh) = boxlog_vector_bounds(v)
+    boxlog_push_indent(mut out, depth)
+    out.push_str("\\vector(")
+    boxlog_push_dim(mut out, vh, use_sp)
+    out.push_str("+0.0)x")
+    boxlog_push_dim(mut out, vw, use_sp)
+    boxlog_push_frame_shift(mut out, vx, in_frame, frame_left_bp_x100, use_sp)
+    out.push_str(" [")
+    if v.kind == 1 { out.push_str("ellipse") }
+    else if v.kind == 2 { out.push_str("dashed") }
+    else if v.kind == 3 { out.push_str("path") }
+    else { out.push_str("line") }
+    if v.is_stroke {
+        out.push_str(" stroke ")
+        boxlog_push_stroke_width(mut out, v.line_width_sp, v.line_width_x100)
+    } else {
+        out.push_str(" fill")
+    }
+    if v.closed { out.push_str(" closed") }
+    if !v.path.is_empty() {
+        out.push_str(" segs=")
+        out.push_u64(v.path.len())
+    }
+    out.push_byte(']')
+    out.push_byte('\n')
+}
+
+priv fn boxlog_emit_image(
+    mut out: std.bytes.Bytes, im: PdfImage, depth: u64, in_frame: bool, frame_left_bp_x100: u64, use_sp: bool,
+) {
+    boxlog_push_indent(mut out, depth)
+    out.push_str("\\image(")
+    boxlog_push_dim(mut out, im.h_x100, use_sp)
+    out.push_str("+0.0)x")
+    boxlog_push_dim(mut out, im.w_x100, use_sp)
+    boxlog_push_frame_shift(mut out, im.x_x100, in_frame, frame_left_bp_x100, use_sp)
+    out.push_str(" [")
+    if !im.form.parts.is_empty() {
+        out.push_str("form")
+    } else if im.is_jpeg {
+        out.push_str("jpeg")
+    } else {
+        out.push_str("png")
+    }
+    if im.pixel_w > 0 || im.pixel_h > 0 {
+        out.push_byte(' ')
+        out.push_u64(im.pixel_w)
+        out.push_byte('x')
+        out.push_u64(im.pixel_h)
+    }
+    out.push_byte(']')
+    out.push_byte('\n')
+}
+
+priv fn boxlog_emit_link(
+    mut out: std.bytes.Bytes, link: PdfLink, depth: u64, in_frame: bool, frame_left_bp_x100: u64, use_sp: bool,
+) {
+    boxlog_push_indent(mut out, depth)
+    out.push_str("\\link(")
+    boxlog_push_dim(mut out, link.h_x100, use_sp)
+    out.push_str("+0.0)x")
+    boxlog_push_dim(mut out, link.w_x100, use_sp)
+    boxlog_push_frame_shift(mut out, link.x_x100, in_frame, frame_left_bp_x100, use_sp)
+    if !link.url.is_empty() {
+        out.push_str(" -> ")
+        out.push_str(link.url)
+    } else if link.destination_y > 0 {
+        out.push_str(" -> y=")
+        boxlog_push_dim(mut out, link.destination_y * 100, use_sp)
+    }
+    out.push_byte('\n')
+}
+
+priv fn boxlog_sp_to_bp_x100(sp: u64) -> u64 {
+    (sp * 720000 + 236814336) / 473628672
+}
+
+priv fn boxlog_emit_vertical_items(
+    mut out: std.bytes.Bytes,
+    doc: DocumentLayout,
+    fonts: FontMetrics,
+    line_refs: Vec<BoxLogLineRef>,
+    rows: Vec<BoxLogRow>,
+    items: Vec<BoxLogPageItem>,
+    start_cursor_bp_x100: u64,
+    start_cursor_sp: i64,
+    depth: u64,
+    options: BoxLogOptions,
+    sf: BoxLogStandardFrame,
+    is_header: bool,
+    is_footer: bool,
+) {
+    let use_sp = sf.active
+    let in_frame = sf.active
+    let cursor_bp = start_cursor_bp_x100
+    let cursor_sp = start_cursor_sp
+    let emitted: u64 = 0
+    for item in items {
+        if emitted >= options.show_box_breadth {
+            boxlog_push_indent(mut out, depth)
+            out.push_str("etc.\n")
+            return
+        }
+        let is_overlay = item.kind == BOXLOG_KIND_BG_RULE || item.kind == BOXLOG_KIND_LINK
+        if !is_overlay {
+            if use_sp {
+                let item_top_sp: i64 = if item.kind == BOXLOG_KIND_ROW {
+                    let row = rows[item.index]
+                    boxlog_bp_to_sp(row.baseline_y_x100).to_i64() + row.height_sp.to_i64()
+                } else {
+                    boxlog_bp_to_sp(item.top_y_x100).to_i64()
+                }
+                let delta = cursor_sp - item_top_sp
+                if delta != 0 {
+                    boxlog_emit_vgap_sp(mut out, depth, delta)
+                    emitted += 1
+                    if emitted >= options.show_box_breadth {
+                        boxlog_push_indent(mut out, depth)
+                        out.push_str("etc.\n")
+                        return
+                    }
+                }
+            } else {
+                if cursor_bp > item.top_y_x100 {
+                    boxlog_push_indent(mut out, depth)
+                    out.push_str("\\glue ")
+                    boxlog_push_bp_as_pt(mut out, cursor_bp - item.top_y_x100)
+                    out.push_byte('\n')
+                    emitted += 1
+                    if emitted >= options.show_box_breadth {
+                        boxlog_push_indent(mut out, depth)
+                        out.push_str("etc.\n")
+                        return
+                    }
+                } else if cursor_bp < item.top_y_x100 {
+                    boxlog_push_indent(mut out, depth)
+                    out.push_str("\\kern-")
+                    boxlog_push_bp_as_pt(mut out, item.top_y_x100 - cursor_bp)
+                    out.push_byte('\n')
+                    emitted += 1
+                    if emitted >= options.show_box_breadth {
+                        boxlog_push_indent(mut out, depth)
+                        out.push_str("etc.\n")
+                        return
+                    }
+                }
+            }
+        }
+        if item.kind == BOXLOG_KIND_BG_RULE || item.kind == BOXLOG_KIND_RULE {
+            let rule = doc.rules[item.index]
+            boxlog_emit_rule(mut out, rule, depth, in_frame, sf.left_bp_x100, use_sp)
+            if !is_overlay {
+                cursor_bp = rule.y_x100
+                cursor_sp = boxlog_bp_to_sp(rule.y_x100).to_i64()
+            }
+        } else if item.kind == BOXLOG_KIND_IMAGE {
+            let im = doc.images[item.index]
+            boxlog_emit_image(mut out, im, depth, in_frame, sf.left_bp_x100, use_sp)
+            cursor_bp = im.y_x100
+            cursor_sp = boxlog_bp_to_sp(im.y_x100).to_i64()
+        } else if item.kind == BOXLOG_KIND_VECTOR {
+            let v = doc.vectors[item.index]
+            let (_, vtop, _, vh) = boxlog_vector_bounds(v)
+            boxlog_emit_vector(mut out, v, depth, in_frame, sf.left_bp_x100, use_sp)
+            let bot = if vtop > vh { vtop - vh } else { 0 }
+            cursor_bp = bot
+            cursor_sp = boxlog_bp_to_sp(bot).to_i64()
+        } else if item.kind == BOXLOG_KIND_ROW {
+            let row = rows[item.index]
+            boxlog_emit_row(mut out, doc, fonts, line_refs, row, depth, options, sf, is_header, is_footer)
+            let row_bot_sp = boxlog_bp_to_sp(row.baseline_y_x100).to_i64() - row.depth_sp.to_i64()
+            cursor_sp = row_bot_sp
+            let depth_bp = boxlog_sp_to_bp_x100(row.depth_sp)
+            cursor_bp = if row.baseline_y_x100 > depth_bp { row.baseline_y_x100 - depth_bp } else { 0 }
+        } else {
+            boxlog_emit_link(mut out, doc.links[item.index], depth, in_frame, sf.left_bp_x100, use_sp)
+        }
+        emitted += 1
+    }
+}
+
+priv fn boxlog_render_page_into(
+    mut out: std.bytes.Bytes,
+    doc: DocumentLayout,
+    fonts: FontMetrics,
+    page_index: u64,
+    options: BoxLogOptions,
+) {
+    let sheet = boxlog_effective_frame(doc, page_index)
+    let sheet_w = sheet.sheet_width()
+    let sheet_h = sheet.sheet_height()
+    let sf = boxlog_standard_frame_for_page(sheet, page_index)
+    let label = boxlog_page_label(doc, page_index)
+
+    out.push_str("Completed box being shipped out [")
+    out.push_str(label)
+    out.push_str("]\n")
+    if sf.active {
+        boxlog_push_vbox_header(mut out, 0, sf.outer_h_sp, 0, sf.outer_w_sp)
+        out.push_byte('\n')
+    } else {
+        out.push_str("\\vbox(")
+        boxlog_push_bp_as_pt(mut out, sheet_h)
+        out.push_str("+0.0)x")
+        boxlog_push_bp_as_pt(mut out, sheet_w)
+        out.push_byte('\n')
+    }
+
+    if options.show_box_depth == 0 { return }
+
+    // Collect and sort all lines on this page by descending baseline y, then x.
+    let line_refs: Vec<BoxLogLineRef> = []
+    for i in 0..doc.lines.len() {
+        let ln = doc.lines[i]
+        if ln.page != page_index { continue }
+        line_refs.push(BoxLogLineRef {
+            line_index: i,
+            y_x100: boxlog_line_y_x100(ln),
+            x_x100: boxlog_line_x_x100(ln),
+        })
+    }
+    boxlog_sort_line_refs(mut line_refs)
+
+    // Group lines sharing the exact same baseline y_x100 into horizontal row boxes.
+    let rows: Vec<BoxLogRow> = []
+    let r_start: u64 = 0
+    while r_start < line_refs.len() {
+        let baseline = line_refs[r_start].y_x100
+        let r_end = r_start + 1
+        while r_end < line_refs.len() && line_refs[r_end].y_x100 == baseline {
+            r_end += 1
+        }
+        let min_x = line_refs[r_start].x_x100
+        let max_x = min_x
+        let max_h_sp: u64 = 0
+        let max_d_sp: u64 = 0
+        for k in r_start..r_end {
+            let ln = doc.lines[line_refs[k].line_index]
+            let lx = line_refs[k].x_x100
+            let lw = boxlog_line_width_x100(doc, fonts, ln)
+            if lx + lw > max_x { max_x = lx + lw }
+            let (lh_sp, ld_sp) = boxlog_line_extents_sp(doc, fonts, ln)
+            let raise_sp = if ln.native_raise > 0 { boxlog_bp_to_sp(ln.native_raise) } else { 0 }
+            let raised_h = lh_sp + raise_sp
+            let lowered_d = if ld_sp > raise_sp { ld_sp - raise_sp } else { 0 }
+            if raised_h > max_h_sp { max_h_sp = raised_h }
+            if lowered_d > max_d_sp { max_d_sp = lowered_d }
+        }
+        rows.push(BoxLogRow {
+            start: r_start,
+            end: r_end,
+            baseline_y_x100: baseline,
+            min_x_x100: min_x,
+            max_x_x100: max_x,
+            height_sp: max_h_sp,
+            depth_sp: max_d_sp,
+        })
+        r_start = r_end
+    }
+
+    // Merge all materialized elements on this page into vertical top-to-bottom order.
+    let items: Vec<BoxLogPageItem> = []
+    let seq: u64 = 0
+    if options.include_rules {
+        for i in 0..doc.rules.len() {
+            let rule = doc.rules[i]
+            if rule.page != page_index { continue }
+            let kind = if rule.background { BOXLOG_KIND_BG_RULE } else { BOXLOG_KIND_RULE }
+            items.push(BoxLogPageItem {
+                kind, index: i, top_y_x100: rule.y_x100 + rule.h_x100, left_x_x100: rule.x_x100, order: seq,
+            })
+            seq += 1
+        }
+    }
+    if options.include_images {
+        for i in 0..doc.images.len() {
+            let im = doc.images[i]
+            if im.page != page_index { continue }
+            items.push(BoxLogPageItem {
+                kind: BOXLOG_KIND_IMAGE, index: i, top_y_x100: im.y_x100 + im.h_x100, left_x_x100: im.x_x100, order: seq,
+            })
+            seq += 1
+        }
+    }
+    if options.include_vectors {
+        for i in 0..doc.vectors.len() {
+            let v = doc.vectors[i]
+            if v.page != page_index { continue }
+            let (vx, vtop, _, _) = boxlog_vector_bounds(v)
+            items.push(BoxLogPageItem {
+                kind: BOXLOG_KIND_VECTOR, index: i, top_y_x100: vtop, left_x_x100: vx, order: seq,
+            })
+            seq += 1
+        }
+    }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let row_h_bp = boxlog_sp_to_bp_x100(row.height_sp)
+        items.push(BoxLogPageItem {
+            kind: BOXLOG_KIND_ROW, index: i, top_y_x100: row.baseline_y_x100 + row_h_bp,
+            left_x_x100: row.min_x_x100, order: seq,
+        })
+        seq += 1
+    }
+    if options.include_links {
+        for i in 0..doc.links.len() {
+            let link = doc.links[i]
+            if link.page != page_index { continue }
+            items.push(BoxLogPageItem {
+                kind: BOXLOG_KIND_LINK, index: i, top_y_x100: link.y_x100 + link.h_x100,
+                left_x_x100: link.x_x100, order: seq,
+            })
+            seq += 1
+        }
+    }
+    boxlog_sort_page_items(mut items)
+
+    if !sf.active {
+        boxlog_emit_vertical_items(
+            mut out, doc, fonts, line_refs, rows, items, sheet_h, 0, 1, options, sf, false, false,
+        )
+        return
+    }
+
+    // Standard class page: nest materialized items into the physical PageFrame
+    // boxes (outer vbox -> topmargin -> shifted inner vbox -> head / body / foot).
+    let overlays: Vec<BoxLogPageItem> = []
+    let header_items: Vec<BoxLogPageItem> = []
+    let body_items: Vec<BoxLogPageItem> = []
+    let footer_items: Vec<BoxLogPageItem> = []
+    for item in items {
+        if item.kind == BOXLOG_KIND_BG_RULE {
+            overlays.push(item)
+        } else if item.kind == BOXLOG_KIND_ROW {
+            let row = rows[item.index]
+            if row.baseline_y_x100 > sf.body_top_bp_x100 {
+                header_items.push(item)
+            } else if row.baseline_y_x100 < sf.body_bottom_bp_x100 {
+                footer_items.push(item)
+            } else {
+                body_items.push(item)
+            }
+        } else if item.top_y_x100 > sf.body_top_bp_x100 + 100 {
+            header_items.push(item)
+        } else if item.top_y_x100 < sf.body_bottom_bp_x100 {
+            footer_items.push(item)
+        } else {
+            body_items.push(item)
+        }
+    }
+
+    let outer_emitted: u64 = 0
+    for ov in overlays {
+        if outer_emitted >= options.show_box_breadth {
+            out.push_str(".etc.\n")
+            return
+        }
+        boxlog_emit_rule(mut out, doc.rules[ov.index], 1, false, 0, true)
+        outer_emitted += 1
+    }
+    if sf.top_margin_sp != 0 {
+        if outer_emitted >= options.show_box_breadth {
+            out.push_str(".etc.\n")
+            return
+        }
+        boxlog_emit_vgap_sp(mut out, 1, sf.top_margin_sp)
+        outer_emitted += 1
+    }
+    if outer_emitted >= options.show_box_breadth {
+        out.push_str(".etc.\n")
+        return
+    }
+    boxlog_push_vbox_header(mut out, 1, sf.inner_h_sp.to_i64(), 0, sf.text_w_sp.to_i64())
+    if sf.side_margin_sp != 0 {
+        out.push_str(", shifted ")
+        boxlog_push_sp(mut out, sf.side_margin_sp)
+    }
+    out.push_byte('\n')
+
+    if options.show_box_depth <= 1 { return }
+
+    let inner_emitted: u64 = 0
+    if sf.head_h_sp > 0 || !header_items.is_empty() {
+        if inner_emitted >= options.show_box_breadth {
+            out.push_str("..etc.\n")
+            return
+        }
+        boxlog_push_vbox_header(mut out, 2, sf.head_h_sp.to_i64(), 0, sf.text_w_sp.to_i64())
+        out.push_byte('\n')
+        inner_emitted += 1
+        if !header_items.is_empty() && options.show_box_depth >= 3 {
+            let head_top_sp = boxlog_bp_to_sp(sf.body_top_bp_x100).to_i64()
+                + sf.head_sep_sp.to_i64() + sf.head_h_sp.to_i64()
+            boxlog_emit_vertical_items(
+                mut out, doc, fonts, line_refs, rows, header_items, 0, head_top_sp, 3, options, sf, true, false,
+            )
+        }
+        if sf.head_sep_sp > 0 {
+            if inner_emitted >= options.show_box_breadth {
+                out.push_str("..etc.\n")
+                return
+            }
+            boxlog_emit_vgap_sp(mut out, 2, sf.head_sep_sp.to_i64())
+            inner_emitted += 1
+        }
+    }
+
+    if inner_emitted >= options.show_box_breadth {
+        out.push_str("..etc.\n")
+        return
+    }
+    boxlog_push_vbox_header(mut out, 2, sf.text_h_sp.to_i64(), 0, sf.text_w_sp.to_i64())
+    out.push_byte('\n')
+    inner_emitted += 1
+    if !body_items.is_empty() && options.show_box_depth >= 3 {
+        let body_top_sp = boxlog_bp_to_sp(sf.body_top_bp_x100).to_i64()
+        boxlog_emit_vertical_items(
+            mut out, doc, fonts, line_refs, rows, body_items, 0, body_top_sp, 3, options, sf, false, false,
+        )
+    }
+
+    if !footer_items.is_empty() {
+        if inner_emitted >= options.show_box_breadth {
+            out.push_str("..etc.\n")
+            return
+        }
+        let first_footer = footer_items[0]
+        if footer_items.len() == 1 && first_footer.kind == BOXLOG_KIND_ROW {
+            let frow = rows[first_footer.index]
+            if sf.foot_skip_sp > frow.height_sp {
+                boxlog_emit_vgap_sp(mut out, 2, (sf.foot_skip_sp - frow.height_sp).to_i64())
+                inner_emitted += 1
+                if inner_emitted >= options.show_box_breadth {
+                    out.push_str("..etc.\n")
+                    return
+                }
+            }
+            boxlog_emit_row(mut out, doc, fonts, line_refs, frow, 2, options, sf, false, true)
+        } else {
+            let body_bot_sp = boxlog_bp_to_sp(sf.body_bottom_bp_x100).to_i64()
+            boxlog_emit_vertical_items(
+                mut out, doc, fonts, line_refs, rows, footer_items, 0, body_bot_sp, 2, options, sf, false, true,
+            )
+        }
+    }
+}
+
+/// Render a single 0-indexed page in TeX \showoutput diagnostic format.
+pub fn boxlog_render_page(
+    doc: DocumentLayout, fonts: FontMetrics, page_index: u64, options: BoxLogOptions,
+) -> str {
+    if page_index >= doc.page_count { return "" }
+    let out = std.bytes.Bytes.new()
+    boxlog_render_page_into(mut out, doc, fonts, page_index, options)
+    out.into_str_lossy()
+}
+
+/// Render all shipped-out pages of a DocumentLayout with explicit BoxLogOptions.
+pub fn boxlog_render_with_options(
+    doc: DocumentLayout, fonts: FontMetrics, options: BoxLogOptions,
+) -> str {
+    if doc.page_count == 0 { return "" }
+    let out = std.bytes.Bytes.new()
+    for p in 0..doc.page_count {
+        boxlog_render_page_into(mut out, doc, fonts, p, options)
+    }
+    out.into_str_lossy()
+}
+
+/// Render all shipped-out pages of a DocumentLayout in TeX-style \showoutput format.
+/// Safe to call directly from cli.blood after layout (and optionally after chrome/font finalization).
+pub fn boxlog_render(doc: DocumentLayout, fonts: FontMetrics) -> str {
+    boxlog_render_with_options(doc, fonts, BoxLogOptions {})
+}
+
+test "boxlog converts bp coordinates to TeX points and formats scaled points" {
+    let out = std.bytes.Bytes.new()
+    boxlog_push_bp_as_pt(mut out, 61200)
+    assert out.into_str_lossy() == "614.3"
+    let sp_out = std.bytes.Bytes.new()
+    boxlog_push_sp(mut sp_out, 40258437)
+    assert sp_out.into_str_lossy() == "614.295"
+    let rule_out = std.bytes.Bytes.new()
+    boxlog_push_sp(mut rule_out, 26214)
+    assert rule_out.into_str_lossy() == "0.4"
+    let zero_out = std.bytes.Bytes.new()
+    boxlog_push_sp(mut zero_out, 0)
+    assert zero_out.into_str_lossy() == "0.0"
+    let size_out = std.bytes.Bytes.new()
+    boxlog_push_size_tag(mut size_out, 1440)
+    assert size_out.into_str_lossy() == "14.4"
+}
+
+test "boxlog renders real laid-out pages, rows, glyphs, and glue without synthetic boxes" {
+    let tex = "\\documentclass{article}\n\\begin{document}\nHello world.\n\\end{document}"
+    let blocks = parse(tex)?
+    let doc = layout_blocks(tex, blocks)
+    let log = boxlog_render(doc, FontMetrics {})
+    assert log.contains("Completed box being shipped out [1]")
+    assert log.contains("\\vbox(")
+    assert log.contains(".\\hbox(")
+    assert log.contains("..\\OT1/cmr/m/n/10 H")
+    assert log.contains("..\\OT1/cmr/m/n/10 e")
+    assert log.contains("..\\glue ")
+    assert !log.contains("\\topskip")
+    assert !log.contains("\\parfillskip")
+    assert !log.contains("\\rightskip")
+}
+
+test "boxlog reports word_space glue, kerning adjustments, tracking, and raised math atoms" {
+    let line = PositionedLine {
+        page: 0, x: 72, y: 700, font_id: FONT_BODY, font_size: 10,
+        text: "AV a", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 100,
+        tracking_x1000: 500,
+        adjustments: [FontAdjustment { offset: 1, advance: -80000 }],
+    }
+    let math = PositionedLine {
+        page: 0, x: 120, y: 700, font_id: FONT_MATH_ITALIC, font_size: 7,
+        text: "x", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0,
+        math_atom: true, native_code: 121, native_raise: 350,
+    }
+    let doc = DocumentLayout {
+        page_width: PAGE_WIDTH, page_height: PAGE_HEIGHT, page_count: 1,
+        lines: [line, math], rules: [], vectors: [], links: [], outlines: [], images: [],
+        doc_title: "", doc_author: "",
+    }
+    let log = boxlog_render(doc, FontMetrics {})
+    assert log.contains("word_space ")
+    assert log.contains("\\kern-")
+    assert log.contains("\\kern0.5")
+    assert log.contains("shifted -3.51")
+    assert log.contains("\\OML/cmm/m/it/7 x (code 120)")
+}
+
+test "boxlog handles rules, vectors, ellipses, images, links, page labels, and geometry changes" {
+    let flow = PageFlow { running: PAGE_PLAIN }
+    start_numbering(mut flow, 0, page_format("roman"))
+    sync_page_flow(mut flow, 1)
+    let rule = PageRule {
+        page: 0, x_x100: 7200, y_x100: 68000, w_x100: 34400, h_x100: 40,
+        is_stroke: true, line_width_x100: 0, line_width_sp: 26214, r: 255, g: 0, b: 0,
+    }
+    let bg = PageRule {
+        background: true, page: 0, x_x100: 0, y_x100: 0, w_x100: 61200, h_x100: 79200,
+        is_stroke: false, line_width_x100: 0, line_width_sp: 0, r: 240, g: 240, b: 240,
+    }
+    let ellipse = PageVector {
+        page: 0, kind: 1, x1_x100: 20000, y1_x100: 50000, x2_x100: 3000, y2_x100: 1500,
+        is_stroke: true, line_width_x100: 40, line_width_sp: 0, r: 0, g: 0, b: 0, color_model: 0, k: 0,
+    }
+    let im = PdfImage {
+        page: 0, x_x100: 7200, y_x100: 40000, w_x100: 10000, h_x100: 5000,
+        pixel_w: 200, pixel_h: 100, bits_per_comp: 8, colors: 3, is_jpeg: true, data: [],
+    }
+    let link = PdfLink {
+        page: 0, x_x100: 7200, y_x100: 69000, w_x100: 5000, h_x100: 1200, url: "https://example.org",
+    }
+    let alt_frame = PageFrame { width: 595, height: 842 }
+    let doc = DocumentLayout {
+        page_width: PAGE_WIDTH, page_height: PAGE_HEIGHT, page_count: 2,
+        page_records: flow.pages,
+        geometry_changes: [GeometryChange { page: 1, frame: alt_frame }],
+        lines: [], rules: [rule, bg], vectors: [ellipse], links: [link], outlines: [], images: [im],
+        doc_title: "", doc_author: "",
+    }
+    let log = boxlog_render(doc, FontMetrics {})
+    assert log.contains("Completed box being shipped out [i]")
+    assert log.contains("Completed box being shipped out [ii]")
+    assert log.contains("\\vbox(845.16+0.0)x597.23")
+    assert log.contains(".\\rule(")
+    assert log.contains("[stroke 0.4]")
+    assert log.contains("[background]")
+    assert log.contains("[rgb 255,0,0]")
+    assert log.contains("[ellipse stroke ")
+    assert log.contains(".\\image(")
+    assert log.contains("[jpeg 200x100]")
+    assert log.contains(".\\link(")
+    assert log.contains("-> https://example.org")
+}
+
+test "boxlog respects empty docs, compact mode, depth, and breadth limits" {
+    let empty = DocumentLayout {
+        page_width: PAGE_WIDTH, page_height: PAGE_HEIGHT, page_count: 0,
+        lines: [], rules: [], vectors: [], links: [], outlines: [], images: [],
+        doc_title: "", doc_author: "",
+    }
+    assert boxlog_render(empty, FontMetrics {}) == ""
+    assert boxlog_render_page(empty, FontMetrics {}, 0, BoxLogOptions {}) == ""
+
+    let ln = PositionedLine {
+        page: 0, x: 72, y: 700, font_id: FONT_BODY, font_size: 10,
+        text: "Hello", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0,
+    }
+    let doc = DocumentLayout {
+        page_width: PAGE_WIDTH, page_height: PAGE_HEIGHT, page_count: 1,
+        lines: [ln], rules: [], vectors: [], links: [], outlines: [], images: [],
+        doc_title: "", doc_author: "",
+    }
+    let compact = boxlog_render_with_options(doc, FontMetrics {}, BoxLogOptions { per_glyph: false })
+    assert compact.contains("..\\OT1/cmr/m/n/10 Hello")
+    let shallow = boxlog_render_with_options(doc, FontMetrics {}, BoxLogOptions { show_box_depth: 0 })
+    assert shallow.contains("\\vbox(")
+    assert !shallow.contains(".\\hbox(")
+    let narrow = boxlog_render_with_options(doc, FontMetrics {}, BoxLogOptions { show_box_breadth: 2 })
+    assert narrow.contains("etc.")
+}
+
+test "boxlog nests standard article page boxes with scaled point precision and indentation" {
+    let letter_tex = "\\documentclass{article}\n\\begin{document}\nContent\n\\end{document}"
+    let letter_blocks = parse(letter_tex)?
+    let letter_doc = layout_blocks(letter_tex, letter_blocks)
+    let letter_log = boxlog_render(letter_doc, FontMetrics {})
+    assert letter_log.contains("Completed box being shipped out [1]\n\\vbox(633.0+0.0)x407.0\n")
+    assert letter_log.contains(".\\glue 16.0\n")
+    assert letter_log.contains(".\\vbox(617.0+0.0)x345.0, shifted 62.0\n")
+    assert letter_log.contains("..\\vbox(12.0+0.0)x345.0\n")
+    assert letter_log.contains("..\\glue 25.0\n")
+    assert letter_log.contains("..\\vbox(550.0+0.0)x345.0\n")
+    assert letter_log.contains("...\\hbox(6.83331+0.0)x345.0\n")
+    assert letter_log.contains("....\\hbox(0.0+0.0)x15.0\n")
+    assert letter_log.contains("..\\glue 23.55556\n")
+    assert letter_log.contains("..\\hbox(6.44444+0.0)x345.0 [page_label]\n")
+    assert !letter_log.contains("\\topskip")
+    assert !letter_log.contains("\\parfillskip")
+    assert !letter_log.contains("\\rightskip")
+    assert !letter_log.contains("\\penalty")
+    assert !letter_log.contains("\\write")
+    assert !letter_log.contains("\\special")
+
+    let a4_tex = "\\documentclass[a4paper]{article}\n\\begin{document}\naaa bbb\n\\end{document}"
+    let a4_blocks = parse(a4_tex)?
+    let a4_doc = layout_blocks(a4_tex, a4_blocks)
+    let a4_log = boxlog_render(a4_doc, FontMetrics {})
+    assert a4_log.contains("Completed box being shipped out [1]\n\\vbox(682.0+0.0)x398.0\n")
+    assert a4_log.contains(".\\glue 17.0\n")
+    assert a4_log.contains(".\\vbox(665.0+0.0)x345.0, shifted 53.0\n")
+    assert a4_log.contains("..\\vbox(598.0+0.0)x345.0\n")
+    assert a4_log.contains("...\\hbox(6.94444+0.0)x345.0\n")
+    assert a4_log.contains("....\\hbox(0.0+0.0)x15.0\n")
+    assert a4_log.contains("....\\glue 3.33333 plus 1.66666 minus 1.11111\n")
+}
+
+test "boxlog uses exact CM glyph heights, depths, and fontdimen space glue in scaled points" {
+    let base_doc = DocumentLayout {
+        page_width: PAGE_WIDTH, page_height: PAGE_HEIGHT, page_count: 1,
+        lines: [], rules: [], vectors: [], links: [], outlines: [], images: [],
+        doc_title: "", doc_author: "",
+    }
+    let digit_line = PositionedLine {
+        page: 0, x: 72, y: 700, font_id: FONT_BODY, font_size: 10,
+        text: "1", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0,
+    }
+    let (dh, dd) = boxlog_line_extents_sp(base_doc, FontMetrics {}, digit_line)
+    let out = std.bytes.Bytes.new()
+    boxlog_push_sp(mut out, dh.to_i64())
+    assert out.into_str_lossy() == "6.44444"
+    assert dd == 0
+
+    let desc_line = PositionedLine {
+        page: 0, x: 72, y: 700, font_id: FONT_BODY, font_size: 10,
+        text: "Cg()", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0,
+    }
+    let (ph, pd) = boxlog_line_extents_sp(base_doc, FontMetrics {}, desc_line)
+    let ph_out = std.bytes.Bytes.new()
+    boxlog_push_sp(mut ph_out, ph.to_i64())
+    let pd_out = std.bytes.Bytes.new()
+    boxlog_push_sp(mut pd_out, pd.to_i64())
+    assert ph_out.into_str_lossy() == "7.5"
+    assert pd_out.into_str_lossy() == "2.5"
+
+    let mono_line = PositionedLine {
+        page: 0, x: 72, y: 700, font_id: FONT_MONO, font_size: 10,
+        text: "a b", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0,
+    }
+    let (mw, mst, msh) = boxlog_space_glue_sp(base_doc, FontMetrics {}, mono_line)
+    let mw_out = std.bytes.Bytes.new()
+    boxlog_push_sp(mut mw_out, mw)
+    assert mw_out.into_str_lossy() == "5.24995"
+    assert mst == 0 && msh == 0
+
+    let adj_line = PositionedLine {
+        page: 0, x: 72, y: 700, font_id: FONT_BODY, font_size: 10,
+        text: "a b", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 50,
+    }
+    let (_, ast, ash) = boxlog_space_glue_sp(base_doc, FontMetrics {}, adj_line)
+    assert ast == 0 && ash == 0
+}
+
+test "boxlog places running heads in header vbox and respects empty style and depth 1" {
+    let frame = standard_page_frame(DocOptions {})
+    let head_y = frame.height - frame.top + frame.headsep
+    let body_y = frame.height - frame.top - frame.base_size
+    let head_line = PositionedLine {
+        page: 0, x: frame.left(0), y: head_y, font_id: FONT_SLANTED, font_size: 10,
+        text: "Section", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0,
+    }
+    let body_line = PositionedLine {
+        page: 0, x: frame.left(0), y: body_y, font_id: FONT_BODY, font_size: 10,
+        text: "Body", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0,
+    }
+    let flow = PageFlow { running: PAGE_HEADINGS }
+    sync_page_flow(mut flow, 0)
+    let doc = DocumentLayout {
+        frame: frame.clone(),
+        page_width: frame.width, page_height: frame.height, page_count: 1,
+        page_records: flow.pages,
+        lines: [head_line, body_line], rules: [], vectors: [], links: [], outlines: [], images: [],
+        doc_title: "", doc_author: "",
+    }
+    let log = boxlog_render(doc, FontMetrics {})
+    assert log.contains("..\\vbox(12.0+0.0)x345.0\n...\\glue ")
+    let glyphs = "Section"
+    let head = "...\\hbox(6.83331+0.0)x345.0\n"
+    for i in 0..glyphs.len() {
+        head.push("....\\OT1/cmr/m/sl/10 ${glyphs[i..i + 1]}\n")
+    }
+    assert log.contains(head)
+    assert log.contains("..\\vbox(550.0+0.0)x345.0\n")
+    assert !log.contains("[page_label]")
+
+    let d1 = boxlog_render_with_options(doc, FontMetrics {}, BoxLogOptions { show_box_depth: 1 })
+    assert d1.contains("\\vbox(633.0+0.0)x407.0\n")
+    assert d1.contains(".\\vbox(617.0+0.0)x345.0, shifted 62.0\n")
+    assert !d1.contains("..\\vbox(12.0+0.0)x345.0\n")
+
+    let empty_body_line = PositionedLine {
+        page: 0, x: frame.left(0), y: body_y, font_id: FONT_BODY, font_size: 10,
+        text: "Body", color_r: 0, color_g: 0, color_b: 0, word_space_x100: 0,
+    }
+    let empty_flow = PageFlow { running: PAGE_EMPTY }
+    sync_page_flow(mut empty_flow, 0)
+    let empty_doc = DocumentLayout {
+        frame: frame.clone(),
+        page_width: frame.width, page_height: frame.height, page_count: 1,
+        page_records: empty_flow.pages,
+        lines: [empty_body_line], rules: [], vectors: [], links: [], outlines: [], images: [],
+        doc_title: "", doc_author: "",
+    }
+    let empty_log = boxlog_render(empty_doc, FontMetrics {})
+    assert !empty_log.contains("[page_label]")
+    assert !empty_log.contains("\\glue 23.55556")
+}

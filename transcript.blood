@@ -1,0 +1,316 @@
+namespace bloodtex
+
+// Keep the terminal stream separate. TeX's \message, \typeout and \ShowHook
+// are visible to both destinations, while \LogHook is a transcript operation.
+pub struct TexTranscript {
+    pub errors: u64 = 0,
+    pub log: str = "",
+    pub terminal: str = "",
+    pub pending: str = "",
+    pub files: Vec<str> = [],
+    pub open_pending: bool = false,
+    pub shipouts: Vec<TexShipoutTrace> = [],
+    pub debug_shipouts: bool = false,
+    pub previous_total: u64 = 0,
+}
+
+pub struct TexShipoutTrace {
+    pub raw: bool = false,
+    pub source_page: u64 = 0,
+    pub replacement: bool = false,
+    pub discarded: bool = false,
+    pub payload: TexBox = TexBox {},
+    pub begin_offset: u64 = 0,
+    pub offset: u64,
+    pub output: bool,
+    pub debug: bool,
+    pub final_page: bool,
+    pub message_before: bool = false,
+    pub options: BoxLogOptions,
+}
+
+// Expansion knows where an explicit page break occurs in the transcript.
+// Resolve these positions against materialized pages after layout.
+pub fn tex_note_shipout(mut tr: TexTranscript, store: TexStore, last: bool) {
+    let trace = tex_value(store, TEX_COUNT, "tracingoutput").value > 0
+    let depth = tex_value(store, TEX_COUNT, "showboxdepth").value
+    let breadth = tex_value(store, TEX_COUNT, "showboxbreadth").value
+    let message_before = !tr.pending.is_empty()
+    tex_flush_messages(mut tr)
+    tr.shipouts.push(TexShipoutTrace {
+        begin_offset: tr.log.len(), offset: tr.log.len(), output: trace, debug: tr.debug_shipouts, final_page: last, message_before,
+        options: BoxLogOptions {
+            show_box_depth: if depth > 0 { depth.to_u64() } else { 0 },
+            show_box_breadth: if breadth > 0 { breadth.to_u64() } else { 5 },
+        },
+    })
+}
+
+pub fn tex_has_pages(doc: DocumentLayout) -> bool {
+    doc.page_count > 0 && (doc.shipped_boxes || !doc.lines.is_empty() || !doc.rules.is_empty()
+        || !doc.vectors.is_empty() || !doc.images.is_empty())
+}
+
+pub fn tex_finish_shipouts(mut tr: TexTranscript, doc: DocumentLayout, fonts: FontMetrics) {
+    if tr.shipouts.is_empty() { return }
+    if !tex_has_pages(doc) {
+        // With no page to ship, the file-open token continues a pending
+        // \message on the same line. A \typeout always ends its own line.
+        let event = tr.shipouts[tr.shipouts.len() - 1]
+        let n = event.offset
+        if event.final_page && event.message_before && n > 0 && n < tr.log.len()
+                && tr.log.byte(n - 1) == '\n' && tr.log.byte(n) == '(' {
+            tr.log = "${tr.log[0..n - 1]} ${tr.log[n..tr.log.len()]}"
+        }
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let page: u64 = 0
+    for event in tr.shipouts {
+        if page >= doc.page_count { break }
+        if event.discarded { continue }
+        let begin = if event.begin_offset >= start && event.begin_offset <= event.offset { event.begin_offset } else { event.offset }
+        if !event.output && begin >= start + 2 && tr.log[begin - 2..begin] == ")\n" {
+            out.push_str(tr.log[start..begin - 1])
+            out.push_byte(' ')
+        } else { out.push_str(tr.log[start..begin]) }
+        start = event.offset
+        let stop = if event.final_page && !event.raw && event.offset == tr.shipouts[tr.shipouts.len() - 1].offset
+            && !tr.shipouts[tr.shipouts.len() - 1].raw { doc.page_count } else { page + 1 }
+        let first = page
+        while page < stop {
+            if event.debug {
+                let target = if tr.previous_total > 0 { tr.previous_total }
+                    else if event.final_page { page + 1 } else { 1073741823 }
+                out.push_str("Absolute page = ${page + 1} (target: $target)\n")
+                if event.raw { out.push_str("Doing raw shipout ...\n") }
+            }
+            if page == first { out.push_str(tr.log[begin..event.offset]) }
+            if event.output {
+                out.push_str(boxlog_render_page(doc, fonts, page, event.options))
+            } else {
+                let label = boxlog_page_label(doc, page)
+                out.push_str("[$label")
+                if page == 0 && !event.raw { out.push_byte('\n') }
+                out.push_byte(']')
+                if page + 1 == doc.page_count && start < tr.log.len() && tr.log.byte(start) == '(' {
+                    out.push_byte(' ')
+                } else { out.push_byte('\n') }
+            }
+            page += 1
+        }
+    }
+    out.push_str(tr.log[start..tr.log.len()])
+    tr.log = out.into_str_lossy()
+}
+
+pub struct TexAuxInput {
+    pub nonstop: bool = false,
+    pub name: str = "",
+    pub exists: bool = false,
+    pub data: str = "",
+}
+
+// Read only the numeric last-page definition. Do not execute arbitrary
+// control sequences in an auxiliary file while determining page targets.
+pub fn tex_aux_page_total(data: str) -> u64 {
+    let total: u64 = 0
+    for token in scan(data) {
+        if token.kind != TOK_COMMAND || data[token.start..token.start + token.len] != "\\gdef" { continue }
+        let p = cli_skip_ws_comments(data, token.start + token.len)
+        let key = "\\@abspage@last"
+        if p + key.len() > data.len() || data[p..p + key.len()] != key { continue }
+        let (ok, raw, _) = cli_read_braced(data, p + key.len())
+        if !ok { continue }
+        let digits = cli_trim_reference(raw)
+        let value: u64 = 0
+        let valid = !digits.is_empty()
+        for i in 0..digits.len() {
+            let b = digits.byte(i)
+            if b < '0' || b > '9' { valid = false; break }
+            value = 10 * value + (b - '0').to_u64()
+            if value >= 1073741823 { valid = false; break }
+        }
+        if valid { total = value }
+    }
+    total
+}
+
+pub fn tex_flush_messages(mut transcript: TexTranscript) {
+    if transcript.open_pending {
+        transcript.log.push("\n")
+        transcript.open_pending = false
+    }
+    if transcript.pending.is_empty() { return }
+    transcript.pending.push("\n")
+    transcript.log.push(transcript.pending)
+    transcript.terminal.push(transcript.pending)
+    transcript.pending = ""
+}
+
+pub fn tex_log_line(mut transcript: TexTranscript, value: str, echo: bool) {
+    tex_flush_messages(mut transcript)
+    transcript.log.push(value)
+    transcript.log.push("\n")
+    if echo {
+        transcript.terminal.push(value)
+        transcript.terminal.push("\n")
+    }
+}
+
+pub fn tex_log_file(mut transcript: TexTranscript, name: str, opening: bool) {
+    if opening {
+        if !transcript.pending.is_empty() { tex_flush_messages(mut transcript) }
+        if transcript.open_pending { transcript.log.push(" ") }
+        transcript.files.push(name.clone())
+        transcript.log.push("($name")
+        transcript.open_pending = true
+    } else if !transcript.files.is_empty() {
+        if !transcript.pending.is_empty() { tex_flush_messages(mut transcript) }
+        transcript.files.truncate(transcript.files.len() - 1)
+        transcript.log.push(")\n")
+        transcript.open_pending = false
+    }
+}
+
+// pdfTeX prints non-ASCII bytes from control sequence names as ^^xx.
+pub fn tex_log_bytes(raw: str) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let byte = raw.byte(i)
+        if byte >= 128 {
+            out.push_str("^^")
+            out.push_byte(digits.byte((byte / 16).to_u64()))
+            out.push_byte(digits.byte((byte % 16).to_u64()))
+        } else { out.push_byte(byte) }
+    }
+    out.into_str_lossy()
+}
+
+// TeX's token-list display inserts a delimiter after a control word, even
+// if the next token isn't a letter. Don't expand or execute the list here.
+pub fn tex_display_tokens(store: TexStore, raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let skip_space = false
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 14 {
+            while i < raw.len() && raw.byte(i) != 10 && raw.byte(i) != 13 { i += 1 }
+            skip_space = true
+        } else if cat == 0 {
+            let end = tex_command_end(store, raw, i)
+            out.push_str(raw[i..end])
+            skip_space = i + 1 < end && tex_category(store, raw.byte(i + 1).to_u64()) == 11
+            if skip_space { out.push_byte(' ') }
+            i = end
+        } else if cat == 9 {
+            i += 1
+        } else if cat == 10 || b == 10 || b == 13 {
+            if !skip_space { out.push_byte(' ') }
+            skip_space = true
+            i += 1
+        } else {
+            skip_space = false
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn tex_log_allocation(mut transcript: TexTranscript, store: TexStore, name: str, kind: u64) {
+    let n = tex_binding(store, name)
+    let reg = if kind == TEX_COUNT || kind == TEX_COUNTER { "count" }
+        else if kind == TEX_DIMEN { "dimen" } else if kind == TEX_TOKS { "toks" } else { "skip" }
+    tex_log_line(mut transcript, "\\$name=\\$reg$n", false)
+}
+
+priv fn tex_class_register(mut transcript: TexTranscript, mut store: TexStore, name: str, kind: u64, value: i64) {
+    tex_assign(mut store, TexBinding { name: name.clone(), kind, value }, true)
+    tex_log_allocation(mut transcript, store, name, kind)
+}
+
+pub fn tex_init_class(mut transcript: TexTranscript, mut store: TexStore, name: str, size: u64) {
+    if name != "article" && name != "report" && name != "book" { return }
+    // The built-in standard class profiles follow classes.dtx v1.4n.
+    let spec = "2026-06-04 v1.4n"
+    let size_file = if name == "book" { "bk$size.clo" } else { "size$size.clo" }
+    tex_log_line(mut transcript, "($name.cls", false)
+    tex_log_line(mut transcript, "Document Class: $name $spec Standard LaTeX document class", false)
+    tex_log_line(mut transcript, "($size_file", false)
+    tex_log_line(mut transcript, "File: $size_file $spec Standard LaTeX file (size option)", false)
+    tex_log_line(mut transcript, ")", false)
+    let counters: Vec<str> = ["part", "chapter", "section", "subsection", "subsubsection",
+        "paragraph", "subparagraph", "figure", "table"]
+    for counter in counters {
+        if counter == "chapter" && name == "article" { continue }
+        tex_class_register(mut transcript, mut store, "c@$counter", TEX_COUNT, 0)
+    }
+    tex_class_register(mut transcript, mut store, "abovecaptionskip", TEX_GLUE, 10 * 65536)
+    tex_class_register(mut transcript, mut store, "belowcaptionskip", TEX_GLUE, 0)
+    tex_class_register(mut transcript, mut store, "bibindent", TEX_DIMEN, store.em * 3 / 2)
+    tex_log_line(mut transcript, ")", false)
+}
+
+// As with article.cls and size*.clo, these are the logical module ID and
+// interface revision. BloodTex provides the driver in-process, and identifies
+// its implementation separately from the module's LaTeX file description.
+pub fn tex_backend_filename() -> str {
+    "l3backend-pdftex.def"
+}
+
+pub fn tex_init_backend(mut transcript: TexTranscript, mut store: TexStore) {
+    let file = tex_backend_filename()
+    let description = "2025-10-09 L3 backend support: PDF output (pdfTeX)"
+    tex_log_line(mut transcript, "($file", false)
+    tex_assign(mut store, TexBinding { name: "ver@$file", kind: TEX_MACRO, body: description.clone() }, true)
+    tex_log_line(mut transcript, "File: $file $description", false)
+    tex_assign(mut store, TexBinding { name: "c_sys_backend_str", kind: TEX_MACRO, body: "pdftex" }, true)
+    tex_assign(mut store, TexBinding { name: "c_sys_engine_str", kind: TEX_MACRO, body: "bloodtex" }, true)
+    tex_assign(mut store, TexBinding { name: "sys_if_output_pdf:TF", kind: TEX_MACRO, arity: 2, signature: "#1#2", body: "#1" }, true)
+    tex_assign(mut store, TexBinding { name: "sys_if_output_pdf:T", kind: TEX_MACRO, arity: 1, signature: "#1", body: "#1" }, true)
+    tex_assign(mut store, TexBinding { name: "sys_if_output_pdf:F", kind: TEX_MACRO, arity: 1, signature: "#1" }, true)
+    tex_assign(mut store, TexBinding { name: "sys_if_output_dvi:TF", kind: TEX_MACRO, arity: 2, signature: "#1#2", body: "#2" }, true)
+    tex_assign(mut store, TexBinding { name: "l__color_backend_fill_tl", kind: TEX_MACRO, body: "0 g" }, true)
+    tex_assign(mut store, TexBinding { name: "l__color_backend_stroke_tl", kind: TEX_MACRO, body: "0 G" }, true)
+    tex_class_register(mut transcript, mut store, "l__color_backend_stack_int", TEX_COUNT, 0)
+    tex_log_line(mut transcript, ")", false)
+}
+
+priv fn tex_log_default_font(mut transcript: TexTranscript, spec: str, style: u64, line: u64) {
+    let (face, file, _) = cm_face_info(cm_face(style, 10))
+    tex_log_line(mut transcript, "LaTeX Font Info:    Checking defaults for $spec on input line $line.", false)
+    let status = if !face.is_empty() && !file.is_empty() { "okay" } else { "unavailable" }
+    tex_log_line(mut transcript, "LaTeX Font Info:    ... $status on input line $line.", false)
+}
+
+pub fn tex_log_document_start(mut transcript: TexTranscript, aux: TexAuxInput, line: u64) {
+    if !aux.name.is_empty() {
+        let path = aux.name
+        if aux.exists { tex_log_line(mut transcript, "($path)", false) }
+        else { tex_log_line(mut transcript, "No file $path.", false) }
+    }
+    tex_log_default_font(mut transcript, "OML/cmm/m/it", FONT_MATH_ITALIC, line)
+    tex_log_default_font(mut transcript, "OMS/cmsy/m/n", FONT_MATH_SYMBOL, line)
+    tex_log_default_font(mut transcript, "OT1/cmr/m/n", FONT_BODY, line)
+    tex_log_default_font(mut transcript, "T1/cmr/m/n", FONT_BODY, line)
+    tex_log_default_font(mut transcript, "TS1/cmr/m/n", FONT_BODY, line)
+    tex_log_default_font(mut transcript, "OMX/cmex/m/n", FONT_MATH_EXTENSION, line)
+    tex_log_default_font(mut transcript, "U/cmr/m/n", FONT_BODY, line)
+}
+
+test "transcript keeps diagnostic tokens inert and tracks nested files" {
+    let tr = TexTranscript {}
+    tex_log_file(mut tr, "outer.tex", true)
+    tex_log_file(mut tr, "empty.tex", true)
+    tex_log_file(mut tr, "", false)
+    tex_log_line(mut tr, tex_display_tokens(TexStore {}, "\\typeout{a} \\par"), false)
+    tex_log_line(mut tr, "echo", true)
+    tex_log_file(mut tr, "", false)
+    assert tr.log == "(outer.tex (empty.tex)\n\\typeout {a} \\par \necho\n)\n"
+    assert tr.terminal == "echo\n"
+}

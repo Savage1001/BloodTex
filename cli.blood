@@ -23,6 +23,8 @@ priv struct CliArgs {
     recorder: bool = false,
     synctex: Option<i64> = .None,
     quiet: bool = false,
+    nonstop: bool = false,
+    halt_on_error: bool = false,
 }
 
 priv struct CliSourceFailure {
@@ -58,6 +60,7 @@ priv struct DiagBraceFrame {
 priv struct CompileResult {
     sync_bytes: Vec<u8> = [],
     typeset_log: str = "",
+    transcript: TexTranscript = TexTranscript {},
     pdf: Vec<u8>,
     token_count: u64,
     block_count: u64,
@@ -68,6 +71,7 @@ priv struct CompileResult {
 }
 
 priv struct CompileSummary {
+    errors: u64,
     input_path: str,
     output_path: str,
     token_count: u64,
@@ -77,7 +81,7 @@ priv struct CompileSummary {
 }
 
 priv fn usage_text() -> str {
-    "Usage: bloodtex [options] <input.tex>\n\nOptions:\n  -o, --output <path>         Write PDF to the given path\n  -jobname=<name>             Set the output file stem\n  -output-directory=<dir>     Write outputs to an existing directory\n  -draftmode                  Run layout and write sidecars without a PDF\n  -synctex=<1|-1|0>           Write gzip, plain, or no source map\n  -recorder                   Record TeX input files and outputs in .fls\n  -interaction=<mode>         Use batchmode to suppress terminal output\n  -halt-on-error              Stop on errors (default)\n  -file-line-error            Show source locations (default)\n  -no-shell-escape            Disable shell execution (always active)\n  --font-license              Show the license for bundled fonts\n  -v, --version               Show the compiler version\n  -h, --help                  Show this help message\n"
+    "Usage: bloodtex [options] <input.tex>\n\nOptions:\n  -o, --output <path>         Write PDF to the given path\n  -jobname=<name>             Set the output file stem\n  -output-directory=<dir>     Write outputs to an existing directory\n  -draftmode                  Run layout and write sidecars without a PDF\n  -synctex=<1|-1|0>           Write gzip, plain, or no source map\n  -recorder                   Record TeX input files and outputs in .fls\n  -interaction=<mode>         Set interaction mode for diagnostics\n  -halt-on-error              Stop on errors (default)\n  -file-line-error            Show source locations (default)\n  -no-shell-escape            Disable shell execution (always active)\n  --font-license              Show the license for bundled fonts\n  -v, --version               Show the compiler version\n  -h, --help                  Show this help message\n"
 }
 
 priv fn is_ascii_eq_ci(c: u8, lower: u8) -> bool {
@@ -230,6 +234,7 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
                     fail CliError { kind: CLI_ERR_USAGE, message: "unknown interaction mode: $text" }
                 }
                 opts.quiet = text == "batchmode"
+                opts.nonstop = text != "errorstopmode"
             } else if key == "jobname" {
                 if !job.is_empty() { fail CliError { kind: CLI_ERR_USAGE, message: "jobname specified more than once" } }
                 if !cli_valid_job(text) { fail CliError { kind: CLI_ERR_USAGE, message: "jobname must be a file name without a directory" } }
@@ -248,7 +253,8 @@ priv fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
         else if key == "draftmode" { opts.draft = true }
         else if key == "recorder" { opts.recorder = true }
         else if key == "quiet" { opts.quiet = true }
-        else if key == "halt-on-error" || key == "file-line-error" || key == "file-line-error-style"
+        else if key == "halt-on-error" { opts.halt_on_error = true }
+        else if key == "file-line-error" || key == "file-line-error-style"
                 || key == "no-shell-escape" || key == "disable-write18" || key == "disable-installer" {
             continue
         } else { fail CliError { kind: CLI_ERR_USAGE, message: "unknown option: $arg" } }
@@ -580,6 +586,9 @@ priv fn cli_reference_source(tex: str) -> CliReferenceSource {
 
 priv struct CliPkgState {
     graphic_searches: Vec<CliGraphicSearch> = [],
+    transcript: TexTranscript = TexTranscript {},
+    metadata: TexDocumentMetadata = TexDocumentMetadata {},
+    properties: TexProperties = TexProperties {},
     reference_source: CliReferenceSource,
     reg: PkgRegistry,
     tex: str,
@@ -591,7 +600,7 @@ priv struct CliPkgState {
 
 pub fn cli_is_known_control_word(name: str) -> bool {
     let known = " bloodbibitem bloodcolorbox tabularnewline tabcolsep arraystretch extracolsep arrayrulewidth doublerulesep makebox tablename thetable figurename thefigure discretionary allowbreak nobreakspace hyphenation showhyphens selectlanguage foreignlanguage babelhyphenation lefthyphenmin righthyphenmin uchyph hyphenpenalty exhyphenpenalty newtheorem theoremstyle swapnumbers AA Alph Big Bigg Biggl Biggm Biggr Bigl Bigm Bigr DeclareMathOperator DeclareOption Huge LARGE LaTeX Large MakeLowercase MakeUppercase NeedsTeXFormat P ProcessOptions ProvidesPackage RequirePackage Roman S TeX acute addcontentsline addtocounter ae alph and appendix arabic at author autopageref autoref backmatter bar baselineskip begin bfseries mdseries upshape frenchspacing nonfrenchspacing nocorr bibitem bibliography bibliographystyle big bigg biggl biggm biggr bigl bigm bigr bigskip binom bloodfloatentry bloodlistheading bloodref bloodsep bloodtitle bloodtitlenote bloodtocentry bm boldsymbol bottomrule boxed breve c caption captionof centering cfoot cfrac chapter check cite cleardoublepage clearpage cline cmidrule columnwidth dimexpr numexpr paperwidth paperheight vsize colorbox coordinate copyright counterwithin counterwithout csname dag date dbinom ddag dddot ddot def definecolor dfrac displaylimits displaystyle documentclass dot draw edef else emph end endcsname enspace eqref expandafter fancyhf fbox fboxsep fcolorbox fontsize hbadness selectfont fi fill flushbottom footnote footnotemark footnotesize footnotetext footrulewidth frac frontmatter gdef grave hat hbox headrulewidth hfill hline hphantom href hspace hsize huge hyperref hypersetup hyphenation ifnum include includegraphics includeonly indent input intertext item itshape l label large lbrack left leftmark let lhead limits linewidth listoffigures listoftables lstinline mainmatter maketitle marginpar markboth markright mathbb mathbf mathbin mathcal mathclose mathfrak mathinner mathit mathop mathopen mathord mathpunct mathrel mathrm mathsf mathtt mbox medskip medspace midrule multicolumn multirow nameref negmedspace negthickspace negthinspace newcommand newcounter newenvironment newif newline newpage newtheorem nocite node noindent nolimits nonumber normalfont normalsize notag numberwithin o oe operatorname overbrace overleftarrow overline overrightarrow overset pagenumbering pageref pagestyle par paragraph parbox parindent parskip part path phantom phantomsection pounds providecommand qedhere qquad quad raggedbottom raggedleft raggedright rbrack rectangle ref refstepcounter relax renewcommand resizebox rhead right rightmark rmfamily roman rotatebox rule scalebox scriptscriptstyle scriptsize scriptstyle scshape section setcounter setlength sffamily shortintertext slshape small smallskip smash sqrt ss stackrel stepcounter stretch subparagraph subsection substack subsubsection tableofcontents tag tbinom texorpdfstring text textasciicircum textasciitilde textbackslash textbf textcolor textit textmd textrm textsc textsf textnormal textsl textstyle textsubscript textsuperscript texttt textup textwidth textheight tfrac thanks thepage thickspace thinspace thispagestyle tilde tiny title today toprule ttfamily underbrace underline underset url usepackage value vec verb vfil vfill vphantom vspace widehat widetilde "
-    math_known_symbol(name) || known.contains(" $name ")
+    name == "typeout" || math_known_symbol(name) || known.contains(" $name ")
         || (name.starts_with("text") && !uni_resolve_text_symbol("\\$name").is_empty())
 }
 
@@ -1387,7 +1396,7 @@ priv fn cli_parse_aux_labels(aux_text: str) -> Vec<CliLabelValue> {
     out
 }
 
-priv fn cli_parse_decimal_u64(s: str) -> u64 {
+pub fn cli_parse_decimal_u64(s: str) -> u64 {
     let t = cli_trim_reference(s)
     let v: u64 = 0
     let i: u64 = 0
@@ -1418,13 +1427,13 @@ priv fn cli_merge_aux_labels(tex_labels: Vec<CliLabelValue>, aux_labels: Vec<Cli
     merged
 }
 
-priv fn cli_expand_checked(input_path: str, tex: str) -> str fails { CliError } {
-    let result = tex_expand_source(tex)
+priv fn cli_expand_checked(input_path: str, tex: str, aux: TexAuxInput) -> TexExpansion fails { CliError } {
+    let result = tex_expand_job(tex, aux)
     if !result.message.is_empty() {
         let diag = make_diagnostic_at_offset(input_path, tex, result.offset, result.message)
         fail cli_diagnostic_error(CLI_ERR_PARSE, tex, diag)
     }
-    result.text.clone()
+    result
 }
 
 priv fn cli_expand_references(tex: str) -> str {
@@ -1436,12 +1445,13 @@ priv fn cli_expand_references(tex: str) -> str {
 priv fn cli_expand_references_with_aux(tex: str, aux_labels: Vec<CliLabelValue>) -> str needs { std.sys.Clock } {
     let anchors: Vec<CliLabelValue> = []
     let refs = SyncExpansion {}
-    cli_expand_references_record(tex, cli_reference_source(tex), aux_labels, [], mut anchors, mut refs)
+    let properties = TexProperties {}
+    cli_expand_references_record(tex, cli_reference_source(tex), aux_labels, [], mut anchors, mut properties, mut refs)
 }
 
 priv fn cli_expand_references_record(
     tex: str, source: CliReferenceSource, aux_labels: Vec<CliLabelValue>,
-    placed: Vec<CliLabelValue>, mut anchors: Vec<CliLabelValue>, mut refs: SyncExpansion,
+    placed: Vec<CliLabelValue>, mut anchors: Vec<CliLabelValue>, mut properties: TexProperties, mut refs: SyncExpansion,
 ) -> str needs { std.sys.Clock } {
     if refs.enabled { sync_expand_to(mut refs, tex) }
     let label_values = if !placed.is_empty() {
@@ -1450,6 +1460,7 @@ priv fn cli_expand_references_record(
         cli_merge_aux_labels(analyze_labels(tex, source.envs, source.divisions), aux_labels)
     } else { aux_labels.clone() }
     let anchor_index: u64 = 0
+    let property_index: u64 = 0
     let widest_bib = "9"
     let links = source.linked
     let math_spans = if links && !label_values.is_empty() {
@@ -1657,6 +1668,14 @@ priv fn cli_expand_references_record(
                         i = after_k
                         continue
                     }
+                }
+            } else if cmd == "bloodproperty" && property_index < properties.written_records.len() {
+                let (ok_k, key, after_k) = cli_read_braced(tex, j)
+                if ok_k && key == cli_u64_text(property_index) {
+                    properties.written_records[property_index].offset = out.len()
+                    property_index += 1
+                    i = after_k
+                    continue
                 }
             } else if cmd == "label" {
                 let (ok_k, raw_key, after_k) = cli_read_braced(tex, j)
@@ -1903,6 +1922,10 @@ priv fn cli_expand_pkg_pass(input_path: str, reg: PkgRegistry, tex: str, envs: V
     if reg.macros.len() == 0 && reg.environments.len() == 0 && reg.colors.len() == 0 {
         return (tex.clone(), false)
     }
+    // When commands are inspected or patched their definitions and uses
+    // must reach the TeX machine in source order with the original tokens.
+    let live_commands = tex.contains("cmd/") || tex.contains("\\ShowCommand")
+        || tex.contains("\\meaning") || tex.contains("\\show\\") || tex.contains("\\cs_show:")
     let out = std.bytes.Bytes.new()
     let n = tex.len()
     let i: u64 = 0
@@ -1930,6 +1953,11 @@ priv fn cli_expand_pkg_pass(input_path: str, reg: PkgRegistry, tex: str, envs: V
             let cmd = tex[i + 1..j]
             let definition_end = pkg_definition_end(tex, cmd, j)
             if definition_end > j {
+                if live_commands && (cmd == "newcommand" || cmd == "renewcommand" || cmd == "providecommand") {
+                    out.push_str(tex[i..definition_end])
+                    i = definition_end
+                    continue
+                }
                 // Retain the definition's line breaks and separate adjacent tokens.
                 for k in i..definition_end {
                     let b = tex.byte(k)
@@ -1994,6 +2022,11 @@ priv fn cli_expand_pkg_pass(input_path: str, reg: PkgRegistry, tex: str, envs: V
                 }
             } else if pkg_has_command(reg, cmd) && pkg_find_macro(reg, cmd) < reg.macros.len() {
                 let midx = pkg_find_macro(reg, cmd)
+                if live_commands && reg.macros[midx].owner == "main" {
+                    out.push_str(tex[i..j])
+                    i = j
+                    continue
+                }
                 let m_count = reg.macros[midx].arg_count
                 let m_has_def = reg.macros[midx].has_default
                 let args: Vec<str> = []
@@ -2143,8 +2176,13 @@ priv fn cli_input_error(input_path: str, tex: str, offset: u64, message: str) ->
 }
 
 priv fn cli_collect_includeonly(tex: str) -> (bool, Vec<str>) {
+    cli_collect_includeonly_with_macros(tex, "")
+}
+
+priv fn cli_collect_includeonly_with_macros(tex: str, job: str) -> (bool, Vec<str>) {
     let items: Vec<str> = []
     let found = false
+    let macros = fname_table_new(job)
     let n = tex.len()
     let i: u64 = 0
     while i < n {
@@ -2159,7 +2197,19 @@ priv fn cli_collect_includeonly(tex: str) -> (bool, Vec<str>) {
             while j < n && cli_is_cmd_char(tex.byte(j)) {
                 j += 1
             }
-            if tex[i + 1..j] == "includeonly" {
+            let cmd = tex[i + 1..j]
+            if cmd == "verb" {
+                let (ok_v, _, after_v) = cli_read_verb(tex, j)
+                if ok_v { i = after_v }
+                else { while i < n && tex.byte(i) != '\n' && tex.byte(i) != '\r' { i += 1 } }
+                continue
+            }
+            let def_res = fname_parse_definition(tex, cmd, j, mut macros)
+            if def_res.handled {
+                i = def_res.after
+                continue
+            }
+            if cmd == "includeonly" {
                 let (ok, list_raw, after) = cli_read_braced(tex, j)
                 if ok {
                     found = true
@@ -2167,9 +2217,17 @@ priv fn cli_collect_includeonly(tex: str) -> (bool, Vec<str>) {
                     let start: u64 = 0
                     while p <= list_raw.len() {
                         if p == list_raw.len() || list_raw.byte(p) == ',' {
-                            let item = cli_trim_reference(list_raw[start..p])
-                            if !item.is_empty() {
-                                items.push(item)
+                            let raw_item = cli_trim_reference(list_raw[start..p])
+                            if !raw_item.is_empty() {
+                                let exp_item = fname_expand(macros, raw_item)
+                                let item = if exp_item.ok && !exp_item.unresolved {
+                                    cli_trim_reference(exp_item.text)
+                                } else {
+                                    cli_trim_reference(cli_input_jobname(raw_item, job))
+                                }
+                                if !item.is_empty() {
+                                    items.push(item)
+                                }
                             }
                             start = p + 1
                         }
@@ -2244,7 +2302,7 @@ priv fn cli_stack_contains(stack: Vec<str>, path: str) -> bool {
 }
 
 priv fn cli_file_available(base: str, name: str, allow_builtin: bool) -> bool needs { std.sys.Fs } {
-    if name.is_empty() { return false }
+    if name.is_empty() || fname_has_traversal(name) || fname_has_unexpanded_param(name) { return false }
     if allow_builtin {
         if name.ends_with(".sty") && pkg_is_builtin(name[0..name.len() - 4]) { return true }
         if name == "article.cls" || name == "book.cls" || name == "report.cls" { return true }
@@ -2276,6 +2334,186 @@ priv struct CliInputSearch {
     has_only: bool,
     only_list: Vec<str>,
     stack: Vec<str>,
+    job: str,
+    hooks: Vec<str> = [],
+    macros: FileMacroTable = FileMacroTable {},
+}
+
+priv fn cli_is_file_or_include_hook(name: str) -> bool {
+    name.starts_with("include/") || name.starts_with("file/")
+}
+
+priv fn cli_escape_tex_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = name.len()
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if b == '\\' || b == '{' || b == '}' || b == '%' || b == '#' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn cli_has_hook(search: CliInputSearch, name: str) -> bool {
+    for hook in search.hooks {
+        if hook == name { return true }
+    }
+    false
+}
+
+priv fn cli_emit_hook(
+    mut out: std.bytes.Bytes, search: CliInputSearch,
+    key: str, esc_key: str, one_time: bool,
+) -> bool {
+    if !cli_has_hook(search, key) && (esc_key == key || !cli_has_hook(search, esc_key)) {
+        return false
+    }
+    if one_time { out.push_str("\\UseOneTimeHook{$esc_key}") }
+    else { out.push_str("\\UseHook{$esc_key}") }
+    true
+}
+
+priv fn cli_record_hooks_in_body(text: str, macros: FileMacroTable, mut hooks: Vec<str>, depth: u64) {
+    if depth > 16 || !text.contains("\\AddToHook") { return }
+    let envs: Vec<EnvMatch> = if text.contains("verbatim") || text.contains("Verbatim")
+            || text.contains("lstlisting") || text.contains("minted")
+            || text.contains("comment") || text.contains("filecontents") {
+        try { env_match(text)? } catch { EnvError { .. } => [], }
+    } else { [] }
+    let dummy = fname_table_new(macros.job.clone())
+    let n = text.len()
+    let i: u64 = 0
+    let raw_index: u64 = 0
+    while i < n {
+        let raw_end = env_skip_raw(envs, mut raw_index, i)
+        if raw_end > i { i = raw_end; continue }
+        let b = text.byte(i)
+        if b == '%' {
+            while i < n && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if b != '\\' || i + 1 >= n { i += 1; continue }
+        let cmd_off = i
+        i += 1
+        if !cli_is_cmd_char(text.byte(i)) { i += 1; continue }
+        while i < n && cli_is_cmd_char(text.byte(i)) { i += 1 }
+        let cmd = text[cmd_off + 1..i]
+        if cmd == "verb" {
+            let (ok, _, after) = cli_read_verb(text, i)
+            if ok { i = after }
+            else { while i < n && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 } }
+            continue
+        }
+        let def_res = fname_parse_definition(text, cmd, i, mut dummy)
+        if def_res.handled {
+            i = def_res.after
+            continue
+        }
+        if cmd == "AddToHook" {
+            let (named, raw_hook, after_name) = cli_read_braced(text, i)
+            if named {
+                let exp_hook = fname_expand(macros, raw_hook)
+                let hook_name = cli_trim_reference(if exp_hook.ok { exp_hook.text } else { cli_input_jobname(raw_hook, macros.job) })
+                if cli_is_file_or_include_hook(hook_name) {
+                    let (_, _, start_body) = cli_read_opt_bracket(text, after_name)
+                    let (ok, body, after_body) = cli_read_braced(text, start_body)
+                    if ok {
+                        cli_record(mut hooks, hook_name)
+                        cli_record_hooks_in_body(body, macros, mut hooks, depth + 1)
+                        i = after_body
+                        continue
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn cli_has_self_after_hook(
+    text: str, envs: Vec<EnvMatch>, macros: FileMacroTable, hook_file_name: str,
+) -> bool {
+    if !text.contains("\\AddToHook") { return false }
+    let target = "file/$hook_file_name/after"
+    let target_esc = "file/${cli_escape_tex_name(hook_file_name)}/after"
+    let dummy = fname_table_new(macros.job.clone())
+    let n = text.len()
+    let i: u64 = 0
+    let raw_index: u64 = 0
+    while i < n {
+        let raw_end = env_skip_raw(envs, mut raw_index, i)
+        if raw_end > i { i = raw_end; continue }
+        let b = text.byte(i)
+        if b == '%' {
+            while i < n && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if b != '\\' || i + 1 >= n { i += 1; continue }
+        let cmd_off = i
+        i += 1
+        if !cli_is_cmd_char(text.byte(i)) { i += 1; continue }
+        while i < n && cli_is_cmd_char(text.byte(i)) { i += 1 }
+        let cmd = text[cmd_off + 1..i]
+        if cmd == "verb" {
+            let (ok, _, after) = cli_read_verb(text, i)
+            if ok { i = after }
+            else { while i < n && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 } }
+            continue
+        }
+        let def_res = fname_parse_definition(text, cmd, i, mut dummy)
+        if def_res.handled {
+            i = def_res.after
+            continue
+        }
+        if cmd == "AddToHook" {
+            let (named, raw_hook, after_name) = cli_read_braced(text, i)
+            if named {
+                let exp_hook = fname_expand(macros, raw_hook)
+                let hook_name = cli_trim_reference(if exp_hook.ok { exp_hook.text } else { cli_input_jobname(raw_hook, macros.job) })
+                if cli_is_file_or_include_hook(hook_name) {
+                    let (_, _, start_body) = cli_read_opt_bracket(text, after_name)
+                    let (ok, body, after_body) = cli_read_braced(text, start_body)
+                    if ok {
+                        if hook_name == "file/after" || hook_name == target || hook_name == target_esc {
+                            return true
+                        }
+                        let nested: Vec<str> = []
+                        cli_record_hooks_in_body(body, macros, mut nested, 0)
+                        for name in nested {
+                            if name == "file/after" || name == target || name == target_esc {
+                                return true
+                            }
+                        }
+                        i = after_body
+                        continue
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// Expand the job name in a file name without escaping characters for TeX
+// typesetting. Resolve it here so source offsets continue to refer to the
+// original input, including in nested files and diagnostics.
+priv fn cli_input_jobname(name: str, job: str) -> str {
+    if !name.contains("\\jobname") { return name.clone() }
+    let out = std.bytes.Bytes.new()
+    let last: u64 = 0
+    for token in scan(name) {
+        if token.kind != TOK_COMMAND || token.len != 8 { continue }
+        let p = token.start
+        if name[p..p + 8] != "\\jobname" { continue }
+        out.push_str(name[last..p])
+        out.push_str(job)
+        last = p + 8
+    }
+    out.push_str(name[last..name.len()])
+    out.into_str_lossy()
 }
 
 priv fn cli_append_input(
@@ -2284,13 +2522,37 @@ priv fn cli_append_input(
     mut files: Vec<str>, mut trace: SourceTrace, mut out: std.bytes.Bytes,
 ) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { CliError } {
     let ext = if has_tex_extension(name) { "" } else { ".tex" }
-    let display_name = "$name$ext"
+    let fallback_name = "$name$ext"
+    if fname_has_traversal(name) || fname_has_unexpanded_param(name) {
+        fail cli_input_error(input_path, tex, cmd_off, "invalid input filename '$fallback_name'")
+    }
     let (status, resolved_path, text) = cli_read_project_text(base_dir, name, ext)
     if status == 2 {
-        fail cli_input_error(input_path, tex, cmd_off, "input file '$display_name' is not valid UTF-8")
+        fail cli_input_error(input_path, tex, cmd_off, "input file '$fallback_name' is not valid UTF-8")
     }
     if status != 0 {
-        fail cli_input_error(input_path, tex, cmd_off, "input file '$display_name' not found")
+        if include_page {
+            let esc_inc = cli_escape_tex_name(name)
+            let esc_display = cli_escape_tex_name(cli_normalize_path(fallback_name))
+            out.push_str("\\clearpage")
+            let _ = cli_emit_hook(mut out, search, "include/before", "include/before", false)
+            let _ = cli_emit_hook(mut out, search, "include/$name/before", "include/$esc_inc/before", true)
+            out.push_str("\\typeout{No file $esc_display.}")
+            let _ = cli_emit_hook(mut out, search, "include/$name/end", "include/$esc_inc/end", true)
+            let _ = cli_emit_hook(mut out, search, "include/end", "include/end", false)
+            out.push_str("\\clearpage")
+            let after_specific = cli_emit_hook(mut out, search, "include/$name/after", "include/$esc_inc/after", true)
+            let after_generic = cli_emit_hook(mut out, search, "include/after", "include/after", false)
+            if after_specific || after_generic { out.push_str("\\clearpage") }
+            out.push_byte('\n')
+            return
+        }
+        fail cli_input_error(input_path, tex, cmd_off, "input file '$fallback_name' not found")
+    }
+    let display_name = if has_tex_extension(name) || !has_tex_extension(resolved_path) {
+        name.clone()
+    } else {
+        "$name.tex"
     }
     if cli_stack_contains(search.stack, resolved_path) {
         fail cli_input_error(input_path, tex, cmd_off, "cyclic input file '$display_name'")
@@ -2299,10 +2561,40 @@ priv fn cli_append_input(
     cli_record(mut files, resolved_path)
     search.stack.push(cli_normalize_path(resolved_path))
     let child_envs = try { env_match(raw_text)? } catch { EnvError { .. } => [], }
-    if include_page { out.push_str("\\clearpage\n") }
+    let hook_file_name = cli_filename(resolved_path)
+    let esc_file = cli_escape_tex_name(hook_file_name)
+    let esc_inc = cli_escape_tex_name(name)
+    let esc_display = cli_escape_tex_name(cli_normalize_path(display_name))
+    let open_file = include_page || cli_has_hook(search, "file/before") || cli_has_hook(search, "file/after")
+        || cli_has_hook(search, "file/$hook_file_name/before") || cli_has_hook(search, "file/$hook_file_name/after")
+        || (esc_file != hook_file_name && (cli_has_hook(search, "file/$esc_file/before")
+            || cli_has_hook(search, "file/$esc_file/after")))
+        || raw_text.contains("\\CurrentFile")
+        || cli_has_self_after_hook(raw_text, child_envs, search.macros, hook_file_name)
+    if open_file { out.push_str("\\bloodfileenter{$esc_display}") }
+    if include_page {
+        out.push_str("\\clearpage ")
+        let _ = cli_emit_hook(mut out, search, "include/before", "include/before", false)
+        let _ = cli_emit_hook(mut out, search, "include/$name/before", "include/$esc_inc/before", true)
+    }
+    let _ = cli_emit_hook(mut out, search, "file/before", "file/before", false)
+    let _ = cli_emit_hook(mut out, search, "file/$hook_file_name/before", "file/$esc_file/before", false)
+    if open_file { out.push_str("\\bloodfileopen{$esc_display}") }
     cli_expand_inputs_rec(resolved_path, base_dir, raw_text, child_envs,
         mut search, mut catalog, mut files, mut trace, mut out)?
-    if include_page { out.push_str("\n\\clearpage\n") }
+    if open_file { out.push_str("\\bloodfileclose{}") }
+    let _ = cli_emit_hook(mut out, search, "file/$hook_file_name/after", "file/$esc_file/after", false)
+    let _ = cli_emit_hook(mut out, search, "file/after", "file/after", false)
+    if include_page {
+        let _ = cli_emit_hook(mut out, search, "include/$name/end", "include/$esc_inc/end", true)
+        let _ = cli_emit_hook(mut out, search, "include/end", "include/end", false)
+        out.push_str("\\clearpage")
+        let after_specific = cli_emit_hook(mut out, search, "include/$name/after", "include/$esc_inc/after", true)
+        let after_generic = cli_emit_hook(mut out, search, "include/after", "include/after", false)
+        if after_specific || after_generic { out.push_str("\\clearpage") }
+        out.push_byte('\n')
+    }
+    if open_file { out.push_str("\\bloodfileleave{}") }
     search.stack.truncate(search.stack.len() - 1)
 }
 
@@ -2386,11 +2678,37 @@ priv fn cli_expand_inputs_rec(
             continue
         }
         let cmd = tex[cmd_off + 1..i]
+        let def_res = fname_parse_definition(tex, cmd, i, mut search.macros)
+        if def_res.handled {
+            cli_input_copy(mut trace, mut out, file, tex, begin, def_res.after)
+            begin = def_res.after
+            i = def_res.after
+            continue
+        }
+        if src[cmd_off + 1] == 'A' && cmd == "AddToHook" {
+            let (named, raw_hook, after_name) = cli_read_braced(tex, i)
+            if named {
+                let exp_hook = fname_expand(search.macros, raw_hook)
+                let hook_name = cli_trim_reference(if exp_hook.ok { exp_hook.text } else { cli_input_jobname(raw_hook, search.job) })
+                if cli_is_file_or_include_hook(hook_name) {
+                    let (_, _, start_body) = cli_read_opt_bracket(tex, after_name)
+                    let (ok, body, after_body) = cli_read_braced(tex, start_body)
+                    if ok {
+                        cli_record(mut search.hooks, hook_name)
+                        cli_record_hooks_in_body(body, search.macros, mut search.hooks, 0)
+                        cli_input_copy(mut trace, mut out, file, tex, begin, after_body)
+                        begin = after_body
+                        i = after_body
+                        continue
+                    }
+                }
+            }
+        }
         if src[cmd_off + 1] == 'I' {
             let font = cmd == "IfFontExistsTF"
             let input = cmd == "InputIfFileExists"
             if !font && !input && cmd != "IfFileExists" { continue }
-            let (named, name, arg) = cli_input_arg(tex, i, false)
+            let (named, raw_name, arg) = cli_input_arg(tex, i, false)
             let yes = cli_skip_ws_comments(tex, arg)
             let (ok1, _, end1) = cli_read_braced(tex, yes)
             let no = cli_skip_ws_comments(tex, end1)
@@ -2398,10 +2716,19 @@ priv fn cli_expand_inputs_rec(
             if !named || !ok1 || !ok2 {
                 fail cli_input_error(input_path, tex, cmd_off, "expected a name and two branches for $cmd")
             }
+            let exp_name = fname_expand(search.macros, raw_name)
+            if !exp_name.ok {
+                fail cli_input_error(input_path, tex, cmd_off, exp_name.error)
+            }
+            let name = cli_unquote_path(exp_name.text)
             if branches.len() >= 128 {
                 fail cli_input_error(input_path, tex, cmd_off, "file or font conditional nesting depth exceeded")
             }
-            let found = if font { font_available(mut catalog, base_dir, name) } else { cli_file_available(base_dir, name, !input) }
+            let unsafe_input = !font && (exp_name.unresolved || fname_has_traversal(name)
+                || fname_has_unexpanded_param(name) || (exp_name.changed && cli_absolute_path(name)))
+            let found = if unsafe_input { false }
+                else if font { font_available(mut catalog, base_dir, name) }
+                else { cli_file_available(base_dir, name, !input) }
             cli_input_copy(mut trace, mut out, file, tex, begin, cmd_off)
             begin = if found { yes + 1 } else { no + 1 }
             i = begin
@@ -2413,12 +2740,35 @@ priv fn cli_expand_inputs_rec(
         }
         if src[cmd_off + 1] != 'i' { continue }
         if cmd != "input" && cmd != "include" && cmd != "includeonly" { continue }
-        let (ok, name, after) = cli_input_arg(tex, i, cmd == "input")
-        if !ok || (name.is_empty() && cmd != "includeonly") { continue }
+        let (ok, raw_name, after) = cli_input_arg(tex, i, cmd == "input")
+        if !ok { continue }
+        if cmd == "includeonly" {
+            cli_input_copy(mut trace, mut out, file, tex, begin, cmd_off)
+            begin = after
+            i = after
+            continue
+        }
+        let exp_name = fname_expand(search.macros, raw_name)
+        if !exp_name.ok {
+            fail cli_input_error(input_path, tex, cmd_off, exp_name.error)
+        }
+        let name = cli_unquote_path(exp_name.text)
+        if name.is_empty() { continue }
+        if fname_has_traversal(name) || fname_has_unexpanded_param(name)
+                || (exp_name.changed && cli_absolute_path(name)) {
+            fail cli_input_error(input_path, tex, cmd_off, "invalid input filename '$name'")
+        }
+        if exp_name.unresolved {
+            let ext = if has_tex_extension(name) { "" } else { ".tex" }
+            fail cli_input_error(input_path, tex, cmd_off, "input file '$name$ext' not found")
+        }
         cli_input_copy(mut trace, mut out, file, tex, begin, cmd_off)
         begin = after
         i = after
-        if cmd == "includeonly" || (cmd == "include" && !cli_include_allowed(search.has_only, search.only_list, name)) {
+        if cmd == "include" && !cli_include_allowed(search.has_only, search.only_list, name) {
+            let esc_inc = cli_escape_tex_name(name)
+            let _ = cli_emit_hook(mut out, search, "include/excluded", "include/excluded", false)
+            let _ = cli_emit_hook(mut out, search, "include/$name/excluded", "include/$esc_inc/excluded", true)
             continue
         }
         cli_append_input(input_path, base_dir, tex, cmd_off, name, cmd == "include",
@@ -2470,15 +2820,30 @@ priv fn cli_expand_inputs_record(
     input_path: str, base_dir: str, tex: str, envs: Vec<EnvMatch>,
     mut files: Vec<str>, mut trace: SourceTrace, mut catalog: FontCatalog,
 ) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { CliError } {
+    cli_expand_inputs_record_job(input_path, base_dir, tex, envs, default_output_path(input_path),
+        mut files, mut trace, mut catalog)?
+}
+
+priv fn cli_expand_inputs_record_job(
+    input_path: str, base_dir: str, tex: str, envs: Vec<EnvMatch>, output_path: str,
+    mut files: Vec<str>, mut trace: SourceTrace, mut catalog: FontCatalog,
+) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { CliError } {
+    let job = cli_job_stem(output_path)
     let (has_only, only_list) = if tex.contains("\\includeonly") {
-        cli_collect_includeonly(cli_protect_inline_verbs(mask_verbatim_bodies(tex, envs)))
+        cli_collect_includeonly_with_macros(cli_protect_inline_verbs(mask_verbatim_bodies(tex, envs)), job)
     } else { (false, Vec.new<str>()) }
     let init_path = if parent_dir_of(input_path).is_empty() && base_dir.len() > 0 && base_dir != "." {
         cli_input_path(base_dir, input_path)
     } else {
         input_path.clone()
     }
-    let search = CliInputSearch { has_only, only_list, stack: [cli_normalize_path(init_path)] }
+    let search = CliInputSearch {
+        has_only,
+        only_list,
+        stack: [cli_normalize_path(init_path)],
+        job: job.clone(),
+        macros: fname_table_new(job),
+    }
     let out = std.bytes.Bytes.new()
     out.reserve(tex.len())
     cli_expand_inputs_rec(input_path, base_dir, tex, envs,
@@ -2882,7 +3247,7 @@ priv fn process_packages_with_aux(
     base_dir: str,
     tex: str,
     envs: Vec<EnvMatch>,
-    aux_labels: Vec<CliLabelValue>, mut refs: SyncExpansion,
+    aux_labels: Vec<CliLabelValue>, aux: TexAuxInput, mut refs: SyncExpansion,
 ) -> CliPkgState needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let reg = pkg_registry_with_dir(base_dir)
     if cli_absolute_path(base_dir) {
@@ -2900,14 +3265,18 @@ priv fn process_packages_with_aux(
         }
         let input_envs = if inputs == tex { envs } else { try { env_match(inputs)? } catch { EnvError { .. } => [], } }
         let (invoked, _) = cli_expand_pkg_invocations(input_path, reg, inputs, input_envs)?
-        let expanded = cli_expand_checked(input_path, invoked)?
+        let expansion = cli_expand_checked(input_path, invoked, aux)?
+        let expanded = expansion.text
         let input_modified = expanded != tex
         let anchors: Vec<CliLabelValue> = []
         let reference_source = cli_reference_source(expanded)
-        let referenced = cli_expand_references_record(expanded, reference_source, aux_labels, [], mut anchors, mut refs)
+        let referenced = cli_expand_references_record(expanded, reference_source, aux_labels, [], mut anchors, mut expansion.properties, mut refs)
         let reference_modified = referenced != expanded
         return CliPkgState {
             reg,
+            transcript: expansion.transcript,
+            metadata: expansion.metadata,
+            properties: expansion.properties,
             tex: referenced,
             before_references: expanded,
             reference_source,
@@ -2921,6 +3290,7 @@ priv fn process_packages_with_aux(
     let in_body = false
     let doc_opts = ""
     let raw_index: u64 = 0
+    let fname_macros = fname_table_new(cli_job_stem(default_output_path(input_path)))
     while i < n {
         let raw_end = env_skip_raw(envs, mut raw_index, i)
         if raw_end > i {
@@ -2939,6 +3309,8 @@ priv fn process_packages_with_aux(
                 j += 1
             }
             let cmd = tex[i + 1..j]
+            let def_res = fname_parse_definition(tex, cmd, j, mut fname_macros)
+            if def_res.handled { i = def_res.after; continue }
             let definition_end = pkg_definition_end(tex, cmd, j)
             if definition_end > j { i = definition_end; continue }
             if cmd == "begin" {
@@ -2966,7 +3338,16 @@ priv fn process_packages_with_aux(
                 let (ok1, p_opts, after1) = cli_read_braced(tex, j)
                 let (ok2, p_name, after2) = cli_read_braced(tex, after1)
                 if ok1 && ok2 {
-                    pkg_pass_options(mut reg, p_name, p_opts)
+                    let pos = uni_pos_at(tex, cmd_off)
+                    let exp_name = fname_expand(fname_macros, p_name)
+                    if !exp_name.ok {
+                        let diag = make_diagnostic(input_path, tex, pos.line, pos.column, exp_name.error)
+                        fail cli_diagnostic_error(CLI_ERR_PKG, tex, diag)
+                    }
+                    let eff_name = cli_trim_reference(exp_name.text)
+                    if !exp_name.unresolved && fname_is_valid_package(eff_name) {
+                        pkg_pass_options(mut reg, eff_name, p_opts)
+                    }
                     i = after2
                     continue
                 }
@@ -2976,10 +3357,27 @@ priv fn process_packages_with_aux(
                 let eff_opts = if has_o { p_opts } else { "" }
                 let (ok_n, names_raw, after_n) = cli_read_braced(tex, after_o)
                 if ok_n {
-                    let names = pkg_split_names(names_raw)
+                    let exp_names = fname_expand(fname_macros, names_raw)
+                    if !exp_names.ok {
+                        let diag = make_diagnostic(input_path, tex, pos.line, pos.column, exp_names.error)
+                        fail cli_diagnostic_error(CLI_ERR_PKG, tex, diag)
+                    }
+                    let eff_names_raw = cli_trim_reference(exp_names.text)
+                    if exp_names.unresolved || fname_has_unexpanded_param(eff_names_raw) {
+                        let diag = make_diagnostic(input_path, tex, pos.line, pos.column, "invalid package name '$eff_names_raw'")
+                        fail cli_diagnostic_error(CLI_ERR_PKG, tex, diag)
+                    }
+                    let names = pkg_split_names(eff_names_raw)
+                    for ni in 0..names.len() {
+                        if !fname_is_valid_package(names[ni]) {
+                            let bad_name = names[ni].clone()
+                            let diag = make_diagnostic(input_path, tex, pos.line, pos.column, "invalid package name '$bad_name'")
+                            fail cli_diagnostic_error(CLI_ERR_PKG, tex, diag)
+                        }
+                    }
                     try {
                         if names.len() > 1 {
-                            pkg_load_list(mut reg, names_raw, eff_opts, pos.line, pos.column)?
+                            pkg_load_list(mut reg, eff_names_raw, eff_opts, pos.line, pos.column)?
                         } else if names.len() == 1 {
                             pkg_load(mut reg, names[0], eff_opts, pos.line, pos.column)?
                         }
@@ -3121,7 +3519,8 @@ priv fn process_packages_with_aux(
         eff_tex = tikz_expand_loops_tracked(eff_tex, mut refs)
         modified = true
     }
-    let tex_prim = cli_expand_checked(input_path, eff_tex)?
+    let expansion = cli_expand_checked(input_path, eff_tex, aux)?
+    let tex_prim = expansion.text
     if tex_prim != eff_tex {
         eff_tex = tex_prim
         modified = true
@@ -3140,10 +3539,13 @@ priv fn process_packages_with_aux(
         if prepared != eff_tex { eff_tex = prepared; modified = true }
     }
     let reference_source = cli_reference_source(eff_tex)
-    let referenced_tex = cli_expand_references_record(eff_tex, reference_source, aux_labels, [], mut anchors, mut refs)
+    let referenced_tex = cli_expand_references_record(eff_tex, reference_source, aux_labels, [], mut anchors, mut expansion.properties, mut refs)
     if referenced_tex != eff_tex { modified = true }
     CliPkgState {
         reg,
+        transcript: expansion.transcript,
+        metadata: expansion.metadata,
+        properties: expansion.properties,
         graphic_searches,
         tex: referenced_tex,
         before_references: eff_tex,
@@ -3156,7 +3558,7 @@ priv fn process_packages_with_aux(
 
 priv fn process_packages(input_path: str, base_dir: str, tex: str, envs: Vec<EnvMatch>) -> CliPkgState needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let refs = SyncExpansion {}
-    process_packages_with_aux(input_path, base_dir, tex, envs, [], mut refs)?
+    process_packages_with_aux(input_path, base_dir, tex, envs, [], TexAuxInput {}, mut refs)?
 }
 
 priv fn mask_verbatim_bodies(tex: str, envs: Vec<EnvMatch>) -> str {
@@ -3550,7 +3952,8 @@ priv fn cli_append_aux_label(mut out: std.bytes.Bytes, item: CliLabelValue) {
 // Type-setting, contents and auxiliary data all use the same physical
 // placements. Merge by expanded source offset, retaining the order of a
 // caption and its label even if several captions have identical text.
-priv fn cli_document_sidecars(tex: str, source: CliReferenceSource, doc: DocumentLayout, anchors: Vec<CliLabelValue>) -> CliSidecars {
+priv fn cli_document_sidecars(tex: str, source: CliReferenceSource, doc: DocumentLayout,
+        anchors: Vec<CliLabelValue>, properties: TexProperties) -> CliSidecars {
     let aux = std.bytes.Bytes.new()
     let lof = std.bytes.Bytes.new()
     let lot = std.bytes.Bytes.new()
@@ -3616,8 +4019,9 @@ priv fn cli_document_sidecars(tex: str, source: CliReferenceSource, doc: Documen
             li += 1
         }
     }
+    if !properties.written_records.is_empty() { aux.push_str(tex_property_write_aux_records(properties)) }
     aux.push_str("\\gdef \\@abspage@last{")
-    aux.push_u64(doc.page_count)
+    aux.push_u64(if tex_has_pages(doc) { doc.page_count } else { 0 })
     aux.push_str("}\n")
     CliSidecars { aux: aux.into_str_lossy(), toc: toc.into_str_lossy(), lof: lof.into_str_lossy(), lot: lot.into_str_lossy() }
 }
@@ -3625,10 +4029,20 @@ priv fn cli_document_sidecars(tex: str, source: CliReferenceSource, doc: Documen
 
 priv fn cli_layout_anchors(
     tex: str, blocks: Vec<Block>, envs: Vec<EnvMatch>, math_asts: Vec<MathAst>,
-    chrome: PageChrome, mut anchors: Vec<CliLabelValue>, sync: bool,
+    chrome: PageChrome, mut anchors: Vec<CliLabelValue>, mut properties: TexProperties, sync: bool,
 ) -> (DocumentLayout, bool) needs { std.sys.Fs, std.sys.Env } {
-    let offsets = Vec.with_capacity<u64>(anchors.len())
-    for item in anchors { offsets.push(item.offset) }
+    let offsets = Vec.with_capacity<u64>(anchors.len() + properties.written_records.len())
+    let property_slots: Vec<u64> = []
+    let label_index: u64 = 0
+    for record in properties.written_records {
+        while label_index < anchors.len() && anchors[label_index].offset <= record.offset {
+            offsets.push(anchors[label_index].offset)
+            label_index += 1
+        }
+        property_slots.push(offsets.len())
+        offsets.push(record.offset)
+    }
+    for i in label_index..anchors.len() { offsets.push(anchors[i].offset) }
     let settings: Option<PageChrome> = if chrome.has_geometry || chrome.fancy_active || chrome.times || !chrome.fonts.faces.is_empty() || !chrome.graphics.is_empty() {
         .Some(chrome.clone())
     } else { .None }
@@ -3638,6 +4052,31 @@ priv fn cli_layout_anchors(
     }
     let languages = hyphen_prepare(tex, envs)
     let doc = layout_prepared(tex, blocks, envs, math_asts, settings, move offsets, move languages, sync)
+    if !property_slots.is_empty() {
+        // Recover the ordinary anchor indices used by PDF destinations and
+        // auxiliary labels after resolving the property-only positions.
+        let prop: u64 = 0
+        let keep: u64 = 0
+        for slot in 0..doc.anchor_pages.len() {
+            if prop < property_slots.len() && slot == property_slots[prop] {
+                let index = doc.anchor_pages[slot]
+                let printed = boxlog_page_label(doc, index)
+                let number = if index < doc.page_records.len() { "${doc.page_records[index].number}" }
+                    else { cli_u64_text(index + 1) }
+                let ctx = TexPropertyContext { page: index + 1, abspage: index + 1, thepage: printed, pagenum: number }
+                let _ = tex_property_finalize_shipout(mut properties, prop, ctx)
+                prop += 1
+            } else {
+                if keep != slot {
+                    doc.anchor_pages[keep] = doc.anchor_pages[slot]
+                    doc.anchor_y[keep] = doc.anchor_y[slot]
+                }
+                keep += 1
+            }
+        }
+        doc.anchor_pages.truncate(keep)
+        doc.anchor_y.truncate(keep)
+    }
     // References below a heading and the matching contents row land at
     // the heading's top, even when the label followed the heading text.
     let di: u64 = 0
@@ -3678,6 +4117,7 @@ priv fn compile_source_with_dir_and_aux(
     tex: str,
     base_dir: str,
     prior_aux_labels: Vec<CliLabelValue>,
+    aux: TexAuxInput,
     draft: bool,
     mut inputs: Vec<str>,
     sync_mode: i64, trace: SourceTrace, combined: str, move catalog: FontCatalog,
@@ -3698,7 +4138,7 @@ priv fn compile_source_with_dir_and_aux(
 
     // Load packages, evaluate \ifFLAG conditionals, and expand package macros/environments.
     let refs = SyncExpansion { enabled: sync_mode != 0, input: if sync_mode != 0 { combined.clone() } else { "" } }
-    let pkg_state = process_packages_with_aux(input_path, base_dir, clean_tex, envs, prior_aux_labels, mut refs)?
+    let pkg_state = process_packages_with_aux(input_path, base_dir, clean_tex, envs, prior_aux_labels, aux, mut refs)?
     for pkg in pkg_state.reg.packages {
         if pkg.origin != PKG_ORIGIN_BUILTIN && !pkg.source_path.is_empty() {
             cli_record(mut inputs, pkg.source_path)
@@ -3793,7 +4233,7 @@ priv fn compile_source_with_dir_and_aux(
     } else { Vec.new<PdfImage>() }
     pkg_state.chrome.times = times_text
     let anchors = pkg_state.anchors
-    let (doc, changed) = cli_layout_anchors(final_tex, blocks, final_envs, formulas, pkg_state.chrome, mut anchors, sync_mode != 0)
+    let (doc, changed) = cli_layout_anchors(final_tex, blocks, final_envs, formulas, pkg_state.chrome, mut anchors, mut pkg_state.properties, sync_mode != 0)
     // Reflow only documents that print or link to changed page numbers.
     // The source is already expanded. Package loading and file I/O occur once.
     let sensitive = pkg_state.before_references.contains("\\pageref")
@@ -3802,7 +4242,7 @@ priv fn compile_source_with_dir_and_aux(
     while changed && sensitive && pass < 5 {
         let next: Vec<CliLabelValue> = []
         sync_begin_references(mut refs)
-        let revised = cli_expand_references_record(pkg_state.before_references, pkg_state.reference_source, prior_aux_labels, anchors, mut next, mut refs)
+        let revised = cli_expand_references_record(pkg_state.before_references, pkg_state.reference_source, prior_aux_labels, anchors, mut next, mut pkg_state.properties, mut refs)
         if revised == final_tex { break }
         let revised_envs = try {
             env_match(revised)?
@@ -3819,7 +4259,7 @@ priv fn compile_source_with_dir_and_aux(
         } catch {
             MathError { .. } => fail CliError { kind: CLI_ERR_MATH, message: "$input_path: error: invalid formula after reference expansion" },
         }
-        let (next_doc, next_changed) = cli_layout_anchors(revised, next_blocks, revised_envs, next_math, pkg_state.chrome, mut next, sync_mode != 0)
+        let (next_doc, next_changed) = cli_layout_anchors(revised, next_blocks, revised_envs, next_math, pkg_state.chrome, mut next, mut pkg_state.properties, sync_mode != 0)
         doc = next_doc
         anchors = next
         final_tex = revised
@@ -3835,7 +4275,14 @@ priv fn compile_source_with_dir_and_aux(
         for kind in 0..3 { cli_enrich_list_targets(mut doc, kind, fonts.metrics) }
     }
     cli_resolve_pdf_links(mut doc, anchors)
-    let files = cli_document_sidecars(pkg_state.before_references, pkg_state.reference_source, doc, anchors)
+    tex_apply_shipouts(mut doc, pkg_state.transcript, mut anchors)
+    let files = cli_document_sidecars(pkg_state.before_references, pkg_state.reference_source, doc, anchors, pkg_state.properties)
+    if pkg_state.properties.initialized {
+        let _ = tex_property_testdef_aux(mut pkg_state.properties, files.aux)
+        for warning in tex_property_end_warnings(pkg_state.properties) {
+            tex_log_line(mut pkg_state.transcript, warning, true)
+        }
+    }
     if pkg_state.chrome.fancy_active {
         pkg_state.chrome.color_source = final_tex.clone()
         doc = layout_apply_page_chrome(move doc, pkg_state.chrome)
@@ -3883,8 +4330,17 @@ priv fn compile_source_with_dir_and_aux(
         }
     }
     if !draft && (times_text || !fonts.paths.is_empty()) { cli_finish_font_fallback(mut doc) }
-    let pdf: Vec<u8> = if draft { [] } else { cli_write_pdf_with_optional_font(doc) }
-    if !draft && pdf.len() == 0 {
+    doc.metadata = pkg_state.metadata
+    tex_finish_shipouts(mut pkg_state.transcript, doc, fonts.metrics)
+    let has_pages = tex_has_pages(doc)
+    let pdf: Vec<u8> = if draft || !has_pages { [] } else { cli_write_pdf_with_optional_font(doc) }
+    if !doc.metadata.pdf_standards.is_empty() && pdf.len() >= 8 {
+        let actual = tex_metadata_validate_version(doc.metadata, pdf[5].to_u64() - 48, pdf[7].to_u64() - 48)
+        for issue in actual {
+            if !doc.metadata.warnings.contains(issue) { tex_log_line(mut pkg_state.transcript, issue, true) }
+        }
+    }
+    if !draft && has_pages && pdf.len() == 0 {
         fail CliError {
             kind: CLI_ERR_IO,
             message: "$input_path: error: renderer produced empty PDF output",
@@ -3895,6 +4351,7 @@ priv fn compile_source_with_dir_and_aux(
     } else { [] }
     CompileResult {
         sync_bytes,
+        transcript: pkg_state.transcript,
         typeset_log: doc.typeset_log,
         pdf,
         token_count,
@@ -3908,7 +4365,7 @@ priv fn compile_source_with_dir_and_aux(
 
 priv fn compile_source_with_dir(input_path: str, tex: str, base_dir: str) -> CompileResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let inputs: Vec<str> = []
-    compile_source_with_dir_and_aux(input_path, cli_protect_inline_verbs(tex), base_dir, [], false, mut inputs, 0, SourceTrace {}, "", FontCatalog {})?
+    compile_source_with_dir_and_aux(input_path, cli_protect_inline_verbs(tex), base_dir, [], TexAuxInput {}, false, mut inputs, 0, SourceTrace {}, "", FontCatalog {})?
 }
 
 /// Run the pure scan -> parse -> render compilation pipeline with source-aware parse diagnostics.
@@ -4366,6 +4823,7 @@ priv struct CliAuxWriteArgs {
     sidecars: CliSidecars,
     aux_unchanged: bool = false,
     pdf_written: bool = true,
+    draft: bool = false,
 }
 
 // Preserve stable sidecars on edits, so file watchers do not invalidate
@@ -4405,9 +4863,11 @@ priv fn cli_write_aux_and_log(args: CliAuxWriteArgs) -> bool needs { std.sys.Fs 
     let log_path = cli_replace_pdf_ext(args.output_path, ".log")
     let log_buf = std.bytes.Bytes.new()
     log_buf.push_str(log_banner())
+    log_buf.push_str("Native BloodTex PDF writer. Standard LaTeX class and pdfTeX driver names identify built-in compatibility profiles.\n")
     log_buf.push_str("Input: ")
     log_buf.push_str(args.input_path)
-    log_buf.push_str(if args.pdf_bytes == 0 { "\nDraft mode, no PDF written: " } else { "\nOutput: " })
+    log_buf.push_str(if args.draft { "\nDraft mode, no PDF written: " }
+        else if args.pdf_bytes == 0 { "\nNo pages of output.\nPDF target: " } else { "\nOutput: " })
     log_buf.push_str(args.output_path)
     log_buf.push_str(" (")
     log_buf.push_u64(args.pdf_bytes)
@@ -4492,6 +4952,8 @@ priv fn cli_jobname(tex: str, output_path: str) -> str {
     }
     let safe = escaped.into_str_lossy()
     let envs = try { env_match(tex)? } catch { EnvError { .. } => [], }
+    let raw_job_ok = fname_job_safe_in_braces(job)
+    let pkg_spans = if raw_job_ok { fname_pkg_name_spans(tex, envs) } else { Vec.new<FnameSpan>() }
     let out = std.bytes.Bytes.new()
     let last: u64 = 0
     for token in scan(tex) {
@@ -4499,11 +4961,66 @@ priv fn cli_jobname(tex: str, output_path: str) -> str {
         let p = token.start
         if tex[p..p + 8] != "\\jobname" || cli_in_verbatim(envs, p) { continue }
         out.push_str(tex[last..p])
-        out.push_str(safe)
+        if raw_job_ok && fname_in_spans(pkg_spans, p) {
+            out.push_str(job)
+        } else {
+            out.push_str(safe)
+        }
         last = p + 8
     }
     out.push_str(tex[last..tex.len()])
     out.into_str_lossy()
+}
+
+priv fn cli_generate_filecontents(input_path: str, tex: str, job: str, envs: Vec<EnvMatch>)
+    -> str needs { std.sys.Fs } fails { CliError } {
+    let bytes = std.bytes.of_str(tex)
+    let macros = fname_table_new(job)
+    let scan_pos: u64 = 0
+    let raw_index: u64 = 0
+    let def_skip_end: u64 = 0
+    for env in envs {
+        let name = tex[env.name_start..env.name_start + env.name_len]
+        if name != "filecontents" && name != "filecontents*" { continue }
+        if env.begin_start >= scan_pos {
+            fname_advance_macros(tex, envs, scan_pos, env.begin_start, mut raw_index, mut def_skip_end, mut macros)
+        }
+        if env.begin_start < def_skip_end {
+            scan_pos = def_skip_end
+            continue
+        }
+        let (_, _, start) = cli_read_opt_bracket(tex, env.begin_end)
+        let (ok, raw_name, after) = cli_read_braced(tex, start)
+        if !ok {
+            fail cli_input_error(input_path, tex, env.begin_start, "filecontents requires a local filename")
+        }
+        let exp_name = fname_expand(macros, raw_name)
+        if !exp_name.ok {
+            fail cli_input_error(input_path, tex, env.begin_start, exp_name.error)
+        }
+        let filename = cli_trim_reference(exp_name.text)
+        if exp_name.unresolved || fname_has_unexpanded_param(filename) || !cli_valid_job(filename) {
+            fail cli_input_error(input_path, tex, env.begin_start, "filecontents requires a local filename")
+        }
+        let leaf = if filename.contains(".") { filename.clone() } else { "$filename.tex" }
+        let path = cli_input_path(parent_dir_of(input_path), leaf)
+        let begin = after
+        while begin < env.body_end && tex.byte(begin) != '\n' { begin += 1 }
+        if begin < env.body_end { begin += 1 }
+        try {
+            if !std.sys.Fs.exists(path)? {
+                let body = std.bytes.of_str(tex[begin..env.body_end])
+                std.sys.Fs.write_atomic(path, body.view_of())?
+            }
+        } catch {
+            std.sys.IoError { .. } => fail cli_input_error(input_path, tex, env.begin_start, "could not write filecontents '$filename'"),
+        }
+        for i in env.begin_start..env.end_end {
+            if bytes[i] != '\n' { bytes[i] = ' ' }
+        }
+        scan_pos = env.end_end
+    }
+    std.text.from_utf8(bytes) ?? tex.clone()
 }
 
 priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
@@ -4513,14 +5030,18 @@ priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std
         let found = try { std.sys.Fs.exists(input_path)? } catch { std.sys.IoError { .. } => false, }
         if !found { input_path.push(".tex") }
     }
-    let tex = uni_normalize_line_endings(read_input_text(input_path)?)
+    let original = uni_normalize_line_endings(read_input_text(input_path)?)
+    let tex = if original.contains("\\begin{filecontents") {
+        let envs = try { env_match(original)? } catch { EnvError { .. } => [], }
+        cli_generate_filecontents(input_path, original, cli_job_stem(output_path), envs)?
+    } else { original }
     let base_dir = parent_dir_of(input_path)
     let inputs: Vec<str> = [input_path.clone()]
     let trace = SourceTrace {}
     let catalog = FontCatalog {}
     let inc_tex = if cli_has_inputs(tex) {
         let raw_envs = try { env_match(tex)? } catch { EnvError { .. } => [], }
-        cli_expand_inputs_record(input_path, base_dir, tex, raw_envs, mut inputs, mut trace, mut catalog)?
+        cli_expand_inputs_record_job(input_path, base_dir, tex, raw_envs, output_path, mut inputs, mut trace, mut catalog)?
     } else { tex.clone() }
     let protected = cli_protect_inline_verbs(inc_tex)
     let expanded = if protected.contains("\\jobname") { cli_jobname(protected, output_path) } else { protected }
@@ -4534,7 +5055,10 @@ priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std
         let _ = source_register(mut trace, input_path, tex)
     }
     let result = try {
-        compile_source_with_dir_and_aux(input_path, bib_tex, base_dir, prior_aux_labels, opts.draft,
+        let aux = TexAuxInput { name: cli_filename(aux_path), exists: aux_st == 0,
+            nonstop: opts.nonstop && !opts.halt_on_error,
+            data: if aux_st == 0 { aux_raw.clone() } else { "" } }
+        compile_source_with_dir_and_aux(input_path, bib_tex, base_dir, prior_aux_labels, aux, opts.draft,
             mut inputs, sync_mode, trace, inc_tex, move catalog)?
     } catch {
         CliError { kind, message, source } => fail cli_remap_error(trace, input_path, inc_tex, kind, message, source),
@@ -4547,19 +5071,24 @@ priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std
             fail CliError { kind: CLI_ERR_IO, message: "$sync_path: error: unable to generate SyncTeX data" }
         }
     }
-    if !result.typeset_log.is_empty() { warnings.push(result.typeset_log) }
+    let log_text = result.transcript.log
+    log_text.push(warnings)
+    log_text.push(result.typeset_log)
+    warnings.push(result.transcript.terminal)
+    warnings.push(result.typeset_log)
     let pdf_bytes = result.pdf.len()
     let token_count = result.token_count
     let block_count = result.block_count
     let stream_pdf = !opts.draft && std.sys.Env.var_non_empty("REFRACT_PDF_STDOUT") is .Some("1")
-    if !opts.draft && !stream_pdf {
+    if !opts.draft && !stream_pdf && pdf_bytes > 0 {
         write_output_pdf(output_path, result.pdf)?
     }
     let job = CliAuxWriteArgs {
-        input_path: input_path.clone(), output_path: output_path.clone(), warns: warnings.clone(),
+        input_path: input_path.clone(), output_path: output_path.clone(), warns: log_text,
         pdf_bytes, token_count, block_count,
         aux_unchanged: aux_st == 0 && aux_raw == result.aux_content,
-        pdf_written: !opts.draft && !stream_pdf,
+        pdf_written: !opts.draft && !stream_pdf && pdf_bytes > 0,
+        draft: opts.draft,
         sidecars: CliSidecars {
             aux: result.aux_content, toc: result.toc_content, lof: result.lof_content, lot: result.lot_content,
         },
@@ -4585,7 +5114,8 @@ priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std
             std.sys.IoError { .. } => fail CliError { kind: CLI_ERR_IO, message: "error: could not stream PDF" },
         }
     }
-    CompileSummary { input_path, output_path: output_path.clone(), token_count, block_count, pdf_bytes, warnings }
+    CompileSummary { input_path, output_path: output_path.clone(), token_count, block_count, pdf_bytes, warnings,
+        errors: result.transcript.errors }
 }
 
 
@@ -4608,18 +5138,21 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
                 return 0
             }
             let summary = compile_file(parsed)?
+            let status: u8 = if summary.errors > 0 { 1 } else { 0 }
             if !parsed.quiet {
                 if !summary.warnings.is_empty() { std.sys.Stdio.write_err_bytes(summary.warnings)? }
                 if std.sys.Env.var_non_empty("REFRACT_PDF_STDOUT") is .Some("1") {
-                    return 0
+                    return status
                 }
                 if parsed.draft {
                     std.sys.Stdio.write_out("Draft mode, no PDF written (${summary.block_count} blocks, ${summary.token_count} tokens)\n")?
+                } else if summary.pdf_bytes == 0 {
+                    std.sys.Stdio.write_out("No pages of output.\n")?
                 } else {
                     std.sys.Stdio.write_out("wrote ${summary.output_path} (${summary.pdf_bytes} bytes, ${summary.block_count} blocks, ${summary.token_count} tokens)\n")?
                 }
             }
-            0
+            status
         }
     } catch {
         CliError { kind, message, .. } => {

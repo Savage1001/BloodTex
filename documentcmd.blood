@@ -1,0 +1,820 @@
+namespace bloodtex
+
+// Native LaTeX2e document command definitions (ltcmd / xparse) backed by
+// TexStore. Each command lives as a TEX_DOCUMENT_COMMAND binding so group
+// scoping, aliases (\let / \cs_set_eq:NN), and shadowing share TeX storage.
+pub const TEX_DOCUMENT_COMMAND: u64 = 11
+
+priv const DOCCMD_FLAG_EXPANDABLE: i64 = 1
+
+priv const DOCCMD_ARG_LONG: u64 = 1
+priv const DOCCMD_ARG_NO_SPACE: u64 = 2
+
+priv struct DocCmdArg {
+    kind: u8 = 0,
+    flags: u64 = 0,
+    open: str = "",
+    close: str = "",
+    default_val: str = "",
+}
+
+priv struct DocCmdToken {
+    ok: bool = false,
+    is_space: bool = false,
+    is_group: bool = false,
+    is_cs: bool = false,
+    start: u64 = 0,
+    end: u64 = 0,
+    next: u64 = 0,
+}
+
+priv fn doccmd_err(msg: str) -> TexExplResult {
+    TexExplResult { error: msg.clone() }
+}
+
+priv fn doccmd_ok(next: u64) -> TexExplResult {
+    TexExplResult { next }
+}
+
+priv fn doccmd_out(next: u64, text: str, expand: bool) -> TexExplResult {
+    TexExplResult { next, text: text.clone(), expand }
+}
+
+priv fn doccmd_is_primitive(name: str) -> bool {
+    if name.is_empty() { return false }
+    let primitives = " relax def edef gdef xdef let expandafter csname endcsname string number the value if ifx ifcat ifnum ifdim iftrue iffalse ifodd ifcase ifdefined ifcsname else fi or numexpr dimexpr unexpanded detokenize noexpand begingroup endgroup bgroup egroup global count dimen toks skip countdef dimendef toksdef skipdef chardef newcount newskip newdimen newtoks catcode multiply advance divide par space romannumeral unless meaning show showthe message "
+    let xparse = " NewDocumentCommand RenewDocumentCommand ProvideDocumentCommand DeclareDocumentCommand NewExpandableDocumentCommand RenewExpandableDocumentCommand ProvideExpandableDocumentCommand DeclareExpandableDocumentCommand IfBooleanTF IfBooleanT IfBooleanF IfNoValueTF IfNoValueT IfNoValueF IfValueTF IfValueT IfValueF BooleanTrue BooleanFalse NoValue "
+    primitives.contains(" $name ") || xparse.contains(" $name ") || cli_is_known_control_word(name)
+}
+
+priv fn doccmd_cs_exists(store: TexStore, name: str) -> bool {
+    if name.is_empty() { return false }
+    let target = doccmd_alias_target(store, name)
+    if target.is_empty() { return false }
+    if tex_binding(store, target) < store.rows.len() { return true }
+    doccmd_is_primitive(target)
+}
+
+// Skip comments (cat 14) and ignored characters (cat 9), preserving space
+// tokens (cat 10) for '!' optional-argument checks.
+priv fn doccmd_skip_ignored(store: TexStore, src: str, start: u64) -> u64 {
+    let i = start
+    while i < src.len() {
+        let b = src.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+        } else if cat == 9 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn doccmd_read_group(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    if !store.special_codes { return cli_read_braced(src, start) }
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || tex_category(store, src.byte(p).to_u64()) != 1 {
+        return (false, "", start)
+    }
+    let i = p + 1
+    let depth: u64 = 1
+    while i < src.len() {
+        let cat = tex_category(store, src.byte(i).to_u64())
+        if cat == 0 { i = tex_command_end(store, src, i); continue }
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 1 { depth += 1 }
+        if cat == 2 {
+            depth -= 1
+            if depth == 0 { return (true, src[p + 1..i].clone(), i + 1) }
+        }
+        i += uni_utf8_len(src, i)
+    }
+    (false, "", start)
+}
+
+priv fn doccmd_next_token(store: TexStore, s: str, start: u64) -> DocCmdToken {
+    let i = doccmd_skip_ignored(store, s, start)
+    if i >= s.len() { return DocCmdToken { next: i } }
+    let b = s.byte(i)
+    let cat = tex_category(store, b.to_u64())
+    if cat == 10 || b == 10 || b == 13 {
+        let end = i + 1
+        while end < s.len() {
+            let nb = s.byte(end)
+            let ncat = tex_category(store, nb.to_u64())
+            if ncat != 10 && nb != 10 && nb != 13 { break }
+            end += 1
+        }
+        return DocCmdToken { ok: true, is_space: true, start: i, end, next: end }
+    }
+    if cat == 1 {
+        let j = i + uni_utf8_len(s, i)
+        let depth: u64 = 1
+        while j < s.len() {
+            let c = tex_category(store, s.byte(j).to_u64())
+            if c == 0 { j = tex_command_end(store, s, j); continue }
+            if c == 14 {
+                while j < s.len() && s.byte(j) != 10 && s.byte(j) != 13 { j += 1 }
+                continue
+            }
+            if c == 1 { depth += 1 }
+            if c == 2 {
+                depth -= 1
+                if depth == 0 {
+                    let close_end = j + uni_utf8_len(s, j)
+                    return DocCmdToken { ok: true, is_group: true, start: i + 1, end: j, next: close_end }
+                }
+            }
+            j += uni_utf8_len(s, j)
+        }
+        return DocCmdToken { ok: false, start: i, next: s.len() }
+    }
+    if cat == 0 {
+        let end = tex_command_end(store, s, i)
+        return DocCmdToken { ok: true, is_cs: true, start: i, end, next: end }
+    }
+    let end = i + uni_utf8_len(s, i)
+    DocCmdToken { ok: true, start: i, end, next: end }
+}
+
+priv fn doccmd_read_arg(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 { return doccmd_read_group(store, src, p) }
+    if cat == 2 { return (false, "", start) }
+    let end = if cat == 0 { tex_command_end(store, src, p) } else { p + uni_utf8_len(src, p) }
+    (true, src[p..end].clone(), end)
+}
+
+priv fn doccmd_read_cs_name(store: TexStore, src: str, start: u64) -> (bool, str, u64, str) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start, "Missing control sequence inserted") }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 {
+        let (ok, inner, after) = doccmd_read_group(store, src, p)
+        if !ok { return (false, "", start, "Runaway command name") }
+        let q = tex_skip(store, inner, 0)
+        if q >= inner.len() || tex_category(store, inner.byte(q).to_u64()) != 0 {
+            return (false, "", start, "Invalid command name (expected a control sequence)")
+        }
+        let end = tex_command_end(store, inner, q)
+        let tail = tex_skip(store, inner, end)
+        if tail < inner.len() {
+            return (false, "", start, "Invalid command name (expected a single control sequence)")
+        }
+        return (true, inner[q + 1..end].clone(), after, "")
+    }
+    if cat != 0 {
+        return (false, "", start, "Invalid command name (expected a control sequence)")
+    }
+    let end = tex_command_end(store, src, p)
+    (true, src[p + 1..end].clone(), end, "")
+}
+
+priv fn doccmd_has_par(store: TexStore, s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let cat = tex_category(store, s.byte(i).to_u64())
+        if cat == 14 {
+            while i < s.len() && s.byte(i) != 10 && s.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 0 {
+            let end = tex_command_end(store, s, i)
+            if s[i + 1..end] == "par" { return true }
+            i = end
+            continue
+        }
+        i += uni_utf8_len(s, i)
+    }
+    false
+}
+
+priv fn doccmd_strip_outer_braces(store: TexStore, raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let first = doccmd_skip_ignored(store, raw, 0)
+    if first >= raw.len() || tex_category(store, raw.byte(first).to_u64()) != 1 {
+        return raw.clone()
+    }
+    let tok = doccmd_next_token(store, raw, first)
+    if !tok.ok || !tok.is_group { return raw.clone() }
+    if doccmd_skip_ignored(store, raw, tok.next) != raw.len() { return raw.clone() }
+    raw[tok.start..tok.end].clone()
+}
+
+priv fn doccmd_push_len_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str("${s.len()};")
+    out.push_str(s)
+}
+
+priv fn doccmd_encode_spec(specs: Vec<DocCmdArg>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..specs.len() {
+        let a = specs[i]
+        out.push_byte(a.kind)
+        out.push_str("${a.flags};")
+        doccmd_push_len_str(mut out, a.open)
+        doccmd_push_len_str(mut out, a.close)
+        doccmd_push_len_str(mut out, a.default_val)
+    }
+    out.into_str_lossy()
+}
+
+priv fn doccmd_read_u64(s: str, start: u64) -> (bool, u64, u64) {
+    let i = start
+    let val: u64 = 0
+    let saw = false
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        val = val * 10 + (s.byte(i) - '0').to_u64()
+        saw = true
+        i += 1
+    }
+    if !saw || i >= s.len() || s.byte(i) != ';' { return (false, 0, start) }
+    (true, val, i + 1)
+}
+
+priv fn doccmd_read_len_str(s: str, start: u64) -> (bool, str, u64) {
+    let (ok, n, p) = doccmd_read_u64(s, start)
+    if !ok || p + n > s.len() { return (false, "", start) }
+    (true, s[p..p + n].clone(), p + n)
+}
+
+priv fn doccmd_decode_spec(sig: str) -> (bool, Vec<DocCmdArg>) {
+    let specs: Vec<DocCmdArg> = []
+    let p: u64 = 0
+    while p < sig.len() {
+        let kind = sig.byte(p)
+        let (okf, flags, p1) = doccmd_read_u64(sig, p + 1)
+        let (oko, open, p2) = doccmd_read_len_str(sig, p1)
+        let (okc, close, p3) = doccmd_read_len_str(sig, p2)
+        let (okd, default_val, p4) = doccmd_read_len_str(sig, p3)
+        if !okf || !oko || !okc || !okd { return (false, specs) }
+        specs.push(DocCmdArg { kind, flags, open, close, default_val })
+        p = p4
+    }
+    (true, specs)
+}
+
+priv fn doccmd_spec_read_token(store: TexStore, spec: str, start: u64, allow_brace: bool) -> (bool, str, u64, str) {
+    let p = tex_skip(store, spec, start)
+    if p >= spec.len() {
+        return (false, "", start, "Missing token in argument specification")
+    }
+    let cat = tex_category(store, spec.byte(p).to_u64())
+    if cat == 1 {
+        let (ok, inner, after) = doccmd_read_group(store, spec, p)
+        if !ok { return (false, "", start, "Unclosed group in argument specification") }
+        let tok = doccmd_next_token(store, inner, tex_skip(store, inner, 0))
+        if !tok.ok {
+            return (false, "", start, "Empty token in argument specification")
+        }
+        if tok.is_group {
+            return (false, "", start, "Brace group is not valid as a delimiter or token")
+        }
+        let rest = tex_skip(store, inner, tok.next)
+        if rest < inner.len() {
+            return (false, "", start, "Multi-token delimiter '$inner' is invalid in argument specification")
+        }
+        return (true, inner[tok.start..tok.end].clone(), after, "")
+    }
+    if cat == 2 && !allow_brace {
+        return (false, "", start, "Closing brace is not valid as a delimiter or token")
+    }
+    if cat == 0 {
+        let end = tex_command_end(store, spec, p)
+        return (true, spec[p..end].clone(), end, "")
+    }
+    let end = p + uni_utf8_len(spec, p)
+    (true, spec[p..end].clone(), end, "")
+}
+
+priv fn doccmd_is_optional_kind(kind: u8) -> bool {
+    kind == 'o' || kind == 'O' || kind == 'd' || kind == 'D' || kind == 's' || kind == 't'
+}
+
+priv fn doccmd_is_value_kind(kind: u8) -> bool {
+    kind == 'm' || kind == 'o' || kind == 'O' || kind == 'd' || kind == 'D'
+}
+
+priv fn doccmd_parse_spec(store: TexStore, def_cmd: str, name: str, spec: str, expandable: bool) -> (bool, Vec<DocCmdArg>, str) {
+    let specs: Vec<DocCmdArg> = []
+    let p: u64 = 0
+    let is_long = false
+    let no_space = false
+    while p < spec.len() {
+        p = tex_skip(store, spec, p)
+        if p >= spec.len() { break }
+        let b = spec.byte(p)
+        if b == '+' {
+            if is_long {
+                return (false, specs, "Duplicate '+' modifier in \\$def_cmd for \\$name")
+            }
+            is_long = true
+            p += 1
+            continue
+        }
+        if b == '!' {
+            if is_long {
+                return (false, specs, "Modifier '+' cannot precede '!' in \\$def_cmd for \\$name")
+            }
+            if no_space {
+                return (false, specs, "Duplicate '!' modifier in \\$def_cmd for \\$name")
+            }
+            if expandable {
+                return (false, specs, "Modifier '!' is not allowed in expandable command \\$name")
+            }
+            no_space = true
+            p += 1
+            continue
+        }
+        let flags: u64 = 0
+        if is_long { flags += DOCCMD_ARG_LONG }
+        if no_space { flags += DOCCMD_ARG_NO_SPACE }
+        is_long = false
+        no_space = false
+
+        if b == 'm' {
+            if (flags & DOCCMD_ARG_NO_SPACE) != 0 {
+                return (false, specs, "Modifier '!' cannot precede mandatory argument 'm' in \\$name")
+            }
+            specs.push(DocCmdArg { kind: 'm', flags })
+            p += 1
+        } else if b == 's' {
+            specs.push(DocCmdArg { kind: 's', flags })
+            p += 1
+        } else if b == 't' {
+            let (ok, tok, next, err) = doccmd_spec_read_token(store, spec, p + 1, false)
+            if !ok { return (false, specs, "Argument specifier 't' in \\$name: $err") }
+            specs.push(DocCmdArg { kind: 't', flags, open: tok })
+            p = next
+        } else if b == 'o' {
+            specs.push(DocCmdArg { kind: 'o', flags, open: "[", close: "]", default_val: "\\NoValue" })
+            p += 1
+        } else if b == 'O' {
+            let (ok, def_val, next) = doccmd_read_group(store, spec, p + 1)
+            if !ok { return (false, specs, "Argument specifier 'O' in \\$name requires a braced default value") }
+            specs.push(DocCmdArg { kind: 'O', flags, open: "[", close: "]", default_val: def_val })
+            p = next
+        } else if b == 'd' || b == 'D' {
+            let ch = spec[p..p + 1]
+            let (ok1, open, p1, err1) = doccmd_spec_read_token(store, spec, p + 1, false)
+            if !ok1 { return (false, specs, "Argument specifier '$ch' in \\$name: $err1") }
+            let (ok2, close, p2, err2) = doccmd_spec_read_token(store, spec, p1, false)
+            if !ok2 { return (false, specs, "Argument specifier '$ch' in \\$name: $err2") }
+            let def_val = "\\NoValue"
+            let next = p2
+            if b == 'D' {
+                let (okd, dval, pd) = doccmd_read_group(store, spec, p2)
+                if !okd { return (false, specs, "Argument specifier 'D' in \\$name requires a braced default value") }
+                def_val = dval
+                next = pd
+            }
+            specs.push(DocCmdArg { kind: b, flags, open, close, default_val: def_val })
+            p = next
+        } else if b == 'r' || b == 'R' || b == 'e' || b == 'E' || b == 'v' || b == '>'
+                || b == 'g' || b == 'G' || b == 'l' || b == 'u' || b == 'b' || b == 'k' {
+            let step = uni_utf8_len(spec, p)
+            let ch = spec[p..p + step]
+            return (false, specs, "Unsupported argument specifier '$ch' in \\$def_cmd for \\$name")
+        } else {
+            let step = uni_utf8_len(spec, p)
+            let ch = spec[p..p + step]
+            return (false, specs, "Unknown argument specifier '$ch' in \\$def_cmd for \\$name")
+        }
+        if specs.len() > 9 {
+            return (false, specs, "Command '\\$name' cannot have more than 9 arguments")
+        }
+    }
+    if is_long {
+        return (false, specs, "Dangling '+' modifier in \\$def_cmd for \\$name")
+    }
+    if no_space {
+        return (false, specs, "Dangling '!' modifier in \\$def_cmd for \\$name")
+    }
+    if expandable && specs.len() > 0 {
+        let has_opt = false
+        let saw_val = false
+        let first_long = false
+        for i in 0..specs.len() {
+            let a = specs[i]
+            if doccmd_is_optional_kind(a.kind) { has_opt = true }
+            if doccmd_is_value_kind(a.kind) {
+                let arg_long = (a.flags & DOCCMD_ARG_LONG) != 0
+                if !saw_val {
+                    saw_val = true
+                    first_long = arg_long
+                } else if arg_long != first_long {
+                    return (false, specs, "Expandable command '\\$name' cannot mix long ('+') and non-long arguments")
+                }
+            }
+        }
+        if has_opt && specs[specs.len() - 1].kind != 'm' {
+            return (false, specs, "Expandable command '\\$name' cannot end with an optional argument")
+        }
+    }
+    (true, specs, "")
+}
+
+priv fn doccmd_define(mut store: TexStore, cmd: str, src: str, after: u64) -> TexExplResult {
+    let expandable = cmd.contains("Expandable")
+    let is_new = cmd.starts_with("New")
+    let is_renew = cmd.starts_with("Renew")
+    let is_provide = cmd.starts_with("Provide")
+    let (ok_name, name, p1, name_err) = doccmd_read_cs_name(store, src, after)
+    if !ok_name { return doccmd_err(name_err) }
+    let (ok_spec, spec_raw, p2) = doccmd_read_group(store, src, p1)
+    if !ok_spec { return doccmd_err("Expected argument specification for \\$cmd \\$name") }
+    let (ok_body, body, p3) = doccmd_read_group(store, src, p2)
+    if !ok_body { return doccmd_err("Expected replacement body for \\$cmd \\$name") }
+
+    let exists = doccmd_cs_exists(store, name)
+    if is_new && exists { return doccmd_err("Command '\\$name' already defined.") }
+    if is_renew && !exists { return doccmd_err("Command '\\$name' undefined.") }
+    if is_provide && exists { return doccmd_ok(p3) }
+
+    let (ok_parsed, specs, spec_err) = doccmd_parse_spec(store, cmd, name, spec_raw, expandable)
+    if !ok_parsed { return doccmd_err(spec_err) }
+
+    let flags: i64 = if expandable { DOCCMD_FLAG_EXPANDABLE } else { 0 }
+    tex_assign(mut store, TexBinding {
+        name,
+        kind: TEX_DOCUMENT_COMMAND,
+        value: flags,
+        arity: specs.len(),
+        signature: doccmd_encode_spec(specs),
+        body,
+    }, false)
+    doccmd_ok(p3)
+}
+
+priv fn doccmd_match_token_at(store: TexStore, src: str, pos: u64, target: str) -> (bool, u64) {
+    if pos >= src.len() || target.is_empty() { return (false, pos) }
+    let cat = tex_category(store, src.byte(pos).to_u64())
+    if cat == 0 {
+        let end = tex_command_end(store, src, pos)
+        if src[pos..end] == target { return (true, end) }
+        return (false, pos)
+    }
+    let step = uni_utf8_len(src, pos)
+    if src[pos..pos + step] == target { return (true, pos + step) }
+    (false, pos)
+}
+
+priv fn doccmd_read_mandatory(store: TexStore, cmd: str, src: str, pos: u64, is_long: bool) -> (bool, str, u64, str) {
+    let p = tex_skip(store, src, pos)
+    if p >= src.len() {
+        return (false, "", pos, "Runaway argument: missing mandatory argument for \\$cmd")
+    }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 {
+        let (ok, inner, next) = doccmd_read_group(store, src, p)
+        if !ok { return (false, "", pos, "Runaway argument: unclosed group for \\$cmd") }
+        if !is_long && doccmd_has_par(store, inner) {
+            return (false, "", pos, "Paragraph ended before \\$cmd was complete")
+        }
+        return (true, inner, next, "")
+    }
+    if cat == 2 {
+        return (false, "", pos, "Too many }'s in argument for \\$cmd")
+    }
+    if cat == 0 {
+        let end = tex_command_end(store, src, p)
+        let tok = src[p..end].clone()
+        if !is_long && tok == "\\par" {
+            return (false, "", pos, "Paragraph ended before \\$cmd was complete")
+        }
+        return (true, tok, end, "")
+    }
+    let end = p + uni_utf8_len(src, p)
+    (true, src[p..end].clone(), end, "")
+}
+
+priv fn doccmd_read_delimited_optional(store: TexStore, cmd: str, src: str, pos: u64, a: DocCmdArg) -> (bool, str, u64, str) {
+    let is_long = (a.flags & DOCCMD_ARG_LONG) != 0
+    let no_space = (a.flags & DOCCMD_ARG_NO_SPACE) != 0
+    let p = if no_space { doccmd_skip_ignored(store, src, pos) } else { tex_skip(store, src, pos) }
+    let (matched, inner_start) = doccmd_match_token_at(store, src, p, a.open)
+    if !matched {
+        return (true, a.default_val.clone(), pos, "")
+    }
+    let same_delim = a.open == a.close
+    let delim_depth: u64 = 1
+    let brace_depth: u64 = 0
+    let i = inner_start
+    while i < src.len() {
+        let cat = tex_category(store, src.byte(i).to_u64())
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if brace_depth == 0 {
+            let (is_close, close_end) = doccmd_match_token_at(store, src, i, a.close)
+            if is_close {
+                delim_depth -= 1
+                if delim_depth == 0 {
+                    let raw = src[inner_start..i].clone()
+                    if !is_long && doccmd_has_par(store, raw) {
+                        return (false, "", pos, "Paragraph ended before \\$cmd was complete")
+                    }
+                    return (true, doccmd_strip_outer_braces(store, raw), close_end, "")
+                }
+                i = close_end
+                continue
+            }
+            if !same_delim {
+                let (is_open, open_end) = doccmd_match_token_at(store, src, i, a.open)
+                if is_open {
+                    delim_depth += 1
+                    i = open_end
+                    continue
+                }
+            }
+        }
+        if cat == 0 {
+            let end = tex_command_end(store, src, i)
+            if !is_long && src[i + 1..end] == "par" {
+                return (false, "", pos, "Paragraph ended before \\$cmd was complete")
+            }
+            i = end
+            continue
+        }
+        if cat == 1 { brace_depth += 1 }
+        else if cat == 2 && brace_depth > 0 { brace_depth -= 1 }
+        i += uni_utf8_len(src, i)
+    }
+    (false, "", pos, "Runaway argument: missing closing delimiter '${a.close}' for \\$cmd")
+}
+
+priv fn doccmd_invoke(store: TexStore, def: TexBinding, src: str, after: u64) -> TexExplResult {
+    let (ok, specs) = doccmd_decode_spec(def.signature)
+    if !ok { return doccmd_err("Corrupted argument specification for \\${def.name}") }
+    let args: Vec<str> = []
+    let pos = after
+    for i in 0..specs.len() {
+        let a = specs[i]
+        let no_space = (a.flags & DOCCMD_ARG_NO_SPACE) != 0
+        if a.kind == 'm' {
+            let is_long = (a.flags & DOCCMD_ARG_LONG) != 0
+            let (ok_m, val, next, err) = doccmd_read_mandatory(store, def.name, src, pos, is_long)
+            if !ok_m { return doccmd_err(err) }
+            args.push(val)
+            pos = next
+        } else if a.kind == 's' {
+            let p = if no_space { doccmd_skip_ignored(store, src, pos) } else { tex_skip(store, src, pos) }
+            let (hit, next) = doccmd_match_token_at(store, src, p, "*")
+            if hit {
+                args.push("\\BooleanTrue")
+                pos = next
+            } else {
+                args.push("\\BooleanFalse")
+            }
+        } else if a.kind == 't' {
+            let p = if no_space { doccmd_skip_ignored(store, src, pos) } else { tex_skip(store, src, pos) }
+            let (hit, next) = doccmd_match_token_at(store, src, p, a.open)
+            if hit {
+                args.push("\\BooleanTrue")
+                pos = next
+            } else {
+                args.push("\\BooleanFalse")
+            }
+        } else if a.kind == 'o' || a.kind == 'O' || a.kind == 'd' || a.kind == 'D' {
+            let (ok_o, val, next, err) = doccmd_read_delimited_optional(store, def.name, src, pos, a)
+            if !ok_o { return doccmd_err(err) }
+            args.push(val)
+            pos = next
+        } else {
+            return doccmd_err("Unsupported argument specifier in \\${def.name}")
+        }
+    }
+    doccmd_out(pos, tex_substitute(def.body, args), true)
+}
+
+priv fn doccmd_alias_target(store: TexStore, name: str) -> str {
+    let cur = name.clone()
+    let hops: u64 = 0
+    while hops < 32 {
+        let k = tex_binding(store, cur)
+        if k >= store.rows.len() || store.rows[k].kind != TEX_ALIAS { return cur }
+        cur = store.rows[k].body.clone()
+        hops += 1
+    }
+    ""
+}
+
+priv fn doccmd_eval_boolean(store: TexStore, raw: str) -> (bool, bool) {
+    let p = tex_skip(store, raw, 0)
+    if p >= raw.len() { return (false, false) }
+    let tok = doccmd_next_token(store, raw, p)
+    if !tok.ok || !tok.is_cs { return (false, false) }
+    if tex_skip(store, raw, tok.next) != raw.len() { return (false, false) }
+    let name = raw[tok.start + 1..tok.end].clone()
+    let target = doccmd_alias_target(store, name)
+    if target == "BooleanTrue" || target == "c_true_bool" { return (true, true) }
+    if target == "BooleanFalse" || target == "c_false_bool" { return (true, false) }
+    (false, false)
+}
+
+priv fn doccmd_is_novalue(store: TexStore, raw: str) -> bool {
+    let tok = doccmd_next_token(store, raw, 0)
+    if !tok.ok || !tok.is_cs { return false }
+    if doccmd_skip_ignored(store, raw, tok.next) != raw.len() { return false }
+    let name = raw[tok.start + 1..tok.end].clone()
+    doccmd_alias_target(store, name) == "NoValue"
+}
+
+priv fn doccmd_branch(store: TexStore, cmd: str, src: str, pos: u64, yes: bool) -> TexExplResult {
+    if cmd.ends_with("TF") {
+        let (ok1, t_body, p1) = doccmd_read_arg(store, src, pos)
+        let (ok2, f_body, p2) = doccmd_read_arg(store, src, p1)
+        if !ok1 || !ok2 { return doccmd_err("Expected two branches for \\$cmd") }
+        return doccmd_out(p2, if yes { t_body } else { f_body }, true)
+    }
+    let (ok, body, next) = doccmd_read_arg(store, src, pos)
+    if !ok { return doccmd_err("Expected a branch for \\$cmd") }
+    let take = if cmd.ends_with("T") { yes } else { !yes }
+    doccmd_out(next, if take { body } else { "" }, take)
+}
+
+pub fn tex_document_command(mut store: TexStore, cmd: str, src: str, after: u64) -> TexExplResult {
+    if cmd == "NewDocumentCommand" || cmd == "RenewDocumentCommand"
+            || cmd == "ProvideDocumentCommand" || cmd == "DeclareDocumentCommand"
+            || cmd == "NewExpandableDocumentCommand" || cmd == "RenewExpandableDocumentCommand"
+            || cmd == "ProvideExpandableDocumentCommand" || cmd == "DeclareExpandableDocumentCommand" {
+        return doccmd_define(mut store, cmd, src, after)
+    }
+    if cmd == "IfBooleanTF" || cmd == "IfBooleanT" || cmd == "IfBooleanF" {
+        let (ok, raw, p1) = doccmd_read_arg(store, src, after)
+        if !ok { return doccmd_err("Expected a boolean argument for \\$cmd") }
+        let (valid, yes) = doccmd_eval_boolean(store, raw)
+        if !valid { return doccmd_err("Invalid argument {$raw} to \\$cmd") }
+        return doccmd_branch(store, cmd, src, p1, yes)
+    }
+    if cmd == "IfNoValueTF" || cmd == "IfNoValueT" || cmd == "IfNoValueF" {
+        let (ok, raw, p1) = doccmd_read_arg(store, src, after)
+        if !ok { return doccmd_err("Expected an argument for \\$cmd") }
+        return doccmd_branch(store, cmd, src, p1, doccmd_is_novalue(store, raw))
+    }
+    if cmd == "IfValueTF" || cmd == "IfValueT" || cmd == "IfValueF" {
+        let (ok, raw, p1) = doccmd_read_arg(store, src, after)
+        if !ok { return doccmd_err("Expected an argument for \\$cmd") }
+        return doccmd_branch(store, cmd, src, p1, !doccmd_is_novalue(store, raw))
+    }
+    let slot = tex_resolve(store, cmd)
+    if slot < store.rows.len() && store.rows[slot].kind == TEX_DOCUMENT_COMMAND {
+        return doccmd_invoke(store, store.rows[slot], src, after)
+    }
+    TexExplResult {}
+}
+
+priv fn doccmd_test_expl_syntax(mut store: TexStore) {
+    let chars: Vec<u64> = [9, 10, 13, 32, 34, 58, 94, 95, 124, 126]
+    let cats: Vec<i64> = [9, 9, 9, 9, 12, 11, 7, 11, 12, 10]
+    for i in 0..chars.len() {
+        let cp = chars[i]
+        tex_assign(mut store, TexBinding { name: "cat:$cp", kind: TEX_CATCODE, value: cats[i] }, true)
+    }
+    store.special_codes = true
+}
+
+priv fn doccmd_test_call(mut store: TexStore, cmd: str, args: str) -> TexExplResult {
+    let prefix = "\\$cmd"
+    let src = "${prefix}${args}"
+    tex_document_command(mut store, cmd, src, prefix.len())
+}
+
+test "documentcmd handles declaration variants, scoping, and aliases" {
+    let store = TexStore {}
+    assert TEX_DOCUMENT_COMMAND == 11
+    let r1_cmd = "NewDocumentCommand"
+    let r1_src = "\\${r1_cmd}\\foo{m}{[#1]}"
+    let r1 = tex_document_command(mut store, r1_cmd, r1_src, r1_cmd.len() + 1)
+    assert r1.error.is_empty() && r1.next == r1_src.len()
+    let dup = doccmd_test_call(mut store, "NewDocumentCommand", "{\\foo}{}{x}")
+    assert !dup.error.is_empty()
+    let prov = doccmd_test_call(mut store, "ProvideDocumentCommand", "\\foo{m}{(#1)}")
+    assert prov.error.is_empty()
+    assert doccmd_test_call(mut store, "foo", "{a}").text == "[a]"
+    tex_group_open(mut store)
+    let ren = doccmd_test_call(mut store, "RenewDocumentCommand", "{\\foo}{m}{<#1>}")
+    assert ren.error.is_empty()
+    assert doccmd_test_call(mut store, "foo", "{b}").text == "<b>"
+    tex_group_close(mut store)
+    assert doccmd_test_call(mut store, "foo", "{c}").text == "[c]"
+    let undef_r = doccmd_test_call(mut store, "RenewDocumentCommand", "\\nope{}{}")
+    assert !undef_r.error.is_empty()
+    let bad_n = doccmd_test_call(mut store, "NewDocumentCommand", "{space}{}{}")
+    assert !bad_n.error.is_empty()
+    let bad_r = doccmd_test_call(mut store, "NewDocumentCommand", "\\space{}{}")
+    assert bad_r.error.contains("already defined")
+    tex_assign(mut store, TexBinding { name: "spacealias", kind: TEX_ALIAS, body: "space" }, false)
+    let bad_alias = doccmd_test_call(mut store, "NewDocumentCommand", "\\spacealias{}{}")
+    assert bad_alias.error.contains("already defined")
+    tex_assign(mut store, TexBinding { name: "fooalias", kind: TEX_ALIAS, body: "foo" }, false)
+    assert doccmd_test_call(mut store, "fooalias", "{z}").text == "[z]"
+    let unhandled = doccmd_test_call(mut store, "notdefined", "")
+    assert unhandled.next == 0 && unhandled.error.is_empty()
+}
+
+test "documentcmd parses m, +m, s, t, o, O, d, D with nesting and brace stripping" {
+    let store = TexStore {}
+    let _ = doccmd_test_call(mut store, "DeclareDocumentCommand",
+        "\\cmd{s t+ o O{def} d() D||{pipe} m +m}{(#1)(#2)(#3)(#4)(#5)(#6)(#7)(#8)}")
+    let call1 = doccmd_test_call(mut store, "cmd", " * + [[nested]] [{bar}] (x) |y| a \\par")
+    assert call1.error.is_empty()
+    assert call1.text == "(\\BooleanTrue)(\\BooleanTrue)([nested])(bar)(x)(y)(a)(\\par)"
+    let call2 = doccmd_test_call(mut store, "cmd", " {p} {q}")
+    assert call2.error.is_empty()
+    assert call2.text == "(\\BooleanFalse)(\\BooleanFalse)(\\NoValue)(def)(\\NoValue)(pipe)(p)(q)"
+    let par_err = doccmd_test_call(mut store, "cmd", " \\par {q}")
+    assert !par_err.error.is_empty()
+    let opt_par_err = doccmd_test_call(mut store, "cmd", " [a \\par] {p} {q}")
+    assert !opt_par_err.error.is_empty()
+
+    let _ = doccmd_test_call(mut store, "DeclareDocumentCommand", "\\opt{o m}{(#1)(#2)}")
+    assert doccmd_test_call(mut store, "opt", "[{]}]{z}").text == "(])(z)"
+    assert doccmd_test_call(mut store, "opt", "[ { ] } ]{z}").text == "( { ] } )(z)"
+    assert doccmd_test_call(mut store, "opt", "[{ bar }]{z}").text == "( bar )(z)"
+    assert doccmd_test_call(mut store, "opt", "[ { bar } ]{z}").text == "( { bar } )(z)"
+    assert doccmd_test_call(mut store, "opt", "[{bar} ]{z}").text == "({bar} )(z)"
+    assert doccmd_test_call(mut store, "opt", "[ {bar}]{z}").text == "( {bar})(z)"
+
+    let _ = doccmd_test_call(mut store, "DeclareDocumentCommand", "\\ns{m !o o}{(#1)(#2)(#3)}")
+    let ns_res = doccmd_test_call(mut store, "ns", "{a} [b]")
+    assert ns_res.error.is_empty() && ns_res.text == "(a)(\\NoValue)(b)"
+    let _ = doccmd_test_call(mut store, "DeclareDocumentCommand", "\\nskeep{m !o}{(#1)(#2)}")
+    let nk_cmd = "nskeep"
+    let nk_head = "\\${nk_cmd}{a}"
+    let nk_src = "${nk_head} [b]"
+    let nk_res = tex_document_command(mut store, nk_cmd, nk_src, nk_cmd.len() + 1)
+    assert nk_res.error.is_empty() && nk_res.text == "(a)(\\NoValue)" && nk_res.next == nk_head.len() && nk_src.byte(nk_res.next) == ' '
+
+    doccmd_test_expl_syntax(mut store)
+    let _ = doccmd_test_call(mut store, "DeclareDocumentCommand", "\\eopt{o m}{(#1)(#2)}")
+    assert doccmd_test_call(mut store, "eopt", "[{bar}]{z}").text == "(bar)(z)"
+    assert doccmd_test_call(mut store, "eopt", "[ { bar } ]{z}").text == "( bar )(z)"
+    assert doccmd_test_call(mut store, "eopt", "[ ~ { bar } ]{z}").text == "( ~ { bar } )(z)"
+}
+
+test "documentcmd enforces expandable rules and unsupported spec diagnostics" {
+    let store = TexStore {}
+    let ok1 = doccmd_test_call(mut store, "NewExpandableDocumentCommand", "\\eone{o s m}{(#1)(#2)(#3)}")
+    assert ok1.error.is_empty()
+    let ok2 = doccmd_test_call(mut store, "DeclareExpandableDocumentCommand", "\\etwo{+o +m}{(#1)(#2)}")
+    assert ok2.error.is_empty()
+    assert doccmd_test_call(mut store, "DeclareExpandableDocumentCommand", "\\badone{m o}{}")
+        .error.contains("cannot end with an optional argument")
+    assert doccmd_test_call(mut store, "DeclareExpandableDocumentCommand", "\\badtwo{+m m}{}")
+        .error.contains("cannot mix long")
+    assert doccmd_test_call(mut store, "DeclareExpandableDocumentCommand", "\\badthree{o +m}{}")
+        .error.contains("cannot mix long")
+    assert doccmd_test_call(mut store, "DeclareExpandableDocumentCommand", "\\badfour{!o m}{}")
+        .error.contains("not allowed in expandable")
+    assert doccmd_test_call(mut store, "DeclareDocumentCommand", "\\uone{r()}{}")
+        .error.contains("Unsupported argument specifier 'r'")
+    assert doccmd_test_call(mut store, "DeclareDocumentCommand", "\\utwo{e{_^}}{}")
+        .error.contains("Unsupported argument specifier 'e'")
+    assert doccmd_test_call(mut store, "DeclareDocumentCommand", "\\uthree{v}{}")
+        .error.contains("Unsupported argument specifier 'v'")
+    assert doccmd_test_call(mut store, "DeclareDocumentCommand", "\\ufour{>{\\TrimSpaces}m}{}")
+        .error.contains("Unsupported argument specifier '>'")
+    assert doccmd_test_call(mut store, "DeclareDocumentCommand", "\\ufive{mmmmmmmmmm}{}")
+        .error.contains("more than 9 arguments")
+    assert doccmd_test_call(mut store, "DeclareDocumentCommand", "\\usix{+!o}{}")
+        .error.contains("cannot precede '!'")
+    assert doccmd_test_call(mut store, "DeclareDocumentCommand", "\\useven{D{}{}{}}{}")
+        .error.contains("Empty token")
+}
+
+test "documentcmd evaluates Boolean and NoValue conditionals" {
+    let store = TexStore {}
+    assert doccmd_test_call(mut store, "IfBooleanTF", "{\\BooleanTrue}{Y}{N}").text == "Y"
+    assert doccmd_test_call(mut store, "IfBooleanTF", "\\BooleanFalse\\T\\F").text == "\\F"
+    assert doccmd_test_call(mut store, "IfBooleanT", "{\\BooleanTrue}{ok}").text == "ok"
+    assert doccmd_test_call(mut store, "IfBooleanF", "{\\BooleanTrue}{no}").text == ""
+    assert doccmd_test_call(mut store, "IfBooleanF", "{\\BooleanFalse}{ok}").text == "ok"
+    assert !doccmd_test_call(mut store, "IfBooleanT", "{\\c_true_bool}{ok}").error.is_empty()
+    tex_assign(mut store, TexBinding { name: "mytrue", kind: TEX_ALIAS, body: "c_true_bool" }, false)
+    assert doccmd_test_call(mut store, "IfBooleanT", "{\\mytrue}{ok}").text == "ok"
+    assert !doccmd_test_call(mut store, "IfBooleanTF", "{foo}{Y}{N}").error.is_empty()
+    assert !doccmd_test_call(mut store, "IfBooleanTF", "{}{Y}{N}").error.is_empty()
+    assert doccmd_test_call(mut store, "IfNoValueTF", "{\\NoValue}{Y}{N}").text == "Y"
+    assert doccmd_test_call(mut store, "IfNoValueTF", "{-NoValue-}{Y}{N}").text == "N"
+    assert doccmd_test_call(mut store, "IfNoValueTF", "{ \\NoValue}{Y}{N}").text == "N"
+    assert doccmd_test_call(mut store, "IfValueT", "{abc}{ok}").text == "ok"
+    assert doccmd_test_call(mut store, "IfValueF", "{\\NoValue}{ok}").text == "ok"
+    assert doccmd_test_call(mut store, "IfValueTF", "{\\NoValue}{Y}{N}").text == "N"
+
+    let expl_store = TexStore {}
+    doccmd_test_expl_syntax(mut expl_store)
+    assert doccmd_test_call(mut expl_store, "IfBooleanT", "{\\c_true_bool}{ok}").text == "ok"
+    assert doccmd_test_call(mut expl_store, "IfBooleanF", "{\\c_true_bool}{no}").text == ""
+    assert doccmd_test_call(mut expl_store, "IfBooleanT", "{\\c_false_bool}{no}").text == ""
+    assert doccmd_test_call(mut expl_store, "IfBooleanF", "{\\c_false_bool}{ok}").text == "ok"
+}
