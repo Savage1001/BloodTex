@@ -1,0 +1,828 @@
+namespace bloodtex
+
+// Native expansion of TeX filenames composed of user macros and \jobname,
+// plus macro-definition skipping so unexpanded parameter tokens (#1..#9)
+// inside definition bodies are not treated prematurely as filenames.
+//
+// Pure helper module: no filesystem I/O, no external calls.
+
+priv const FNAME_MAX_DEPTH: u64 = 32
+priv const FNAME_MAX_STEPS: u64 = 1024
+priv const FNAME_MAX_LEN: u64 = 4096
+
+pub struct FileMacroDef {
+    pub name: str = "",
+    pub arg_count: u64 = 0,
+    pub signature: str = "",
+    pub has_default: bool = false,
+    pub default_arg: str = "",
+    pub body: str = "",
+    pub active: bool = true,
+}
+
+pub struct FileMacroTable {
+    pub defs: Vec<FileMacroDef> = [],
+    pub job: str = "",
+}
+
+pub struct FileDefResult {
+    pub handled: bool = false,
+    pub after: u64 = 0,
+}
+
+pub struct FileExpandResult {
+    pub ok: bool = true,
+    pub text: str = "",
+    pub changed: bool = false,
+    pub unresolved: bool = false,
+    pub error: str = "",
+}
+
+pub struct FnameSpan {
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+}
+
+pub fn fname_table_new(job: str) -> FileMacroTable {
+    FileMacroTable { defs: [], job: job.clone() }
+}
+
+priv fn fname_step_len(s: str, i: u64) -> u64 {
+    let step = uni_utf8_len(s, i)
+    if step == 0 { 1 } else { step }
+}
+
+priv fn fname_is_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn fname_find(table: FileMacroTable, name: str) -> u64 {
+    let i: u64 = table.defs.len()
+    while i > 0 {
+        i -= 1
+        if table.defs[i].name == name {
+            return i
+        }
+    }
+    table.defs.len()
+}
+
+priv fn fname_is_defined(table: FileMacroTable, name: str) -> bool {
+    let idx = fname_find(table, name)
+    idx < table.defs.len() && table.defs[idx].active
+}
+
+priv fn fname_set(mut table: FileMacroTable, def: FileMacroDef) {
+    let idx = fname_find(table, def.name)
+    if idx < table.defs.len() {
+        table.defs[idx] = def.clone()
+        table.defs[idx].active = true
+        return
+    }
+    table.defs.push(def.clone())
+}
+
+priv fn fname_unset(mut table: FileMacroTable, name: str) {
+    let idx = fname_find(table, name)
+    if idx < table.defs.len() {
+        table.defs[idx].active = false
+        table.defs[idx].body = ""
+        table.defs[idx].signature = ""
+        table.defs[idx].arg_count = 0
+        table.defs[idx].has_default = false
+        table.defs[idx].default_arg = ""
+    }
+}
+
+/// Return true if `name` contains control bytes or any `..` path segment.
+pub fn fname_has_traversal(name: str) -> bool {
+    let n = name.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if b < 32 || b == 127 { return true }
+        if fname_is_sep(b) {
+            if i > seg_start && name[seg_start..i] == ".." {
+                return true
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    n > seg_start && name[seg_start..n] == ".."
+}
+
+/// Return true if `name` is safe as a relative package identifier (no traversal, absolute root, or wildcards).
+pub fn fname_is_valid_package(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || name == "." || name == ".." { return false }
+    if fname_is_sep(name.byte(0)) { return false }
+    if fname_has_traversal(name) { return false }
+    if fname_has_unexpanded_param(name) { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if b == '\\' || b == ':' || b == '*' || b == '?' || b == '<' || b == '>' || b == '|' || b == '"' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Return true if `s` contains an unescaped TeX parameter token (`#1`..`#9`).
+pub fn fname_has_unexpanded_param(s: str) -> bool {
+    if !s.contains("#") { return false }
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < n {
+            i += 1 + fname_step_len(s, i + 1)
+            continue
+        }
+        if b == '#' && i + 1 < n {
+            let next = s.byte(i + 1)
+            if next == '#' {
+                i += 2
+                continue
+            }
+            if next >= '1' && next <= '9' {
+                return true
+            }
+        }
+        i += fname_step_len(s, i)
+    }
+    false
+}
+
+/// Return true if `job` can be inserted verbatim inside a braced filename argument without breaking TeX syntax.
+pub fn fname_job_safe_in_braces(job: str) -> bool {
+    for i in 0..job.len() {
+        let b = job.byte(i)
+        if b < 32 || b == 127 || b == '{' || b == '}' || b == '\\' || b == '%' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fname_is_def_cmd(cmd: str) -> bool {
+    cmd == "def" || cmd == "gdef" || cmd == "edef" || cmd == "xdef"
+        || cmd == "newcommand" || cmd == "renewcommand" || cmd == "providecommand"
+        || cmd == "DeclareRobustCommand"
+        || cmd == "newenvironment" || cmd == "renewenvironment" || cmd == "provideenvironment"
+        || cmd == "DeclareMathOperator" || cmd == "let"
+}
+
+priv fn fname_read_cs_name(tex: str, start: u64) -> (bool, str, u64) {
+    let n = tex.len()
+    let i = cli_skip_ws_comments(tex, start)
+    if i >= n || tex.byte(i) != '\\' || i + 1 >= n {
+        return (false, "", start)
+    }
+    let name_start = i + 1
+    if cli_is_cmd_char(tex.byte(name_start)) {
+        let j = name_start + 1
+        while j < n && cli_is_cmd_char(tex.byte(j)) {
+            j += 1
+        }
+        return (true, tex[name_start..j].clone(), j)
+    }
+    let step = fname_step_len(tex, name_start)
+    (true, tex[name_start..name_start + step].clone(), name_start + step)
+}
+
+priv fn fname_parse_digit_count(raw: str) -> (bool, u64) {
+    let clean = cli_trim_reference(raw)
+    if clean.len() != 1 { return (false, 0) }
+    let b = clean.byte(0)
+    if b >= '0' && b <= '9' {
+        return (true, (b - '0').to_u64())
+    }
+    (false, 0)
+}
+
+priv fn fname_skip_optional_star(tex: str, start: u64) -> u64 {
+    let p = cli_skip_ws_comments(tex, start)
+    if p < tex.len() && tex.byte(p) == '*' {
+        return p + 1
+    }
+    p
+}
+
+priv fn fname_read_target_name(tex: str, start: u64) -> (bool, str, u64) {
+    let p = cli_skip_ws_comments(tex, start)
+    if p < tex.len() && tex.byte(p) == '{' {
+        let (ok, inside, after) = cli_read_braced(tex, p)
+        if !ok { return (false, "", start) }
+        let (ok_cs, cs_name, cs_end) = fname_read_cs_name(inside, 0)
+        let tail = cli_skip_ws_comments(inside, cs_end)
+        if !ok_cs || tail != inside.len() { return (false, "", start) }
+        return (true, cs_name, after)
+    }
+    fname_read_cs_name(tex, p)
+}
+
+priv fn fname_parse_tex_def(tex: str, cmd: str, start: u64, mut table: FileMacroTable) -> FileDefResult {
+    let (ok_name, name, after_name) = fname_read_cs_name(tex, start)
+    if !ok_name { return FileDefResult {} }
+    let n = tex.len()
+    let q = cli_skip_ws_comments(tex, after_name)
+    let sig = std.bytes.Bytes.new()
+    let arity: u64 = 0
+    while q < n {
+        let b = tex.byte(q)
+        if b == '%' {
+            while q < n && tex.byte(q) != '\n' && tex.byte(q) != '\r' { q += 1 }
+            continue
+        }
+        if b == '{' { break }
+        if b == '}' { return FileDefResult {} }
+        if b == '#' {
+            if q + 1 >= n || arity >= 9 { return FileDefResult {} }
+            let d = tex.byte(q + 1)
+            if d.to_u64() != 49 + arity { return FileDefResult {} }
+            arity += 1
+            sig.push_byte('#')
+            sig.push_byte(d)
+            q += 2
+            continue
+        }
+        let step = fname_step_len(tex, q)
+        sig.push_str(tex[q..q + step])
+        q += step
+    }
+    let (ok_body, raw_body, after_body) = cli_read_braced(tex, q)
+    if !ok_body { return FileDefResult {} }
+    let body = if cmd == "edef" || cmd == "xdef" {
+        let steps: u64 = 0
+        let expanded = fname_expand_inner(table, raw_body, 0, mut steps, true)
+        if expanded.ok { expanded.text } else { raw_body.clone() }
+    } else {
+        raw_body.clone()
+    }
+    fname_set(mut table, FileMacroDef {
+        name,
+        arg_count: arity,
+        signature: sig.into_str_lossy(),
+        has_default: false,
+        default_arg: "",
+        body,
+        active: true,
+    })
+    FileDefResult { handled: true, after: after_body }
+}
+
+priv fn fname_parse_newcommand(tex: str, cmd: str, start: u64, mut table: FileMacroTable) -> FileDefResult {
+    let p = fname_skip_optional_star(tex, start)
+    let (ok_name, name, after_name) = fname_read_target_name(tex, p)
+    if !ok_name { return FileDefResult {} }
+    let cur = after_name
+    let arg_count: u64 = 0
+    let has_default = false
+    let default_arg = ""
+    let (has_n, raw_n, after_n) = cli_read_opt_bracket(tex, cur)
+    if has_n {
+        let (ok_d, cnt) = fname_parse_digit_count(raw_n)
+        if !ok_d { return FileDefResult {} }
+        arg_count = cnt
+        cur = after_n
+        if arg_count > 0 {
+            let (has_def, def_val, after_def) = cli_read_opt_bracket(tex, cur)
+            if has_def {
+                has_default = true
+                default_arg = def_val.clone()
+                cur = after_def
+            }
+        }
+    }
+    let (ok_body, body, after_body) = cli_read_braced(tex, cur)
+    if !ok_body { return FileDefResult {} }
+    let should_set = cmd != "providecommand" || !fname_is_defined(table, name)
+    if should_set {
+        let sig = std.bytes.Bytes.new()
+        let idx: u64 = 0
+        while idx < arg_count {
+            sig.push_byte('#')
+            sig.push_byte((49 + idx).to_u8())
+            idx += 1
+        }
+        fname_set(mut table, FileMacroDef {
+            name,
+            arg_count,
+            signature: sig.into_str_lossy(),
+            has_default,
+            default_arg,
+            body,
+            active: true,
+        })
+    }
+    FileDefResult { handled: true, after: after_body }
+}
+
+priv fn fname_parse_newenv(tex: str, start: u64) -> FileDefResult {
+    let p = fname_skip_optional_star(tex, start)
+    let (ok_name, _, after_name) = cli_read_braced(tex, p)
+    if !ok_name { return FileDefResult {} }
+    let cur = after_name
+    let (has_n, raw_n, after_n) = cli_read_opt_bracket(tex, cur)
+    if has_n {
+        let (ok_d, cnt) = fname_parse_digit_count(raw_n)
+        if !ok_d { return FileDefResult {} }
+        cur = after_n
+        if cnt > 0 {
+            let (has_def, _, after_def) = cli_read_opt_bracket(tex, cur)
+            if has_def { cur = after_def }
+        }
+    }
+    let (ok_b, _, after_b) = cli_read_braced(tex, cur)
+    if !ok_b { return FileDefResult {} }
+    let (ok_e, _, after_e) = cli_read_braced(tex, after_b)
+    if !ok_e { return FileDefResult {} }
+    FileDefResult { handled: true, after: after_e }
+}
+
+priv fn fname_parse_let(tex: str, start: u64, mut table: FileMacroTable) -> FileDefResult {
+    let (ok_lhs, lhs, after_lhs) = fname_read_cs_name(tex, start)
+    if !ok_lhs { return FileDefResult {} }
+    let p = cli_skip_ws_comments(tex, after_lhs)
+    if p < tex.len() && tex.byte(p) == '=' {
+        p = cli_skip_ws_comments(tex, p + 1)
+    }
+    if p >= tex.len() { return FileDefResult {} }
+    if tex.byte(p) == '\\' {
+        let (ok_rhs, rhs, after_rhs) = fname_read_cs_name(tex, p)
+        if !ok_rhs { return FileDefResult {} }
+        if rhs == "jobname" {
+            fname_set(mut table, FileMacroDef { name: lhs, body: "\\jobname", active: true })
+        } else {
+            let idx = fname_find(table, rhs)
+            if idx < table.defs.len() && table.defs[idx].active {
+                let s_arg_count = table.defs[idx].arg_count
+                let s_sig = table.defs[idx].signature.clone()
+                let s_has_def = table.defs[idx].has_default
+                let s_def_arg = table.defs[idx].default_arg.clone()
+                let s_body = table.defs[idx].body.clone()
+                fname_set(mut table, FileMacroDef {
+                    name: lhs,
+                    arg_count: s_arg_count,
+                    signature: s_sig,
+                    has_default: s_has_def,
+                    default_arg: s_def_arg,
+                    body: s_body,
+                    active: true,
+                })
+            } else {
+                fname_unset(mut table, lhs)
+            }
+        }
+        return FileDefResult { handled: true, after: after_rhs }
+    }
+    let step = fname_step_len(tex, p)
+    let ch = tex.byte(p)
+    if ch != '{' && ch != '}' && ch != '#' {
+        fname_set(mut table, FileMacroDef { name: lhs, body: tex[p..p + step].clone(), active: true })
+    } else {
+        fname_unset(mut table, lhs)
+    }
+    FileDefResult { handled: true, after: p + step }
+}
+
+/// Parse a TeX/LaTeX macro or environment definition starting after `\cmd` (at `after_cmd`).
+/// If handled, records filename-relevant definitions in `table` and returns the byte offset
+/// immediately after the definition body so callers skip scanning `#1`..`#9` in bodies.
+pub fn fname_parse_definition(tex: str, cmd: str, after_cmd: u64, mut table: FileMacroTable) -> FileDefResult {
+    if !fname_is_def_cmd(cmd) { return FileDefResult {} }
+    if cmd == "def" || cmd == "gdef" || cmd == "edef" || cmd == "xdef" {
+        return fname_parse_tex_def(tex, cmd, after_cmd, mut table)
+    }
+    if cmd == "newcommand" || cmd == "renewcommand" || cmd == "providecommand" || cmd == "DeclareRobustCommand" {
+        return fname_parse_newcommand(tex, cmd, after_cmd, mut table)
+    }
+    if cmd == "newenvironment" || cmd == "renewenvironment" || cmd == "provideenvironment" {
+        return fname_parse_newenv(tex, after_cmd)
+    }
+    if cmd == "DeclareMathOperator" {
+        let p = fname_skip_optional_star(tex, after_cmd)
+        let (ok_t, _, after_t) = fname_read_target_name(tex, p)
+        if !ok_t { return FileDefResult {} }
+        let (ok_b, _, after_b) = cli_read_braced(tex, after_t)
+        if !ok_b { return FileDefResult {} }
+        return FileDefResult { handled: true, after: after_b }
+    }
+    if cmd == "let" {
+        return fname_parse_let(tex, after_cmd, mut table)
+    }
+    FileDefResult {}
+}
+
+/// Advance `table` over non-raw, non-comment text in `tex[from_pos..to_pos]`.
+/// Updates `def_skip_end` to the end offset of any definition that begins before `to_pos`
+/// (even if its body extends past `to_pos`, so nested `\begin{filecontents}` inside macro bodies
+/// can be skipped).
+pub fn fname_advance_macros(
+    tex: str, envs: Vec<EnvMatch>, from_pos: u64, to_pos: u64,
+    mut raw_index: u64, mut def_skip_end: u64, mut table: FileMacroTable,
+) {
+    let i = from_pos
+    let limit = if to_pos > tex.len() { tex.len() } else { to_pos }
+    while i < limit {
+        if i < def_skip_end {
+            i = def_skip_end
+            continue
+        }
+        let raw_end = env_skip_raw(envs, mut raw_index, i)
+        if raw_end > i {
+            i = raw_end
+            continue
+        }
+        let b = tex.byte(i)
+        if b == '%' {
+            while i < limit && tex.byte(i) != '\n' && tex.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if b != '\\' || i + 1 >= tex.len() {
+            i += fname_step_len(tex, i)
+            continue
+        }
+        let cmd_off = i
+        i += 1
+        if !cli_is_cmd_char(tex.byte(i)) {
+            i += fname_step_len(tex, i)
+            continue
+        }
+        while i < tex.len() && cli_is_cmd_char(tex.byte(i)) { i += 1 }
+        let cmd = tex[cmd_off + 1..i]
+        if cmd == "verb" {
+            let (ok, _, after) = cli_read_verb(tex, i)
+            if ok { i = after }
+            else { while i < limit && tex.byte(i) != '\n' && tex.byte(i) != '\r' { i += 1 } }
+            continue
+        }
+        let res = fname_parse_definition(tex, cmd, i, mut table)
+        if res.handled {
+            if res.after > def_skip_end { def_skip_end = res.after }
+            i = res.after
+            continue
+        }
+    }
+}
+
+priv fn fname_read_undelimited_arg(tex: str, start: u64) -> (bool, str, u64) {
+    let p = cli_skip_ws_comments(tex, start)
+    let n = tex.len()
+    if p >= n { return (false, "", start) }
+    if tex.byte(p) == '{' {
+        return cli_read_braced(tex, p)
+    }
+    if tex.byte(p) == '\\' && p + 1 < n {
+        let j = p + 1
+        if cli_is_cmd_char(tex.byte(j)) {
+            j += 1
+            while j < n && cli_is_cmd_char(tex.byte(j)) { j += 1 }
+            return (true, tex[p..j].clone(), j)
+        }
+        let step = fname_step_len(tex, j)
+        return (true, tex[p..j + step].clone(), j + step)
+    }
+    let ch = tex.byte(p)
+    if ch == '}' { return (false, "", start) }
+    let step = fname_step_len(tex, p)
+    (true, tex[p..p + step].clone(), p + step)
+}
+
+priv fn fname_read_delimited_arg(tex: str, start: u64, delim: str) -> (bool, str, u64) {
+    if delim.is_empty() { return fname_read_undelimited_arg(tex, start) }
+    let n = tex.len()
+    let q = start
+    while q + delim.len() <= n {
+        if tex[q..q + delim.len()] == delim {
+            let (ok, grp, end) = cli_read_braced(tex, start)
+            let arg = if ok && end == q { grp } else { tex[start..q].clone() }
+            return (true, arg, q + delim.len())
+        }
+        let b = tex.byte(q)
+        if b == '{' {
+            let (ok, _, end) = cli_read_braced(tex, q)
+            if !ok { break }
+            q = end
+        } else if b == '\\' && q + 1 < n {
+            q += 1 + fname_step_len(tex, q + 1)
+        } else {
+            q += fname_step_len(tex, q)
+        }
+    }
+    (false, "", start)
+}
+
+priv fn fname_read_call_args(tex: str, after_cmd: u64, def: FileMacroDef) -> (bool, Vec<str>, u64) {
+    let args: Vec<str> = []
+    if def.arg_count == 0 && def.signature.is_empty() {
+        return (true, args, after_cmd)
+    }
+    if def.has_default && def.arg_count > 0 {
+        let cur = after_cmd
+        let (has_opt, opt_val, after_opt) = cli_read_opt_bracket(tex, cur)
+        if has_opt {
+            args.push(opt_val)
+            cur = after_opt
+        } else {
+            args.push(def.default_arg.clone())
+        }
+        while args.len() < def.arg_count {
+            let (ok_a, aval, after_a) = fname_read_undelimited_arg(tex, cur)
+            if !ok_a { return (false, args, after_cmd) }
+            args.push(aval)
+            cur = after_a
+        }
+        return (true, args, cur)
+    }
+    let sig = def.signature
+    let cur = after_cmd
+    let p: u64 = 0
+    while p < sig.len() && sig.byte(p) != '#' { p += 1 }
+    if p > 0 {
+        cur = cli_skip_ws_comments(tex, cur)
+        if cur + p > tex.len() || tex[cur..cur + p] != sig[0..p] {
+            return (false, args, after_cmd)
+        }
+        cur += p
+    }
+    while p + 1 < sig.len() {
+        p += 2
+        let d_start = p
+        while p < sig.len() && sig.byte(p) != '#' { p += 1 }
+        let delim = sig[d_start..p]
+        let (ok_a, aval, after_a) = fname_read_delimited_arg(tex, cur, delim)
+        if !ok_a { return (false, args, after_cmd) }
+        args.push(aval)
+        cur = after_a
+    }
+    (true, args, cur)
+}
+
+priv fn fname_substitute(body: str, args: Vec<str>, preserve_hashes: bool) -> str {
+    let n = body.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = body.byte(i)
+        if b == '#' && i + 1 < n {
+            let next = body.byte(i + 1)
+            if next == '#' {
+                out.push_byte('#')
+                if preserve_hashes { out.push_byte('#') }
+                i += 2
+                continue
+            }
+            if next >= '1' && next <= '9' {
+                let idx = (next - '1').to_u64()
+                if !preserve_hashes && idx < args.len() {
+                    out.push_str(args[idx])
+                } else if preserve_hashes {
+                    out.push_byte('#')
+                    out.push_byte(next)
+                }
+                i += 2
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn fname_skip_cmd_spaces(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    i
+}
+
+priv fn fname_expand_inner(
+    table: FileMacroTable, input: str, depth: u64, mut steps: u64, preserve_hashes: bool,
+) -> FileExpandResult {
+    if depth > FNAME_MAX_DEPTH {
+        return FileExpandResult { ok: false, text: input.clone(), error: "macro expansion depth exceeded in filename" }
+    }
+    if !input.contains("\\") {
+        return FileExpandResult { ok: true, text: input.clone(), changed: false }
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let n = input.len()
+    let i: u64 = 0
+    let changed = false
+    let unresolved = false
+    while i < n {
+        if out.len() > FNAME_MAX_LEN {
+            return FileExpandResult { ok: false, text: "", error: "expanded filename exceeds maximum length" }
+        }
+        let b = input.byte(i)
+        if b == '%' {
+            while i < n && input.byte(i) != '\n' && input.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if b != '\\' || i + 1 >= n {
+            let step = fname_step_len(input, i)
+            out.push_str(input[i..i + step])
+            i += step
+            continue
+        }
+        let cmd_off = i
+        i += 1
+        if !cli_is_cmd_char(input.byte(i)) {
+            let step = fname_step_len(input, i)
+            out.push_str(input[cmd_off..i + step])
+            i += step
+            continue
+        }
+        while i < n && cli_is_cmd_char(input.byte(i)) { i += 1 }
+        let cmd = input[cmd_off + 1..i]
+        if cmd == "jobname" {
+            if steps >= FNAME_MAX_STEPS {
+                return FileExpandResult { ok: false, text: "", error: "macro expansion limit exceeded in filename" }
+            }
+            steps += 1
+            out.push_str(table.job)
+            changed = true
+            i = fname_skip_cmd_spaces(input, i)
+            continue
+        }
+        let idx = fname_find(table, cmd)
+        if idx < table.defs.len() && table.defs[idx].active {
+            if steps >= FNAME_MAX_STEPS {
+                return FileExpandResult { ok: false, text: "", error: "macro expansion limit exceeded in filename" }
+            }
+            let def = FileMacroDef {
+                name: table.defs[idx].name.clone(),
+                arg_count: table.defs[idx].arg_count,
+                signature: table.defs[idx].signature.clone(),
+                has_default: table.defs[idx].has_default,
+                default_arg: table.defs[idx].default_arg.clone(),
+                body: table.defs[idx].body.clone(),
+                active: true,
+            }
+            if preserve_hashes && (def.arg_count > 0 || !def.signature.is_empty()) {
+                let (ok_args, args, after_args) = fname_read_call_args(input, i, def)
+                if !ok_args {
+                    out.push_str(input[cmd_off..i])
+                    continue
+                }
+                steps += 1
+                let sub = fname_substitute(def.body, args, false)
+                let nested = fname_expand_inner(table, sub, depth + 1, mut steps, true)
+                if !nested.ok { return nested }
+                out.push_str(nested.text)
+                changed = true
+                if nested.unresolved { unresolved = true }
+                i = after_args
+                continue
+            }
+            let (ok_args, args, after_args) = fname_read_call_args(input, i, def)
+            if !ok_args {
+                out.push_str(input[cmd_off..i])
+                unresolved = true
+                continue
+            }
+            steps += 1
+            let sub = fname_substitute(def.body, args, preserve_hashes)
+            let nested = fname_expand_inner(table, sub, depth + 1, mut steps, preserve_hashes)
+            if !nested.ok { return nested }
+            out.push_str(nested.text)
+            changed = true
+            if nested.unresolved { unresolved = true }
+            i = if def.arg_count == 0 && def.signature.is_empty() {
+                fname_skip_cmd_spaces(input, after_args)
+            } else {
+                after_args
+            }
+            continue
+        }
+        unresolved = true
+        out.push_str(input[cmd_off..i])
+    }
+    FileExpandResult {
+        ok: true,
+        text: out.into_str_lossy(),
+        changed,
+        unresolved,
+    }
+}
+
+/// Expand user macros and `\jobname` inside a filename or hook name string.
+pub fn fname_expand(table: FileMacroTable, raw: str) -> FileExpandResult {
+    let steps: u64 = 0
+    fname_expand_inner(table, raw, 0, mut steps, false)
+}
+
+/// Collect byte spans of braced package-name arguments in `\usepackage`, `\RequirePackage`,
+/// and `\PassOptionsToPackage` (skipping comments, raw verbatim envs, and definition bodies).
+pub fn fname_pkg_name_spans(tex: str, envs: Vec<EnvMatch>) -> Vec<FnameSpan> {
+    let spans: Vec<FnameSpan> = []
+    if !tex.contains("\\usepackage") && !tex.contains("\\RequirePackage")
+            && !tex.contains("\\PassOptionsToPackage") {
+        return spans
+    }
+    let dummy = fname_table_new("")
+    let n = tex.len()
+    let i: u64 = 0
+    let raw_index: u64 = 0
+    while i < n {
+        let raw_end = env_skip_raw(envs, mut raw_index, i)
+        if raw_end > i { i = raw_end; continue }
+        let b = tex.byte(i)
+        if b == '%' {
+            while i < n && tex.byte(i) != '\n' && tex.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if b != '\\' || i + 1 >= n {
+            i += fname_step_len(tex, i)
+            continue
+        }
+        let cmd_off = i
+        i += 1
+        if !cli_is_cmd_char(tex.byte(i)) {
+            i += fname_step_len(tex, i)
+            continue
+        }
+        while i < n && cli_is_cmd_char(tex.byte(i)) { i += 1 }
+        let cmd = tex[cmd_off + 1..i]
+        if cmd == "verb" {
+            let (ok, _, after) = cli_read_verb(tex, i)
+            if ok { i = after }
+            else { while i < n && tex.byte(i) != '\n' && tex.byte(i) != '\r' { i += 1 } }
+            continue
+        }
+        let def_res = fname_parse_definition(tex, cmd, i, mut dummy)
+        if def_res.handled {
+            i = def_res.after
+            continue
+        }
+        if cmd == "usepackage" || cmd == "RequirePackage" {
+            let (_, _, after_o) = cli_read_opt_bracket(tex, i)
+            let p = cli_skip_ws_comments(tex, after_o)
+            let (ok, _, after_n) = cli_read_braced(tex, p)
+            if ok {
+                spans.push(FnameSpan { start: p + 1, end: after_n - 1 })
+                i = after_n
+                continue
+            }
+        } else if cmd == "PassOptionsToPackage" {
+            let (ok1, _, after1) = cli_read_braced(tex, i)
+            if ok1 {
+                let p = cli_skip_ws_comments(tex, after1)
+                let (ok2, _, after2) = cli_read_braced(tex, p)
+                if ok2 {
+                    spans.push(FnameSpan { start: p + 1, end: after2 - 1 })
+                    i = after2
+                    continue
+                }
+            }
+        }
+    }
+    spans
+}
+
+/// Return true if byte offset `pos` falls within any span in `spans`.
+pub fn fname_in_spans(spans: Vec<FnameSpan>, pos: u64) -> bool {
+    for sp in spans {
+        if pos >= sp.start && pos < sp.end { return true }
+    }
+    false
+}
+
+test "fname expands macros with args, jobname, redefinitions, and edef" {
+    let t = fname_table_new("demo")
+    let src = r"\def\foo#1{bar}\def\endfile{.tex}\def\part{ch1}\edef\full{\jobname-\part}\def\part{late}\newcommand{\wrap}[2][pre]{#1-#2}\providecommand{\foo}{ignored}\renewcommand{\endfile}{dontexist}"
+    let envs: Vec<EnvMatch> = []
+    let raw_idx: u64 = 0
+    let skip: u64 = 0
+    fname_advance_macros(src, envs, 0, src.len(), mut raw_idx, mut skip, mut t)
+    let ok_test = fname_expand(t, r"my-\foo{english}.xxx")
+    assert ok_test.ok && ok_test.text == "my-bar.xxx"
+    assert fname_expand(t, r"\endfile").text == "dontexist"
+    assert fname_expand(t, r"\full").text == "demo-ch1"
+    assert fname_expand(t, r"\wrap{mid}").text == "pre-mid"
+    assert fname_expand(t, r"\wrap[alt]{mid}").text == "alt-mid"
+    assert !fname_is_valid_package(r"my\undef")
+}
+
+test "fname skips macro bodies and rejects cycles and traversal" {
+    let t = fname_table_new("job")
+    let src = r"\def\test#1{\input{#1}}\def\cycle{\cycle}\def\bad{../secret}"
+    let envs: Vec<EnvMatch> = []
+    let raw_idx: u64 = 0
+    let skip: u64 = 0
+    fname_advance_macros(src, envs, 0, src.len(), mut raw_idx, mut skip, mut t)
+    let cyc = fname_expand(t, r"\cycle")
+    assert !cyc.ok
+    let bad = fname_expand(t, r"\bad")
+    assert bad.ok && fname_has_traversal(bad.text)
+    assert fname_has_unexpanded_param("#1.tex")
+    assert !fname_has_unexpanded_param("##1.tex")
+    assert !fname_is_valid_package("../evil")
+    assert !fname_is_valid_package(r"\undef")
+    assert fname_is_valid_package("my-pkg")
+}

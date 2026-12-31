@@ -1,0 +1,1488 @@
+namespace bloodtex
+
+// Native expl3 property list (prop) and sequence (seq) collections and
+// diagnostics backed by live TexStore and TexHooks state.
+//
+// Kernel hook collections (from lthooks.dtx) are modeled directly from live
+// TexHooks data without mirroring or stale copies:
+//   - \g__hook_<name>_code_prop : non-once, non-top-level chunks for <name>
+//                                 in insertion order (display text for logs,
+//                                 raw body for access; direct mutation updates
+//                                 hooks.chunks in place)
+//   - \g__hook_all_seq          : kernel built-in hooks modeled in hooks.blood
+//                                 followed by explicitly declared hooks
+//   - \g__hook_used_prop        : unique hook names with non-empty chunks
+//   - \g__hook_name_stack_seq   : pushed default hook labels (top first)
+//
+// User-defined prop and seq variables live in TexStore as arity-0 TEX_MACRO
+// bindings tagged with EXPLC_FLAG_PROP / EXPLC_FLAG_SEQ and length-prefixed
+// payloads so TeX grouping, shadowing, global assignments, and \let aliases
+// share one store.
+
+pub struct TexExplCollectionStep {
+    pub next: u64 = 0,
+    pub text: str = "",
+    pub expand: bool = false,
+    pub log: str = "",
+    pub echo: bool = false,
+    pub recently_read: str = "",
+    pub error: str = "",
+}
+
+// Disjoint from EXPL_FLAG_PROTECTED (1) and EXPL_FLAG_STR (2).
+priv const EXPLC_FLAG_PROP: i64 = 4
+priv const EXPLC_FLAG_SEQ: i64 = 8
+priv const EXPLC_MAX_ALIAS_HOPS: u64 = 32
+
+priv struct ExplcPropPair {
+    key: str,
+    val: str,
+    display: str = "",
+    has_display: bool = false,
+}
+
+priv fn explc_err(msg: str) -> TexExplCollectionStep {
+    TexExplCollectionStep { error: msg.clone() }
+}
+
+priv fn explc_ok(next: u64) -> TexExplCollectionStep {
+    TexExplCollectionStep { next }
+}
+
+priv fn explc_out(next: u64, text: str, expand: bool) -> TexExplCollectionStep {
+    TexExplCollectionStep { next, text: text.clone(), expand }
+}
+
+priv fn explc_step_len(src: str, i: u64) -> u64 {
+    let step = uni_utf8_len(src, i)
+    if step == 0 { 1 } else { step }
+}
+
+priv fn explc_split_cmd(cmd: str) -> (str, str) {
+    let i: u64 = 0
+    while i < cmd.len() {
+        if cmd.byte(i) == ':' {
+            return (cmd[0..i].clone(), cmd[i + 1..cmd.len()].clone())
+        }
+        i += 1
+    }
+    (cmd.clone(), "")
+}
+
+priv fn explc_split_branch(sig: str) -> (str, str) {
+    if sig.ends_with("TF") && sig.len() >= 2 {
+        return (sig[0..sig.len() - 2].clone(), "TF")
+    }
+    if sig.ends_with("T") && sig.len() >= 1 {
+        return (sig[0..sig.len() - 1].clone(), "T")
+    }
+    if sig.ends_with("F") && sig.len() >= 1 {
+        return (sig[0..sig.len() - 1].clone(), "F")
+    }
+    ("", "")
+}
+
+priv fn explc_is_cs_spec(b: u8) -> bool {
+    b == 'N' || b == 'c'
+}
+
+priv fn explc_is_val_spec(b: u8) -> bool {
+    b == 'n' || b == 'V' || b == 'v'
+}
+
+priv fn explc_format_cs_label(name: str) -> str {
+    if name.starts_with("active:") && name.len() > 7 {
+        return name[7..name.len()].clone()
+    }
+    "\\$name"
+}
+
+priv fn explc_resolve_name(store: TexStore, name: str) -> (u64, str) {
+    let cur = name.clone()
+    let hops: u64 = 0
+    while hops < EXPLC_MAX_ALIAS_HOPS {
+        let k = tex_binding(store, cur)
+        if k >= store.rows.len() { return (store.rows.len(), cur) }
+        if store.rows[k].kind != TEX_ALIAS { return (k, cur) }
+        cur = store.rows[k].body.clone()
+        hops += 1
+    }
+    (store.rows.len(), "")
+}
+
+priv fn explc_read_group(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    if !store.special_codes { return cli_read_braced(src, start) }
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || tex_category(store, src.byte(p).to_u64()) != 1 {
+        return (false, "", start)
+    }
+    let i = p + 1
+    let depth: u64 = 1
+    while i < src.len() {
+        let cat = tex_category(store, src.byte(i).to_u64())
+        if cat == 0 {
+            i = tex_command_end(store, src, i)
+            continue
+        }
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 1 { depth += 1 }
+        if cat == 2 {
+            depth -= 1
+            if depth == 0 { return (true, src[p + 1..i].clone(), i + 1) }
+        }
+        i += explc_step_len(src, i)
+    }
+    (false, "", start)
+}
+
+priv fn explc_read_arg(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 { return explc_read_group(store, src, p) }
+    let end = if cat == 0 { tex_command_end(store, src, p) } else { p + explc_step_len(src, p) }
+    (true, src[p..end].clone(), end)
+}
+
+priv fn explc_read_n(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 13 {
+        let end = p + explc_step_len(src, p)
+        let ch = src[p..end]
+        return (true, "active:$ch", end)
+    }
+    if cat != 0 { return (false, "", start) }
+    let end = tex_command_end(store, src, p)
+    (true, src[p + 1..end].clone(), end)
+}
+
+priv fn explc_csname_into(store: TexStore, raw: str, mut out: std.bytes.Bytes, mut skip_space: bool, depth: u64) {
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 14 {
+            while i < raw.len() && raw.byte(i) != 10 && raw.byte(i) != 13 { i += 1 }
+            skip_space = true
+        } else if cat == 9 {
+            i += 1
+        } else if cat == 10 || b == 10 || b == 13 {
+            if !skip_space { out.push_byte(' ') }
+            skip_space = true
+            i += 1
+        } else if cat == 0 {
+            let end = tex_command_end(store, raw, i)
+            let name = raw[i + 1..end].clone()
+            let (idx, _) = explc_resolve_name(store, name)
+            if depth < 16 && idx < store.rows.len() && store.rows[idx].kind == TEX_MACRO
+                    && store.rows[idx].arity == 0 && (store.rows[idx].value & (EXPLC_FLAG_PROP | EXPLC_FLAG_SEQ)) == 0 {
+                explc_csname_into(store, store.rows[idx].body, mut out, mut skip_space, depth + 1)
+            } else {
+                out.push_str(raw[i..end])
+                skip_space = i + 1 < end && tex_category(store, raw.byte(i + 1).to_u64()) == 11
+            }
+            i = end
+        } else {
+            let step = explc_step_len(raw, i)
+            out.push_str(raw[i..i + step])
+            skip_space = false
+            i += step
+        }
+    }
+}
+
+priv fn explc_read_c(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let (ok, raw, next) = explc_read_arg(store, src, start)
+    if !ok { return (false, "", start) }
+    let out = std.bytes.Bytes.new()
+    let skip_space = false
+    explc_csname_into(store, raw, mut out, mut skip_space, 0)
+    (true, out.into_str_lossy(), next)
+}
+
+priv fn explc_read_cs_name(store: TexStore, spec: u8, src: str, start: u64) -> (bool, str, u64) {
+    if spec == 'c' { return explc_read_c(store, src, start) }
+    if spec == 'N' { return explc_read_n(store, src, start) }
+    (false, "", start)
+}
+
+priv fn explc_var_value(store: TexStore, name: str) -> (bool, str) {
+    let (idx, target) = explc_resolve_name(store, name)
+    if target.is_empty() || idx >= store.rows.len() { return (false, "") }
+    let reg = store.rows[idx]
+    if reg.kind == TEX_MACRO && reg.arity == 0 && (reg.value & (EXPLC_FLAG_PROP | EXPLC_FLAG_SEQ)) == 0 {
+        return (true, reg.body.clone())
+    }
+    if reg.kind == TEX_TOKS { return (true, reg.body.clone()) }
+    if reg.kind == TEX_COUNT || reg.kind == TEX_COUNTER
+            || reg.kind == TEX_DIMEN || reg.kind == TEX_GLUE {
+        return (true, tex_show_register(reg))
+    }
+    if reg.kind == TEX_CHAR && reg.value >= 0 {
+        return (true, uni_encode_codepoint(reg.value.to_u64()))
+    }
+    if reg.kind == TEX_BOOL {
+        return (true, if reg.value != 0 { "\\c_true_bool" } else { "\\c_false_bool" })
+    }
+    (false, "")
+}
+
+priv fn explc_read_value(store: TexStore, spec: u8, src: str, start: u64) -> (bool, str, u64) {
+    if spec == 'n' { return explc_read_arg(store, src, start) }
+    if spec == 'V' || spec == 'v' {
+        let cs_spec: u8 = if spec == 'v' { 'c' } else { 'N' }
+        let (ok, name, next) = explc_read_cs_name(store, cs_spec, src, start)
+        if !ok { return (false, "", start) }
+        let (found, val) = explc_var_value(store, name)
+        return (found, val, next)
+    }
+    (false, "", start)
+}
+
+priv fn explc_branch(store: TexStore, src: str, pos: u64, branch: str, yes: bool) -> TexExplCollectionStep {
+    if branch == "TF" {
+        let (ok1, t_body, p1) = explc_read_arg(store, src, pos)
+        let (ok2, f_body, p2) = explc_read_arg(store, src, p1)
+        if !ok1 || !ok2 { return explc_err("Expected two branches for expl3 conditional") }
+        return explc_out(p2, if yes { t_body } else { f_body }, true)
+    }
+    let (ok, body, next) = explc_read_arg(store, src, pos)
+    if !ok { return explc_err("Expected a branch for expl3 conditional") }
+    let take = if branch == "T" { yes } else { !yes }
+    explc_out(next, if take { body } else { "" }, take)
+}
+
+priv fn explc_predicate_result(next: u64, yes: bool) -> TexExplCollectionStep {
+    explc_out(next, if yes { "\\c_true_bool" } else { "\\c_false_bool" }, false)
+}
+
+// Lossless length-prefixed encoding for arbitrary token-list payloads.
+priv fn explc_push_lp(mut out: std.bytes.Bytes, s: str) {
+    out.push_u64(s.len())
+    out.push_byte(':')
+    out.push_str(s)
+}
+
+priv fn explc_read_lp(raw: str, start: u64) -> (bool, str, u64) {
+    if start >= raw.len() { return (false, "", start) }
+    let i = start
+    let n: u64 = 0
+    while i < raw.len() && raw.byte(i) != ':' {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return (false, "", start) }
+        n = n * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if i >= raw.len() || raw.byte(i) != ':' { return (false, "", start) }
+    let payload_start = i + 1
+    if payload_start + n > raw.len() { return (false, "", start) }
+    (true, raw[payload_start..payload_start + n].clone(), payload_start + n)
+}
+
+priv fn explc_encode_seq(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        explc_push_lp(mut out, item)
+    }
+    out.into_str_lossy()
+}
+
+priv fn explc_decode_seq(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let (ok, item, next) = explc_read_lp(raw, pos)
+        if !ok { break }
+        out.push(item)
+        pos = next
+    }
+    out
+}
+
+priv fn explc_encode_prop(pairs: Vec<ExplcPropPair>) -> str {
+    let out = std.bytes.Bytes.new()
+    for pair in pairs {
+        explc_push_lp(mut out, pair.key)
+        explc_push_lp(mut out, pair.val)
+    }
+    out.into_str_lossy()
+}
+
+priv fn explc_decode_prop(raw: str) -> Vec<ExplcPropPair> {
+    let out: Vec<ExplcPropPair> = []
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let (ok_k, key, mid) = explc_read_lp(raw, pos)
+        if !ok_k { break }
+        let (ok_v, val, next) = explc_read_lp(raw, mid)
+        if !ok_v { break }
+        out.push(ExplcPropPair { key, val })
+        pos = next
+    }
+    out
+}
+
+// --- Kernel hook data projections backed directly by live TexHooks state ---
+
+priv fn explc_hook_code_prop_target(name: str) -> str {
+    if name.starts_with("g__hook_") && name.ends_with("_code_prop") && name.len() > 18 {
+        return name[8..name.len() - 10].clone()
+    }
+    ""
+}
+
+priv fn explc_is_derived_hook_prop(name: str) -> bool {
+    name == "g__hook_used_prop"
+}
+
+priv fn explc_is_derived_hook_seq(name: str) -> bool {
+    name == "g__hook_all_seq" || name == "g__hook_name_stack_seq"
+}
+
+priv fn explc_hook_exists(hooks: TexHooks, hook_name: str) -> bool {
+    if hook_name == "??" { return true }
+    if tex_hook_usable(hooks, hook_name) || tex_hook_declared(hooks, hook_name) {
+        return true
+    }
+    for chunk in hooks.chunks {
+        if chunk.name == hook_name { return true }
+    }
+    false
+}
+
+priv fn explc_hook_code_pairs(hooks: TexHooks, hook_name: str) -> Vec<ExplcPropPair> {
+    let pairs: Vec<ExplcPropPair> = []
+    for chunk in hooks.chunks {
+        if chunk.name != hook_name || chunk.once || chunk.label == "top-level" {
+            continue
+        }
+        pairs.push(ExplcPropPair {
+            key: chunk.label.clone(),
+            val: chunk.body.clone(),
+            display: chunk.display.clone(),
+            has_display: true,
+        })
+    }
+    pairs
+}
+
+priv fn explc_hook_used_pairs(hooks: TexHooks) -> Vec<ExplcPropPair> {
+    let pairs: Vec<ExplcPropPair> = []
+    let seen: Vec<str> = []
+    for chunk in hooks.chunks {
+        if chunk.body.is_empty() && (chunk.once || chunk.label == "top-level") { continue }
+        if seen.contains(chunk.name) { continue }
+        seen.push(chunk.name.clone())
+        pairs.push(ExplcPropPair {
+            key: chunk.name.clone(),
+            val: "",
+            display: "",
+            has_display: true,
+        })
+    }
+    pairs
+}
+
+// Built-in kernel hooks modeled by hooks.blood in LaTeX2e declaration order
+// (excluding the generic env/document/{begin,end} hooks), followed by any
+// explicitly declared non-duplicate hooks from live TexHooks state.
+priv fn explc_hook_all_items(hooks: TexHooks) -> Vec<str> {
+    let builtins: Vec<str> = [
+        "para/before", "para/after", "para/begin", "para/end",
+        "target/setname/after",
+        "begindocument", "begindocument/before", "begindocument/end",
+        "include/before", "include/end", "include/after", "include/excluded",
+        "selectfont", "rmfamily", "sffamily", "ttfamily", "normalfont",
+        "expand@font@defaults", "bfseries", "bfseries/defaults", "mdseries", "mdseries/defaults",
+        "label",
+        "enddocument", "enddocument/afterlastpage", "enddocument/afteraux",
+        "enddocument/info", "enddocument/end",
+        "tbl/init", "tbl/row/init", "tbl/row/begin", "tbl/row/end",
+        "tbl/cell/init", "tbl/cell/begin", "tbl/cell/end",
+        "insertmark",
+        "package/before", "class/before", "package/after", "class/after",
+        "file/before", "file/after",
+        "shipout/before", "shipout", "shipout/after",
+        "shipout/foreground", "shipout/background", "shipout/firstpage", "shipout/lastpage",
+        "build/page/before", "build/page/after", "build/page/reset",
+        "build/column/before", "build/column/after",
+    ]
+    let items: Vec<str> = []
+    for name in builtins {
+        items.push(name.clone())
+    }
+    for name in hooks.declared {
+        if items.contains(name) { continue }
+        if !tex_hook_declared(hooks, name) { continue }
+        items.push(name.clone())
+    }
+    items
+}
+
+priv fn explc_hook_name_stack_items(hooks: TexHooks) -> Vec<str> {
+    let items: Vec<str> = []
+    let i = hooks.defaults.len()
+    while i > 0 {
+        i -= 1
+        items.push(hooks.defaults[i].clone())
+    }
+    items
+}
+
+// --- Unified prop / seq read & write helpers ---
+
+priv fn explc_prop_exists(store: TexStore, hooks: TexHooks, name: str) -> bool {
+    if explc_is_derived_hook_prop(name) { return true }
+    let hook_name = explc_hook_code_prop_target(name)
+    if !hook_name.is_empty() { return explc_hook_exists(hooks, hook_name) }
+    let (idx, target) = explc_resolve_name(store, name)
+    if target.is_empty() || idx >= store.rows.len() { return false }
+    let reg = store.rows[idx]
+    reg.kind == TEX_MACRO && reg.arity == 0 && (reg.value & EXPLC_FLAG_PROP) != 0
+}
+
+priv fn explc_seq_exists(store: TexStore, hooks: TexHooks, name: str) -> bool {
+    if explc_is_derived_hook_seq(name) { return true }
+    let (idx, target) = explc_resolve_name(store, name)
+    if target.is_empty() || idx >= store.rows.len() { return false }
+    let reg = store.rows[idx]
+    reg.kind == TEX_MACRO && reg.arity == 0 && (reg.value & EXPLC_FLAG_SEQ) != 0
+}
+
+priv fn explc_prop_load(store: TexStore, hooks: TexHooks, name: str) -> (bool, Vec<ExplcPropPair>, str) {
+    if name == "g__hook_used_prop" {
+        return (true, explc_hook_used_pairs(hooks), "")
+    }
+    let hook_name = explc_hook_code_prop_target(name)
+    if !hook_name.is_empty() {
+        if !explc_hook_exists(hooks, hook_name) {
+            return (false, [], "Property list '\\$name' is not defined")
+        }
+        return (true, explc_hook_code_pairs(hooks, hook_name), "")
+    }
+    let (idx, target) = explc_resolve_name(store, name)
+    if target.is_empty() || idx >= store.rows.len() {
+        return (false, [], "Property list '\\$name' is not defined")
+    }
+    let reg = store.rows[idx]
+    if reg.kind != TEX_MACRO || reg.arity != 0 || (reg.value & EXPLC_FLAG_PROP) == 0 {
+        return (false, [], "Control sequence '\\$name' is not a property list")
+    }
+    (true, explc_decode_prop(reg.body), "")
+}
+
+priv fn explc_seq_load(store: TexStore, hooks: TexHooks, name: str) -> (bool, Vec<str>, str) {
+    if name == "g__hook_all_seq" {
+        return (true, explc_hook_all_items(hooks), "")
+    }
+    if name == "g__hook_name_stack_seq" {
+        return (true, explc_hook_name_stack_items(hooks), "")
+    }
+    let (idx, target) = explc_resolve_name(store, name)
+    if target.is_empty() || idx >= store.rows.len() {
+        return (false, [], "Sequence '\\$name' is not defined")
+    }
+    let reg = store.rows[idx]
+    if reg.kind != TEX_MACRO || reg.arity != 0 || (reg.value & EXPLC_FLAG_SEQ) == 0 {
+        return (false, [], "Control sequence '\\$name' is not a sequence")
+    }
+    (true, explc_decode_seq(reg.body), "")
+}
+
+priv fn explc_hook_clear_code_chunks(mut hooks: TexHooks, hook_name: str) {
+    let n: u64 = 0
+    for i in 0..hooks.chunks.len() {
+        let chunk = hooks.chunks[i]
+        if chunk.name == hook_name && !chunk.once && chunk.label != "top-level" {
+            continue
+        }
+        if n != i {
+            let saved = TexHookChunk {
+                name: chunk.name.clone(),
+                label: chunk.label.clone(),
+                body: chunk.body.clone(),
+                display: chunk.display.clone(),
+                once: chunk.once,
+            }
+            hooks.chunks[n] = move saved
+        }
+        n += 1
+    }
+    hooks.chunks.truncate(n)
+}
+
+priv fn explc_hook_put_chunk(mut hooks: TexHooks, store: TexStore, hook_name: str, key: str, val: str) {
+    let disp = tex_display_tokens(store, val)
+    for i in 0..hooks.chunks.len() {
+        let chunk = hooks.chunks[i]
+        if chunk.name == hook_name && !chunk.once && chunk.label == key {
+            hooks.chunks[i].body = val.clone()
+            hooks.chunks[i].display = disp
+            return
+        }
+    }
+    tex_hook_add(mut hooks, hook_name, key, val, disp, false)
+}
+
+priv fn explc_prop_store(mut store: TexStore, mut hooks: TexHooks, name: str, pairs: Vec<ExplcPropPair>, global: bool) -> str {
+    if explc_is_derived_hook_prop(name) {
+        return "Cannot directly mutate derived kernel hook collection '\\$name'"
+    }
+    let hook_name = explc_hook_code_prop_target(name)
+    if !hook_name.is_empty() {
+        if !explc_hook_exists(hooks, hook_name) {
+            return "Property list '\\$name' is not defined"
+        }
+        explc_hook_clear_code_chunks(mut hooks, hook_name)
+        for pair in pairs {
+            if pair.key == "top-level" { continue }
+            let disp = if pair.has_display { pair.display.clone() } else { tex_display_tokens(store, pair.val) }
+            tex_hook_add(mut hooks, hook_name, pair.key, pair.val, disp, false)
+        }
+        return ""
+    }
+    let body = explc_encode_prop(pairs)
+    tex_assign(mut store, TexBinding {
+        name: name.clone(), kind: TEX_MACRO, value: EXPLC_FLAG_PROP, body,
+    }, global)
+    ""
+}
+
+priv fn explc_seq_store(mut store: TexStore, name: str, items: Vec<str>, global: bool) -> str {
+    if explc_is_derived_hook_seq(name) {
+        return "Cannot directly mutate derived kernel hook collection '\\$name'"
+    }
+    let body = explc_encode_seq(items)
+    tex_assign(mut store, TexBinding {
+        name: name.clone(), kind: TEX_MACRO, value: EXPLC_FLAG_SEQ, body,
+    }, global)
+    ""
+}
+
+priv fn explc_assign_tl(mut store: TexStore, name: str, val: str, global: bool) {
+    tex_assign(mut store, TexBinding {
+        name: name.clone(), kind: TEX_MACRO, body: val.clone(),
+    }, global)
+}
+
+priv fn explc_prop_find(pairs: Vec<ExplcPropPair>, key: str) -> u64 {
+    for i in 0..pairs.len() {
+        if pairs[i].key == key { return i }
+    }
+    pairs.len()
+}
+
+priv fn explc_prop_remove_at(mut pairs: Vec<ExplcPropPair>, idx: u64) {
+    if idx >= pairs.len() { return }
+    let i = idx
+    while i + 1 < pairs.len() {
+        let next = pairs[i + 1]
+        pairs[i] = ExplcPropPair {
+            key: next.key.clone(),
+            val: next.val.clone(),
+            display: next.display.clone(),
+            has_display: next.has_display,
+        }
+        i += 1
+    }
+    pairs.truncate(pairs.len() - 1)
+}
+
+// --- Diagnostic formatters matching LaTeX3 l3prop / l3seq output ---
+
+priv fn explc_format_prop(store: TexStore, name: str, pairs: Vec<ExplcPropPair>) -> str {
+    let label = explc_format_cs_label(name)
+    if pairs.is_empty() {
+        return "The property list $label is empty\n> ."
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("The property list $label contains the pairs (without outer braces):")
+    for i in 0..pairs.len() {
+        let k = tex_display_tokens(store, pairs[i].key)
+        let v = if pairs[i].has_display { pairs[i].display.clone() }
+            else { tex_display_tokens(store, pairs[i].val) }
+        out.push_str("\n>  {$k}  =>  {$v}")
+    }
+    out.push_byte('.')
+    out.into_str_lossy()
+}
+
+priv fn explc_format_seq(store: TexStore, name: str, items: Vec<str>, display_raw: bool) -> str {
+    let label = explc_format_cs_label(name)
+    if items.is_empty() {
+        return "The sequence $label is empty\n> ."
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("The sequence $label contains the items (without outer braces):")
+    for i in 0..items.len() {
+        let item = if display_raw { items[i].clone() } else { tex_display_tokens(store, items[i]) }
+        out.push_str("\n>  {$item}")
+    }
+    out.push_byte('.')
+    out.into_str_lossy()
+}
+
+// --- Property list dispatch ---
+
+priv fn explc_handle_prop(mut store: TexStore, mut hooks: TexHooks, base: str, sig: str, src: str, after: u64) -> TexExplCollectionStep {
+    if (base == "prop_log" || base == "prop_show") && sig.len() == 1 && explc_is_cs_spec(sig.byte(0)) {
+        let is_c = sig.byte(0) == 'c'
+        let echo = base == "prop_show"
+        let (ok, name, next) = explc_read_cs_name(store, sig.byte(0), src, after)
+        if !ok || name.is_empty() { return explc_err("Expected a property list name for $base:$sig") }
+        let (found, pairs, err) = explc_prop_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let log = explc_format_prop(store, name, pairs)
+        let recent = if echo { if is_c { "}" } else { explc_format_cs_label(name) } } else { "" }
+        return TexExplCollectionStep { next, log, echo, recently_read: recent }
+    }
+
+    if base == "prop_new" && sig.len() == 1 && explc_is_cs_spec(sig.byte(0)) {
+        let (ok, name, next) = explc_read_cs_name(store, sig.byte(0), src, after)
+        if !ok || name.is_empty() { return explc_err("Expected a property list name for $base:$sig") }
+        if explc_prop_exists(store, hooks, name) || tex_binding(store, name) < store.rows.len() {
+            return explc_err("Property list '\\$name' already defined")
+        }
+        let empty: Vec<ExplcPropPair> = []
+        let err = explc_prop_store(mut store, mut hooks, name, empty, true)
+        if !err.is_empty() { return explc_err(err) }
+        return explc_ok(next)
+    }
+
+    if (base == "prop_clear" || base == "prop_gclear" || base == "prop_clear_new" || base == "prop_gclear_new")
+            && sig.len() == 1 && explc_is_cs_spec(sig.byte(0)) {
+        let global = base == "prop_gclear" || base == "prop_gclear_new"
+        let create = base == "prop_clear_new" || base == "prop_gclear_new"
+        let (ok, name, next) = explc_read_cs_name(store, sig.byte(0), src, after)
+        if !ok || name.is_empty() { return explc_err("Expected a property list name for $base:$sig") }
+        if explc_is_derived_hook_prop(name) {
+            return explc_err("Cannot directly mutate derived kernel hook collection '\\$name'")
+        }
+        let hook_name = explc_hook_code_prop_target(name)
+        if !hook_name.is_empty() {
+            if !explc_hook_exists(hooks, hook_name) {
+                return explc_err("Property list '\\$name' is not defined")
+            }
+            explc_hook_clear_code_chunks(mut hooks, hook_name)
+            return explc_ok(next)
+        }
+        let exists = explc_prop_exists(store, hooks, name)
+        if !exists && !create {
+            return explc_err("Property list '\\$name' is not defined")
+        }
+        let empty: Vec<ExplcPropPair> = []
+        let err = explc_prop_store(mut store, mut hooks, name, empty, global || !exists)
+        if !err.is_empty() { return explc_err(err) }
+        return explc_ok(next)
+    }
+
+    if (base == "prop_set_eq" || base == "prop_gset_eq")
+            && sig.len() == 2 && explc_is_cs_spec(sig.byte(0)) && explc_is_cs_spec(sig.byte(1)) {
+        let global = base == "prop_gset_eq"
+        let (ok1, dst, p1) = explc_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, src_name, p2) = explc_read_cs_name(store, sig.byte(1), src, p1)
+        if !ok1 || !ok2 || dst.is_empty() || src_name.is_empty() {
+            return explc_err("Expected two property list names for $base:$sig")
+        }
+        let (found, pairs, err) = explc_prop_load(store, hooks, src_name)
+        if !found { return explc_err(err) }
+        let s_err = explc_prop_store(mut store, mut hooks, dst, pairs, global)
+        if !s_err.is_empty() { return explc_err(s_err) }
+        return explc_ok(p2)
+    }
+
+    if (base == "prop_put" || base == "prop_gput" || base == "prop_put_if_new" || base == "prop_gput_if_new")
+            && sig.len() == 3 && explc_is_cs_spec(sig.byte(0))
+            && explc_is_val_spec(sig.byte(1)) && explc_is_val_spec(sig.byte(2)) {
+        let global = base == "prop_gput" || base == "prop_gput_if_new"
+        let only_new = base == "prop_put_if_new" || base == "prop_gput_if_new"
+        let (ok1, name, p1) = explc_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, key, p2) = explc_read_value(store, sig.byte(1), src, p1)
+        let (ok3, val, p3) = explc_read_value(store, sig.byte(2), src, p2)
+        if !ok1 || !ok2 || !ok3 || name.is_empty() {
+            return explc_err("Invalid arguments for $base:$sig")
+        }
+        if explc_is_derived_hook_prop(name) {
+            return explc_err("Cannot directly mutate derived kernel hook collection '\\$name'")
+        }
+        let hook_name = explc_hook_code_prop_target(name)
+        if !hook_name.is_empty() {
+            if !explc_hook_exists(hooks, hook_name) {
+                return explc_err("Property list '\\$name' is not defined")
+            }
+            if only_new {
+                let existing = explc_hook_code_pairs(hooks, hook_name)
+                if explc_prop_find(existing, key) < existing.len() { return explc_ok(p3) }
+            }
+            if key == "top-level" {
+                return explc_err("Cannot store 'top-level' in hook code property list")
+            }
+            explc_hook_put_chunk(mut hooks, store, hook_name, key, val)
+            return explc_ok(p3)
+        }
+        let (found, pairs, err) = explc_prop_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let idx = explc_prop_find(pairs, key)
+        if idx < pairs.len() {
+            if !only_new {
+                pairs[idx].val = val.clone()
+                pairs[idx].has_display = false
+            }
+        } else {
+            pairs.push(ExplcPropPair { key, val })
+        }
+        let s_err = explc_prop_store(mut store, mut hooks, name, pairs, global)
+        if !s_err.is_empty() { return explc_err(s_err) }
+        return explc_ok(p3)
+    }
+
+    if (base == "prop_remove" || base == "prop_gremove")
+            && sig.len() == 2 && explc_is_cs_spec(sig.byte(0)) && explc_is_val_spec(sig.byte(1)) {
+        let global = base == "prop_gremove"
+        let (ok1, name, p1) = explc_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, key, p2) = explc_read_value(store, sig.byte(1), src, p1)
+        if !ok1 || !ok2 || name.is_empty() { return explc_err("Invalid arguments for $base:$sig") }
+        if explc_is_derived_hook_prop(name) {
+            return explc_err("Cannot directly mutate derived kernel hook collection '\\$name'")
+        }
+        let hook_name = explc_hook_code_prop_target(name)
+        if !hook_name.is_empty() {
+            if !explc_hook_exists(hooks, hook_name) {
+                return explc_err("Property list '\\$name' is not defined")
+            }
+            if key != "top-level" {
+                let _ = tex_hook_remove(mut hooks, hook_name, key, false)
+            }
+            return explc_ok(p2)
+        }
+        let (found, pairs, err) = explc_prop_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let idx = explc_prop_find(pairs, key)
+        if idx < pairs.len() {
+            explc_prop_remove_at(mut pairs, idx)
+            let s_err = explc_prop_store(mut store, mut hooks, name, pairs, global)
+            if !s_err.is_empty() { return explc_err(s_err) }
+        }
+        return explc_ok(p2)
+    }
+
+    if base == "prop_get" || base == "prop_pop" || base == "prop_gpop" {
+        let (core_sig, branch) = explc_split_branch(sig)
+        let arg_sig = if branch.is_empty() { sig.clone() } else { core_sig }
+        if arg_sig.len() == 3 && explc_is_cs_spec(arg_sig.byte(0))
+                && explc_is_val_spec(arg_sig.byte(1)) && explc_is_cs_spec(arg_sig.byte(2)) {
+            let pop = base == "prop_pop" || base == "prop_gpop"
+            let global = base == "prop_gpop"
+            let (ok1, name, p1) = explc_read_cs_name(store, arg_sig.byte(0), src, after)
+            let (ok2, key, p2) = explc_read_value(store, arg_sig.byte(1), src, p1)
+            let (ok3, target, p3) = explc_read_cs_name(store, arg_sig.byte(2), src, p2)
+            if !ok1 || !ok2 || !ok3 || name.is_empty() || target.is_empty() {
+                return explc_err("Invalid arguments for $base:$sig")
+            }
+            let (found, pairs, err) = explc_prop_load(store, hooks, name)
+            if !found { return explc_err(err) }
+            if pop && explc_is_derived_hook_prop(name) {
+                return explc_err("Cannot directly mutate derived kernel hook collection '\\$name'")
+            }
+            let idx = explc_prop_find(pairs, key)
+            let hit = idx < pairs.len()
+            if hit {
+                explc_assign_tl(mut store, target, pairs[idx].val, false)
+                if pop {
+                    let hook_name = explc_hook_code_prop_target(name)
+                    if !hook_name.is_empty() {
+                        let _ = tex_hook_remove(mut hooks, hook_name, key, false)
+                    } else {
+                        explc_prop_remove_at(mut pairs, idx)
+                        let s_err = explc_prop_store(mut store, mut hooks, name, pairs, global)
+                        if !s_err.is_empty() { return explc_err(s_err) }
+                    }
+                }
+            }
+            if branch.is_empty() {
+                if !hit { explc_assign_tl(mut store, target, "\\q_no_value", false) }
+                return explc_ok(p3)
+            }
+            return explc_branch(store, src, p3, branch, hit)
+        }
+    }
+
+    if base == "prop_item" && sig.len() == 2 && explc_is_cs_spec(sig.byte(0)) && explc_is_val_spec(sig.byte(1)) {
+        let (ok1, name, p1) = explc_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, key, p2) = explc_read_value(store, sig.byte(1), src, p1)
+        if !ok1 || !ok2 || name.is_empty() { return explc_err("Invalid arguments for $base:$sig") }
+        let (found, pairs, err) = explc_prop_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let idx = explc_prop_find(pairs, key)
+        if idx < pairs.len() { return explc_out(p2, pairs[idx].val.clone(), true) }
+        return explc_ok(p2)
+    }
+
+    if base == "prop_count" && sig.len() == 1 && explc_is_cs_spec(sig.byte(0)) {
+        let (ok, name, next) = explc_read_cs_name(store, sig.byte(0), src, after)
+        if !ok || name.is_empty() { return explc_err("Expected a property list name for $base:$sig") }
+        let (found, pairs, err) = explc_prop_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let out = std.bytes.Bytes.new()
+        out.push_u64(pairs.len())
+        return explc_out(next, out.into_str_lossy(), false)
+    }
+
+    if base == "prop_if_exist" || base == "prop_if_exist_p" {
+        let is_p = base == "prop_if_exist_p"
+        let (core_sig, branch) = if is_p { (sig.clone(), "") } else { explc_split_branch(sig) }
+        if !branch.is_empty() || is_p {
+            if core_sig.len() == 1 && explc_is_cs_spec(core_sig.byte(0)) {
+                let (ok, name, next) = explc_read_cs_name(store, core_sig.byte(0), src, after)
+                if !ok { return explc_err("Expected a property list name for $base:$sig") }
+                let yes = explc_prop_exists(store, hooks, name)
+                if is_p { return explc_predicate_result(next, yes) }
+                return explc_branch(store, src, next, branch, yes)
+            }
+        }
+    }
+
+    if base == "prop_if_empty" || base == "prop_if_empty_p" {
+        let is_p = base == "prop_if_empty_p"
+        let (core_sig, branch) = if is_p { (sig.clone(), "") } else { explc_split_branch(sig) }
+        if !branch.is_empty() || is_p {
+            if core_sig.len() == 1 && explc_is_cs_spec(core_sig.byte(0)) {
+                let (ok, name, next) = explc_read_cs_name(store, core_sig.byte(0), src, after)
+                if !ok || name.is_empty() { return explc_err("Expected a property list name for $base:$sig") }
+                let (found, pairs, err) = explc_prop_load(store, hooks, name)
+                if !found { return explc_err(err) }
+                let yes = pairs.is_empty()
+                if is_p { return explc_predicate_result(next, yes) }
+                return explc_branch(store, src, next, branch, yes)
+            }
+        }
+    }
+
+    if base == "prop_if_in" || base == "prop_if_in_p" {
+        let is_p = base == "prop_if_in_p"
+        let (core_sig, branch) = if is_p { (sig.clone(), "") } else { explc_split_branch(sig) }
+        if !branch.is_empty() || is_p {
+            if core_sig.len() == 2 && explc_is_cs_spec(core_sig.byte(0)) && explc_is_val_spec(core_sig.byte(1)) {
+                let (ok1, name, p1) = explc_read_cs_name(store, core_sig.byte(0), src, after)
+                let (ok2, key, p2) = explc_read_value(store, core_sig.byte(1), src, p1)
+                if !ok1 || !ok2 || name.is_empty() { return explc_err("Invalid arguments for $base:$sig") }
+                let (found, pairs, err) = explc_prop_load(store, hooks, name)
+                if !found { return explc_err(err) }
+                let yes = explc_prop_find(pairs, key) < pairs.len()
+                if is_p { return explc_predicate_result(p2, yes) }
+                return explc_branch(store, src, p2, branch, yes)
+            }
+        }
+    }
+
+    if base == "prop_map_inline" && sig.len() == 2 && explc_is_cs_spec(sig.byte(0)) && sig.byte(1) == 'n' {
+        let (ok1, name, p1) = explc_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, body, p2) = explc_read_arg(store, src, p1)
+        if !ok1 || !ok2 || name.is_empty() { return explc_err("Invalid arguments for $base:$sig") }
+        let (found, pairs, err) = explc_prop_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let out = std.bytes.Bytes.new()
+        for pair in pairs {
+            let args: Vec<str> = [pair.key.clone(), pair.val.clone()]
+            out.push_str(tex_substitute(body, args))
+        }
+        return explc_out(p2, out.into_str_lossy(), true)
+    }
+
+    if base == "prop_map_function" && sig.len() == 2 && explc_is_cs_spec(sig.byte(0)) && sig.byte(1) == 'N' {
+        let (ok1, name, p1) = explc_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, func, p2) = explc_read_n(store, src, p1)
+        if !ok1 || !ok2 || name.is_empty() || func.is_empty() {
+            return explc_err("Invalid arguments for $base:$sig")
+        }
+        let (found, pairs, err) = explc_prop_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let out = std.bytes.Bytes.new()
+        for pair in pairs {
+            out.push_byte('\\')
+            out.push_str(func)
+            out.push_byte('{')
+            out.push_str(pair.key)
+            out.push_str("}{")
+            out.push_str(pair.val)
+            out.push_byte('}')
+        }
+        return explc_out(p2, out.into_str_lossy(), true)
+    }
+
+    TexExplCollectionStep {}
+}
+
+// --- Sequence dispatch ---
+
+priv fn explc_handle_seq(mut store: TexStore, hooks: TexHooks, base: str, sig: str, src: str, after: u64) -> TexExplCollectionStep {
+    if (base == "seq_log" || base == "seq_show") && sig.len() == 1 && explc_is_cs_spec(sig.byte(0)) {
+        let is_c = sig.byte(0) == 'c'
+        let echo = base == "seq_show"
+        let (ok, name, next) = explc_read_cs_name(store, sig.byte(0), src, after)
+        if !ok || name.is_empty() { return explc_err("Expected a sequence name for $base:$sig") }
+        let (found, items, err) = explc_seq_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let display_raw = explc_is_derived_hook_seq(name)
+        let log = explc_format_seq(store, name, items, display_raw)
+        let recent = if echo { if is_c { "}" } else { explc_format_cs_label(name) } } else { "" }
+        return TexExplCollectionStep { next, log, echo, recently_read: recent }
+    }
+
+    if base == "seq_new" && sig.len() == 1 && explc_is_cs_spec(sig.byte(0)) {
+        let (ok, name, next) = explc_read_cs_name(store, sig.byte(0), src, after)
+        if !ok || name.is_empty() { return explc_err("Expected a sequence name for $base:$sig") }
+        if explc_seq_exists(store, hooks, name) || tex_binding(store, name) < store.rows.len() {
+            return explc_err("Sequence '\\$name' already defined")
+        }
+        let empty: Vec<str> = []
+        let err = explc_seq_store(mut store, name, empty, true)
+        if !err.is_empty() { return explc_err(err) }
+        return explc_ok(next)
+    }
+
+    if (base == "seq_clear" || base == "seq_gclear" || base == "seq_clear_new" || base == "seq_gclear_new")
+            && sig.len() == 1 && explc_is_cs_spec(sig.byte(0)) {
+        let global = base == "seq_gclear" || base == "seq_gclear_new"
+        let create = base == "seq_clear_new" || base == "seq_gclear_new"
+        let (ok, name, next) = explc_read_cs_name(store, sig.byte(0), src, after)
+        if !ok || name.is_empty() { return explc_err("Expected a sequence name for $base:$sig") }
+        let exists = explc_seq_exists(store, hooks, name)
+        if !exists && !create {
+            return explc_err("Sequence '\\$name' is not defined")
+        }
+        let empty: Vec<str> = []
+        let err = explc_seq_store(mut store, name, empty, global || !exists)
+        if !err.is_empty() { return explc_err(err) }
+        return explc_ok(next)
+    }
+
+    if (base == "seq_set_eq" || base == "seq_gset_eq")
+            && sig.len() == 2 && explc_is_cs_spec(sig.byte(0)) && explc_is_cs_spec(sig.byte(1)) {
+        let global = base == "seq_gset_eq"
+        let (ok1, dst, p1) = explc_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, src_name, p2) = explc_read_cs_name(store, sig.byte(1), src, p1)
+        if !ok1 || !ok2 || dst.is_empty() || src_name.is_empty() {
+            return explc_err("Expected two sequence names for $base:$sig")
+        }
+        let (found, items, err) = explc_seq_load(store, hooks, src_name)
+        if !found { return explc_err(err) }
+        let s_err = explc_seq_store(mut store, dst, items, global)
+        if !s_err.is_empty() { return explc_err(s_err) }
+        return explc_ok(p2)
+    }
+
+    if (base == "seq_put_left" || base == "seq_gput_left"
+            || base == "seq_put_right" || base == "seq_gput_right"
+            || base == "seq_push" || base == "seq_gpush")
+            && sig.len() == 2 && explc_is_cs_spec(sig.byte(0)) && explc_is_val_spec(sig.byte(1)) {
+        let global = base == "seq_gput_left" || base == "seq_gput_right" || base == "seq_gpush"
+        let left = base == "seq_put_left" || base == "seq_gput_left" || base == "seq_push" || base == "seq_gpush"
+        let (ok1, name, p1) = explc_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, item, p2) = explc_read_value(store, sig.byte(1), src, p1)
+        if !ok1 || !ok2 || name.is_empty() { return explc_err("Invalid arguments for $base:$sig") }
+        let (found, items, err) = explc_seq_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let updated: Vec<str> = []
+        if left {
+            updated.push(item)
+            for existing in items { updated.push(existing.clone()) }
+        } else {
+            for existing in items { updated.push(existing.clone()) }
+            updated.push(item)
+        }
+        let s_err = explc_seq_store(mut store, name, updated, global)
+        if !s_err.is_empty() { return explc_err(s_err) }
+        return explc_ok(p2)
+    }
+
+    if base == "seq_get" || base == "seq_get_left" || base == "seq_get_right"
+            || base == "seq_pop" || base == "seq_gpop"
+            || base == "seq_pop_left" || base == "seq_gpop_left"
+            || base == "seq_pop_right" || base == "seq_gpop_right" {
+        let (core_sig, branch) = explc_split_branch(sig)
+        let arg_sig = if branch.is_empty() { sig.clone() } else { core_sig }
+        if arg_sig.len() == 2 && explc_is_cs_spec(arg_sig.byte(0)) && explc_is_cs_spec(arg_sig.byte(1)) {
+            let pop = base == "seq_pop" || base == "seq_gpop"
+                || base == "seq_pop_left" || base == "seq_gpop_left"
+                || base == "seq_pop_right" || base == "seq_gpop_right"
+            let global = base == "seq_gpop" || base == "seq_gpop_left" || base == "seq_gpop_right"
+            let from_right = base == "seq_get_right" || base == "seq_pop_right" || base == "seq_gpop_right"
+            let (ok1, name, p1) = explc_read_cs_name(store, arg_sig.byte(0), src, after)
+            let (ok2, target, p2) = explc_read_cs_name(store, arg_sig.byte(1), src, p1)
+            if !ok1 || !ok2 || name.is_empty() || target.is_empty() {
+                return explc_err("Invalid arguments for $base:$sig")
+            }
+            let (found, items, err) = explc_seq_load(store, hooks, name)
+            if !found { return explc_err(err) }
+            if pop && explc_is_derived_hook_seq(name) {
+                return explc_err("Cannot directly mutate derived kernel hook collection '\\$name'")
+            }
+            let hit = !items.is_empty()
+            if hit {
+                let idx = if from_right { items.len() - 1 } else { 0 }
+                explc_assign_tl(mut store, target, items[idx], false)
+                if pop {
+                    let rest: Vec<str> = []
+                    for i in 0..items.len() {
+                        if i != idx { rest.push(items[i].clone()) }
+                    }
+                    let s_err = explc_seq_store(mut store, name, rest, global)
+                    if !s_err.is_empty() { return explc_err(s_err) }
+                }
+            }
+            if branch.is_empty() {
+                if !hit { explc_assign_tl(mut store, target, "\\q_no_value", false) }
+                return explc_ok(p2)
+            }
+            return explc_branch(store, src, p2, branch, hit)
+        }
+    }
+
+    if (base == "seq_remove_all" || base == "seq_gremove_all")
+            && sig.len() == 2 && explc_is_cs_spec(sig.byte(0)) && explc_is_val_spec(sig.byte(1)) {
+        let global = base == "seq_gremove_all"
+        let (ok1, name, p1) = explc_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, needle, p2) = explc_read_value(store, sig.byte(1), src, p1)
+        if !ok1 || !ok2 || name.is_empty() { return explc_err("Invalid arguments for $base:$sig") }
+        let (found, items, err) = explc_seq_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let kept: Vec<str> = []
+        for item in items {
+            if item != needle { kept.push(item.clone()) }
+        }
+        let s_err = explc_seq_store(mut store, name, kept, global)
+        if !s_err.is_empty() { return explc_err(s_err) }
+        return explc_ok(p2)
+    }
+
+    if (base == "seq_remove_duplicates" || base == "seq_gremove_duplicates")
+            && sig.len() == 1 && explc_is_cs_spec(sig.byte(0)) {
+        let global = base == "seq_gremove_duplicates"
+        let (ok, name, next) = explc_read_cs_name(store, sig.byte(0), src, after)
+        if !ok || name.is_empty() { return explc_err("Expected a sequence name for $base:$sig") }
+        let (found, items, err) = explc_seq_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let uniq: Vec<str> = []
+        for item in items {
+            if !uniq.contains(item) { uniq.push(item.clone()) }
+        }
+        let s_err = explc_seq_store(mut store, name, uniq, global)
+        if !s_err.is_empty() { return explc_err(s_err) }
+        return explc_ok(next)
+    }
+
+    if (base == "seq_reverse" || base == "seq_greverse")
+            && sig.len() == 1 && explc_is_cs_spec(sig.byte(0)) {
+        let global = base == "seq_greverse"
+        let (ok, name, next) = explc_read_cs_name(store, sig.byte(0), src, after)
+        if !ok || name.is_empty() { return explc_err("Expected a sequence name for $base:$sig") }
+        let (found, items, err) = explc_seq_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let rev: Vec<str> = []
+        let i = items.len()
+        while i > 0 {
+            i -= 1
+            rev.push(items[i].clone())
+        }
+        let s_err = explc_seq_store(mut store, name, rev, global)
+        if !s_err.is_empty() { return explc_err(s_err) }
+        return explc_ok(next)
+    }
+
+    if (base == "seq_concat" || base == "seq_gconcat")
+            && sig.len() == 3 && explc_is_cs_spec(sig.byte(0))
+            && explc_is_cs_spec(sig.byte(1)) && explc_is_cs_spec(sig.byte(2)) {
+        let global = base == "seq_gconcat"
+        let (ok1, dst, p1) = explc_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, left_name, p2) = explc_read_cs_name(store, sig.byte(1), src, p1)
+        let (ok3, right_name, p3) = explc_read_cs_name(store, sig.byte(2), src, p2)
+        if !ok1 || !ok2 || !ok3 || dst.is_empty() || left_name.is_empty() || right_name.is_empty() {
+            return explc_err("Expected three sequence names for $base:$sig")
+        }
+        let (f1, left_items, e1) = explc_seq_load(store, hooks, left_name)
+        if !f1 { return explc_err(e1) }
+        let (f2, right_items, e2) = explc_seq_load(store, hooks, right_name)
+        if !f2 { return explc_err(e2) }
+        let out: Vec<str> = []
+        for x in left_items { out.push(x.clone()) }
+        for x in right_items { out.push(x.clone()) }
+        let s_err = explc_seq_store(mut store, dst, out, global)
+        if !s_err.is_empty() { return explc_err(s_err) }
+        return explc_ok(p3)
+    }
+
+    if base == "seq_item" && sig.len() == 2 && explc_is_cs_spec(sig.byte(0)) && explc_is_val_spec(sig.byte(1)) {
+        let (ok1, name, p1) = explc_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, raw_idx, p2) = explc_read_value(store, sig.byte(1), src, p1)
+        if !ok1 || !ok2 || name.is_empty() { return explc_err("Invalid arguments for $base:$sig") }
+        let (found, items, err) = explc_seq_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let num = tex_read_number(store, raw_idx, 0, false, 0)
+        if num.error != 0 { return explc_err("Missing number, treated as zero") }
+        let n = items.len().to_i64()
+        let idx = if num.value > 0 { num.value - 1 }
+            else if num.value < 0 { n + num.value }
+            else { -1 }
+        if idx < 0 || idx >= n { return explc_ok(p2) }
+        return explc_out(p2, items[idx.to_u64()].clone(), true)
+    }
+
+    if base == "seq_count" && sig.len() == 1 && explc_is_cs_spec(sig.byte(0)) {
+        let (ok, name, next) = explc_read_cs_name(store, sig.byte(0), src, after)
+        if !ok || name.is_empty() { return explc_err("Expected a sequence name for $base:$sig") }
+        let (found, items, err) = explc_seq_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let out = std.bytes.Bytes.new()
+        out.push_u64(items.len())
+        return explc_out(next, out.into_str_lossy(), false)
+    }
+
+    if base == "seq_use" && sig.len() == 2 && explc_is_cs_spec(sig.byte(0)) && sig.byte(1) == 'n' {
+        let (ok1, name, p1) = explc_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, sep, p2) = explc_read_arg(store, src, p1)
+        if !ok1 || !ok2 || name.is_empty() { return explc_err("Invalid arguments for $base:$sig") }
+        let (found, items, err) = explc_seq_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let out = std.bytes.Bytes.new()
+        for i in 0..items.len() {
+            if i > 0 { out.push_str(sep) }
+            out.push_str(items[i])
+        }
+        return explc_out(p2, out.into_str_lossy(), true)
+    }
+
+    if base == "seq_use" && sig.len() == 4 && explc_is_cs_spec(sig.byte(0))
+            && sig.byte(1) == 'n' && sig.byte(2) == 'n' && sig.byte(3) == 'n' {
+        let (ok1, name, p1) = explc_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, two, p2) = explc_read_arg(store, src, p1)
+        let (ok3, more, p3) = explc_read_arg(store, src, p2)
+        let (ok4, last, p4) = explc_read_arg(store, src, p3)
+        if !ok1 || !ok2 || !ok3 || !ok4 || name.is_empty() {
+            return explc_err("Invalid arguments for $base:$sig")
+        }
+        let (found, items, err) = explc_seq_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let n = items.len()
+        if n == 0 { return explc_ok(p4) }
+        if n == 1 { return explc_out(p4, items[0].clone(), true) }
+        if n == 2 { return explc_out(p4, "${items[0]}$two${items[1]}", true) }
+        let out = std.bytes.Bytes.new()
+        for i in 0..n {
+            if i > 0 {
+                if i + 1 == n { out.push_str(last) } else { out.push_str(more) }
+            }
+            out.push_str(items[i])
+        }
+        return explc_out(p4, out.into_str_lossy(), true)
+    }
+
+    if base == "seq_if_exist" || base == "seq_if_exist_p" {
+        let is_p = base == "seq_if_exist_p"
+        let (core_sig, branch) = if is_p { (sig.clone(), "") } else { explc_split_branch(sig) }
+        if !branch.is_empty() || is_p {
+            if core_sig.len() == 1 && explc_is_cs_spec(core_sig.byte(0)) {
+                let (ok, name, next) = explc_read_cs_name(store, core_sig.byte(0), src, after)
+                if !ok { return explc_err("Expected a sequence name for $base:$sig") }
+                let yes = explc_seq_exists(store, hooks, name)
+                if is_p { return explc_predicate_result(next, yes) }
+                return explc_branch(store, src, next, branch, yes)
+            }
+        }
+    }
+
+    if base == "seq_if_empty" || base == "seq_if_empty_p" {
+        let is_p = base == "seq_if_empty_p"
+        let (core_sig, branch) = if is_p { (sig.clone(), "") } else { explc_split_branch(sig) }
+        if !branch.is_empty() || is_p {
+            if core_sig.len() == 1 && explc_is_cs_spec(core_sig.byte(0)) {
+                let (ok, name, next) = explc_read_cs_name(store, core_sig.byte(0), src, after)
+                if !ok || name.is_empty() { return explc_err("Expected a sequence name for $base:$sig") }
+                let (found, items, err) = explc_seq_load(store, hooks, name)
+                if !found { return explc_err(err) }
+                let yes = items.is_empty()
+                if is_p { return explc_predicate_result(next, yes) }
+                return explc_branch(store, src, next, branch, yes)
+            }
+        }
+    }
+
+    if base == "seq_if_in" || base == "seq_if_in_p" {
+        let is_p = base == "seq_if_in_p"
+        let (core_sig, branch) = if is_p { (sig.clone(), "") } else { explc_split_branch(sig) }
+        if !branch.is_empty() || is_p {
+            if core_sig.len() == 2 && explc_is_cs_spec(core_sig.byte(0)) && explc_is_val_spec(core_sig.byte(1)) {
+                let (ok1, name, p1) = explc_read_cs_name(store, core_sig.byte(0), src, after)
+                let (ok2, needle, p2) = explc_read_value(store, core_sig.byte(1), src, p1)
+                if !ok1 || !ok2 || name.is_empty() { return explc_err("Invalid arguments for $base:$sig") }
+                let (found, items, err) = explc_seq_load(store, hooks, name)
+                if !found { return explc_err(err) }
+                let yes = items.contains(needle)
+                if is_p { return explc_predicate_result(p2, yes) }
+                return explc_branch(store, src, p2, branch, yes)
+            }
+        }
+    }
+
+    if base == "seq_map_inline" && sig.len() == 2 && explc_is_cs_spec(sig.byte(0)) && sig.byte(1) == 'n' {
+        let (ok1, name, p1) = explc_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, body, p2) = explc_read_arg(store, src, p1)
+        if !ok1 || !ok2 || name.is_empty() { return explc_err("Invalid arguments for $base:$sig") }
+        let (found, items, err) = explc_seq_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let out = std.bytes.Bytes.new()
+        for item in items {
+            let args: Vec<str> = [item.clone()]
+            out.push_str(tex_substitute(body, args))
+        }
+        return explc_out(p2, out.into_str_lossy(), true)
+    }
+
+    if base == "seq_map_function" && sig.len() == 2 && explc_is_cs_spec(sig.byte(0)) && sig.byte(1) == 'N' {
+        let (ok1, name, p1) = explc_read_cs_name(store, sig.byte(0), src, after)
+        let (ok2, func, p2) = explc_read_n(store, src, p1)
+        if !ok1 || !ok2 || name.is_empty() || func.is_empty() {
+            return explc_err("Invalid arguments for $base:$sig")
+        }
+        let (found, items, err) = explc_seq_load(store, hooks, name)
+        if !found { return explc_err(err) }
+        let out = std.bytes.Bytes.new()
+        for item in items {
+            out.push_byte('\\')
+            out.push_str(func)
+            out.push_byte('{')
+            out.push_str(item)
+            out.push_byte('}')
+        }
+        return explc_out(p2, out.into_str_lossy(), true)
+    }
+
+    TexExplCollectionStep {}
+}
+
+// Single public dispatch routine for expl3 property list and sequence
+// commands. Returns next == 0 and error == "" when `cmd` is not handled.
+pub fn tex_expl_collections(
+    mut store: TexStore,
+    mut hooks: TexHooks,
+    cmd: str,
+    src: str,
+    after: u64,
+) -> TexExplCollectionStep {
+    if !cmd.starts_with("prop_") && !cmd.starts_with("seq_") {
+        return TexExplCollectionStep {}
+    }
+    let (base, sig) = explc_split_cmd(cmd)
+    if sig.is_empty() { return TexExplCollectionStep {} }
+    if cmd.starts_with("prop_") {
+        return explc_handle_prop(mut store, mut hooks, base, sig, src, after)
+    }
+    explc_handle_seq(mut store, hooks, base, sig, src, after)
+}
+
+// --- Native unit tests ---
+
+priv fn explc_test_enable_syntax(mut store: TexStore) {
+    let chars: Vec<u64> = [9, 10, 13, 32, 34, 58, 94, 95, 124, 126]
+    let cats: Vec<i64> = [9, 9, 9, 9, 12, 11, 7, 11, 12, 10]
+    for i in 0..chars.len() {
+        let cp = chars[i]
+        tex_assign(mut store, TexBinding { name: "cat:$cp", kind: TEX_CATCODE, value: cats[i] }, true)
+    }
+    store.special_codes = true
+}
+
+priv fn explc_test_run(mut store: TexStore, mut hooks: TexHooks, cmd: str, rest: str) -> TexExplCollectionStep {
+    let src = "\\$cmd$rest"
+    tex_expl_collections(mut store, mut hooks, cmd, src, 1 + cmd.len())
+}
+
+test "hook code props and kernel sequences reflect live TexHooks state" {
+    let store = TexStore {}
+    let hooks = TexHooks {}
+    explc_test_enable_syntax(mut store)
+
+    tex_hook_add(mut hooks, "enddocument", "top-level", "\\typeout{top}", "\\typeout {top}", false)
+    tex_hook_add(mut hooks, "enddocument", "label1", "\\typeout{foo}", "\\typeout {foo}", false)
+    tex_hook_add(mut hooks, "enddocument", "label2", "\\typeout{bar}", "\\typeout {bar}", false)
+    tex_hook_add(mut hooks, "enddocument", "", "\\typeout{once}", "\\typeout {once}", true)
+    tex_hook_add(mut hooks, "sffamily", "legacy", "Std sffamily code", "Std sffamily code", false)
+    tex_hook_add(mut hooks, "sffamily", "foo", "foo code", "foo code", false)
+
+    let p_log = explc_test_run(mut store, mut hooks, "prop_log:N", " \\g__hook_enddocument_code_prop")
+    assert p_log.error.is_empty() && !p_log.echo && p_log.recently_read.is_empty()
+    assert p_log.log == "The property list \\g__hook_enddocument_code_prop contains the pairs (without outer braces):\n>  {label1}  =>  {\\typeout {foo}}\n>  {label2}  =>  {\\typeout {bar}}."
+
+    let p_show = explc_test_run(mut store, mut hooks, "prop_show:c", "{g__hook_sffamily_code_prop}")
+    assert p_show.error.is_empty() && p_show.echo && p_show.recently_read == "}"
+    assert p_show.log == "The property list \\g__hook_sffamily_code_prop contains the pairs (without outer braces):\n>  {legacy}  =>  {Std sffamily code}\n>  {foo}  =>  {foo code}."
+
+    let p_show_n = explc_test_run(mut store, mut hooks, "prop_show:N", " \\g__hook_sffamily_code_prop")
+    assert p_show_n.error.is_empty() && p_show_n.echo && p_show_n.recently_read == "\\g__hook_sffamily_code_prop"
+
+    let p_empty = explc_test_run(mut store, mut hooks, "prop_log:N", " \\g__hook_rmfamily_code_prop")
+    assert p_empty.error.is_empty() && !p_empty.echo
+    assert p_empty.log == "The property list \\g__hook_rmfamily_code_prop is empty\n> ."
+
+    let p_missing = explc_test_run(mut store, mut hooks, "prop_log:N", " \\g__hook_doesnotexist_code_prop")
+    assert !p_missing.error.is_empty()
+
+    tex_hook_declare(mut hooks, "customhook", false)
+    tex_hook_add(mut hooks, "env/note/begin", "pkg", "x", "x", false)
+    let s_all = explc_test_run(mut store, mut hooks, "seq_log:N", " \\g__hook_all_seq")
+    assert s_all.error.is_empty() && !s_all.echo
+    assert s_all.log.starts_with("The sequence \\g__hook_all_seq contains the items (without outer braces):\n>  {para/before}")
+    assert s_all.log.contains("\n>  {enddocument}")
+    assert s_all.log.contains("\n>  {build/column/after}")
+    assert s_all.log.ends_with("\n>  {customhook}.")
+    assert !s_all.log.contains("env/note/begin")
+    assert !s_all.log.contains("env/document/begin")
+
+    let all_items = explc_hook_all_items(hooks)
+    for name in all_items {
+        if name != "customhook" {
+            assert tex_hook_usable(TexHooks {}, name)
+        }
+    }
+
+    let p_used = explc_test_run(mut store, mut hooks, "prop_log:N", " \\g__hook_used_prop")
+    assert p_used.error.is_empty()
+    assert p_used.log.contains(">  {enddocument}  =>  {}")
+    assert p_used.log.contains(">  {sffamily}  =>  {}")
+    assert p_used.log.contains(">  {env/note/begin}  =>  {}")
+
+    hooks.defaults.push("top-level")
+    hooks.defaults.push("pkgA")
+    let s_stack = explc_test_run(mut store, mut hooks, "seq_log:N", " \\g__hook_name_stack_seq")
+    assert s_stack.error.is_empty()
+    assert s_stack.log == "The sequence \\g__hook_name_stack_seq contains the items (without outer braces):\n>  {pkgA}\n>  {top-level}."
+}
+
+test "hook code prop mutations update live TexHooks and protect derived views" {
+    let store = TexStore {}
+    let hooks = TexHooks {}
+    explc_test_enable_syntax(mut store)
+
+    tex_hook_declare(mut hooks, "demo", false)
+    tex_hook_add(mut hooks, "demo", "top-level", "TOP", "TOP", false)
+    tex_hook_add(mut hooks, "demo", "a", "A1", "A1", false)
+    tex_hook_add(mut hooks, "demo", "b", "B1", "B1", false)
+
+    assert explc_test_run(mut store, mut hooks, "prop_gput:cnn", "{g__hook_demo_code_prop}{a}{\\relax X}").error.is_empty()
+    assert hooks.chunks.len() == 3
+    assert hooks.chunks[1].label == "a" && hooks.chunks[1].body == "\\relax X"
+    assert hooks.chunks[1].display == "\\relax X"
+
+    assert explc_test_run(mut store, mut hooks, "prop_gput_if_new:cnn", "{g__hook_demo_code_prop}{a}{NOPE}").error.is_empty()
+    assert hooks.chunks[1].body == "\\relax X"
+
+    let popped = explc_test_run(mut store, mut hooks, "prop_gpop:cnNTF", "{g__hook_demo_code_prop}{b}\\l_out_tl{YES}{NO}")
+    assert popped.error.is_empty() && popped.text == "YES" && popped.expand
+    assert store.rows[tex_resolve(store, "l_out_tl")].body == "B1"
+    assert explc_test_run(mut store, mut hooks, "prop_count:c", "{g__hook_demo_code_prop}").text == "1"
+
+    assert explc_test_run(mut store, mut hooks, "prop_gclear:c", "{g__hook_demo_code_prop}").error.is_empty()
+    assert hooks.chunks.len() == 1 && hooks.chunks[0].label == "top-level"
+
+    assert !explc_test_run(mut store, mut hooks, "seq_gput_right:Nn", "\\g__hook_all_seq{bad}").error.is_empty()
+    assert !explc_test_run(mut store, mut hooks, "prop_gclear:N", "\\g__hook_used_prop").error.is_empty()
+}
+
+test "user property lists respect TeX scoping, lossless encoding, access, and mapping" {
+    let store = TexStore {}
+    let hooks = TexHooks {}
+    explc_test_enable_syntax(mut store)
+
+    assert explc_test_run(mut store, mut hooks, "prop_new:N", "\\l_my_prop").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "prop_if_empty:NTF", "\\l_my_prop{EMPTY}{FULL}").text == "EMPTY"
+    assert explc_test_run(mut store, mut hooks, "prop_if_exist_p:N", "\\l_my_prop").text == "\\c_true_bool"
+    assert explc_test_run(mut store, mut hooks, "prop_if_exist_p:N", "\\l_no_prop").text == "\\c_false_bool"
+
+    assert explc_test_run(mut store, mut hooks, "prop_put:Nnn", "\\l_my_prop{k:1}{a{b}\\typeout{x}}").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "prop_put:Nnn", "\\l_my_prop{empty}{}").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "prop_count:N", "\\l_my_prop").text == "2"
+    assert explc_test_run(mut store, mut hooks, "prop_item:Nn", "\\l_my_prop{k:1}").text == "a{b}\\typeout{x}"
+
+    tex_group_open(mut store)
+    assert explc_test_run(mut store, mut hooks, "prop_put:Nnn", "\\l_my_prop{local}{L}").error.is_empty()
+    tex_group_close(mut store)
+    assert explc_test_run(mut store, mut hooks, "prop_if_in:NnTF", "\\l_my_prop{local}{Y}{N}").text == "N"
+
+    // A global write assigns the complete current list, including local entries.
+    tex_group_open(mut store)
+    assert explc_test_run(mut store, mut hooks, "prop_put:Nnn", "\\l_my_prop{local}{L}").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "prop_gput:Nnn", "\\l_my_prop{glob}{G}").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "prop_count:N", "\\l_my_prop").text == "4"
+    tex_group_close(mut store)
+
+    assert explc_test_run(mut store, mut hooks, "prop_if_in:NnTF", "\\l_my_prop{local}{Y}{N}").text == "Y"
+    assert explc_test_run(mut store, mut hooks, "prop_if_in:NnTF", "\\l_my_prop{glob}{Y}{N}").text == "Y"
+    assert explc_test_run(mut store, mut hooks, "prop_remove:Nn", "\\l_my_prop{local}").error.is_empty()
+
+    let mapped = explc_test_run(mut store, mut hooks, "prop_map_inline:Nn", "\\l_my_prop{[#1=#2]}")
+    assert mapped.error.is_empty() && mapped.expand
+    assert mapped.text == "[k:1=a{b}\\typeout{x}][empty=][glob=G]"
+
+    let fmapped = explc_test_run(mut store, mut hooks, "prop_map_function:NN", "\\l_my_prop\\myfn")
+    assert fmapped.error.is_empty() && fmapped.expand
+    assert fmapped.text == "\\myfn{k:1}{a{b}\\typeout{x}}\\myfn{empty}{}\\myfn{glob}{G}"
+
+    let g = explc_test_run(mut store, mut hooks, "prop_get:NnNTF", "\\l_my_prop{glob}\\l_val_tl{OK}{MISS}")
+    assert g.text == "OK" && store.rows[tex_resolve(store, "l_val_tl")].body == "G"
+
+    assert explc_test_run(mut store, mut hooks, "prop_set_eq:NN", "\\l_copy_prop\\l_my_prop").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "prop_remove:Nn", "\\l_copy_prop{empty}").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "prop_count:N", "\\l_copy_prop").text == "2"
+    assert explc_test_run(mut store, mut hooks, "prop_count:N", "\\l_my_prop").text == "3"
+
+    let empty_log = explc_test_run(mut store, mut hooks, "prop_clear:N", "\\l_copy_prop")
+    assert empty_log.error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "prop_log:N", "\\l_copy_prop").log == "The property list \\l_copy_prop is empty\n> ."
+}
+
+test "user sequences support stack, queue, indexing, joining, transforms, and scoping" {
+    let store = TexStore {}
+    let hooks = TexHooks {}
+    explc_test_enable_syntax(mut store)
+
+    assert explc_test_run(mut store, mut hooks, "seq_new:N", "\\l_a_seq").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "seq_put_right:Nn", "\\l_a_seq{b}").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "seq_put_left:Nn", "\\l_a_seq{a}").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "seq_put_right:Nn", "\\l_a_seq{c}").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "seq_put_right:Nn", "\\l_a_seq{b}").error.is_empty()
+
+    assert explc_test_run(mut store, mut hooks, "seq_item:Nn", "\\l_a_seq{1}").text == "a"
+    assert explc_test_run(mut store, mut hooks, "seq_item:Nn", "\\l_a_seq{-1}").text == "b"
+    assert explc_test_run(mut store, mut hooks, "seq_item:Nn", "\\l_a_seq{0}").text == ""
+    assert explc_test_run(mut store, mut hooks, "seq_item:Nn", "\\l_a_seq{9}").text == ""
+    assert explc_test_run(mut store, mut hooks, "seq_use:Nn", "\\l_a_seq{,}").text == "a,b,c,b"
+
+    assert explc_test_run(mut store, mut hooks, "seq_remove_duplicates:N", "\\l_a_seq").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "seq_use:Nnnn", "\\l_a_seq{ and }{, }{, and }").text == "a, b, and c"
+
+    assert explc_test_run(mut store, mut hooks, "seq_reverse:N", "\\l_a_seq").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "seq_use:Nn", "\\l_a_seq{-}").text == "c-b-a"
+
+    let p = explc_test_run(mut store, mut hooks, "seq_pop_right:NNTF", "\\l_a_seq\\l_item_tl{Y}{N}")
+    assert p.text == "Y" && store.rows[tex_resolve(store, "l_item_tl")].body == "a"
+    assert explc_test_run(mut store, mut hooks, "seq_count:N", "\\l_a_seq").text == "2"
+
+    assert explc_test_run(mut store, mut hooks, "seq_new:c", "{l_b_seq}").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "seq_push:cn", "{l_b_seq}{z}").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "seq_concat:NNN", "\\l_c_seq\\l_a_seq\\l_b_seq").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "seq_use:Nn", "\\l_c_seq{|}").text == "c|b|z"
+
+    let mapped = explc_test_run(mut store, mut hooks, "seq_map_inline:Nn", "\\l_c_seq{(#1)}")
+    assert mapped.text == "(c)(b)(z)" && mapped.expand
+
+    assert explc_test_run(mut store, mut hooks, "seq_remove_all:Nn", "\\l_c_seq{b}").error.is_empty()
+    assert explc_test_run(mut store, mut hooks, "seq_show:N", "\\l_c_seq").log == "The sequence \\l_c_seq contains the items (without outer braces):\n>  {c}\n>  {z}."
+
+    let miss = tex_expl_collections(mut store, mut hooks, "tl_log:N", "\\tl_log:N\\foo", 9)
+    assert miss.next == 0 && miss.error.is_empty() && miss.log.is_empty()
+}

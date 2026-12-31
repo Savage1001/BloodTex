@@ -18,6 +18,7 @@ pub struct TexShipoutTrace {
     pub output: bool,
     pub debug: bool,
     pub final_page: bool,
+    pub message_before: bool = false,
     pub options: BoxLogOptions,
 }
 
@@ -27,9 +28,10 @@ pub fn tex_note_shipout(mut tr: TexTranscript, store: TexStore, last: bool) {
     let trace = tex_value(store, TEX_COUNT, "tracingoutput").value > 0
     let depth = tex_value(store, TEX_COUNT, "showboxdepth").value
     let breadth = tex_value(store, TEX_COUNT, "showboxbreadth").value
+    let message_before = !tr.pending.is_empty()
     tex_flush_messages(mut tr)
     tr.shipouts.push(TexShipoutTrace {
-        offset: tr.log.len(), output: trace, debug: tr.debug_shipouts, final_page: last,
+        offset: tr.log.len(), output: trace, debug: tr.debug_shipouts, final_page: last, message_before,
         options: BoxLogOptions {
             show_box_depth: if depth > 0 { depth.to_u64() } else { 0 },
             show_box_breadth: if breadth > 0 { breadth.to_u64() } else { 5 },
@@ -37,10 +39,24 @@ pub fn tex_note_shipout(mut tr: TexTranscript, store: TexStore, last: bool) {
     })
 }
 
+pub fn tex_has_pages(doc: DocumentLayout) -> bool {
+    doc.page_count > 0 && (!doc.lines.is_empty() || !doc.rules.is_empty()
+        || !doc.vectors.is_empty() || !doc.images.is_empty())
+}
+
 pub fn tex_finish_shipouts(mut tr: TexTranscript, doc: DocumentLayout, fonts: FontMetrics) {
-    let traced = false
-    for event in tr.shipouts { if event.output || event.debug { traced = true; break } }
-    if !traced || doc.page_count == 0 { return }
+    if tr.shipouts.is_empty() { return }
+    if !tex_has_pages(doc) {
+        // With no page to ship, the file-open token continues a pending
+        // \message on the same line. A \typeout always ends its own line.
+        let event = tr.shipouts[tr.shipouts.len() - 1]
+        let n = event.offset
+        if event.final_page && event.message_before && n > 0 && n < tr.log.len()
+                && tr.log.byte(n - 1) == '\n' && tr.log.byte(n) == '(' {
+            tr.log = "${tr.log[0..n - 1]} ${tr.log[n..tr.log.len()]}"
+        }
+        return
+    }
     let out = std.bytes.Bytes.new()
     let start: u64 = 0
     let page: u64 = 0
@@ -50,8 +66,20 @@ pub fn tex_finish_shipouts(mut tr: TexTranscript, doc: DocumentLayout, fonts: Fo
         start = event.offset
         let stop = if event.final_page { doc.page_count } else { page + 1 }
         while page < stop {
-            if event.debug { out.push_str("Absolute page = ${page + 1}\n") }
-            if event.output { out.push_str(boxlog_render_page(doc, fonts, page, event.options)) }
+            if event.debug {
+                out.push_str("Absolute page = ${page + 1} (target: ${doc.page_count})\n")
+            }
+            if event.output {
+                out.push_str(boxlog_render_page(doc, fonts, page, event.options))
+            } else {
+                let label = boxlog_page_label(doc, page)
+                out.push_str("[$label")
+                if page == 0 { out.push_byte('\n') }
+                out.push_byte(']')
+                if page + 1 == stop && start < tr.log.len() && tr.log.byte(start) == '(' {
+                    out.push_byte(' ')
+                } else { out.push_byte('\n') }
+            }
             page += 1
         }
     }
@@ -62,6 +90,7 @@ pub fn tex_finish_shipouts(mut tr: TexTranscript, doc: DocumentLayout, fonts: Fo
 pub struct TexAuxInput {
     pub name: str = "",
     pub exists: bool = false,
+    pub data: str = "",
 }
 
 pub fn tex_flush_messages(mut transcript: TexTranscript) {

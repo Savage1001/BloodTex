@@ -82,6 +82,74 @@ def verify(exe, root):
     with mu.open(log_source.with_suffix(".pdf")) as doc:
         assert "Regression:" not in doc[0].get_text()
 
+    log_only = root / "log-only.tex"
+    log_only.write_text(
+        r"\documentclass{article}\begin{document}\typeout{progress}\end{document}",
+        encoding="utf-8",
+    )
+    run("-recorder", log_only.name)
+    assert not log_only.with_suffix(".pdf").exists()
+    assert "No pages of output." in log_only.with_suffix(".log").read_text(encoding="utf-8")
+    assert "log-only.pdf" not in log_only.with_suffix(".fls").read_text(encoding="utf-8")
+
+    early_end = root / "early-end.tex"
+    early_end.write_text(
+        r"\documentclass{article}\makeatletter\let\FinishJob\@@end\makeatother"
+        r"\AtEndDocument{\typeout{End hook ran}}\begin{document}"
+        r"Shipped\clearpage Unshipped\FinishJob\typeout{Late output}\end{document}",
+        encoding="utf-8",
+    )
+    run(early_end.name)
+    early_log = early_end.with_suffix(".log").read_text(encoding="utf-8")
+    assert "End hook ran" not in early_log and "Late output" not in early_log, early_log
+    assert "[1\n]" in early_log, early_log
+    with mu.open(early_end.with_suffix(".pdf")) as doc:
+        assert len(doc) == 1 and "Shipped" in doc[0].get_text() and "Unshipped" not in doc[0].get_text()
+
+    live_cmd = root / "cmd-hook.tex"
+    live_cmd.write_text(
+        r"\documentclass{article}\newcommand{\greet}[1]{\typeout{Greet #1}}"
+        r"\AddToHook{cmd/greet/before}{\typeout{Before greeting}}"
+        r"\begin{document}\AddToHookNext{cmd/greet/after}{\typeout{First only}}"
+        r"\greet{one}\greet{two}\end{document}", encoding="utf-8",
+    )
+    run(live_cmd.name)
+    live_log = live_cmd.with_suffix(".log").read_text(encoding="utf-8")
+    assert "Before greeting\nGreet one\nFirst only\nBefore greeting\nGreet two\n" in live_log, live_log
+    assert live_log.count("First only") == 1
+
+    loop = root / "loop.tex"
+    loop.write_text(
+        r"\documentclass{article}\begin{document}\ExplSyntaxOn"
+        r"\int_new:N \l_loop_int"
+        r"\int_while_do:nNnn \l_loop_int < {100} {"
+        r"\int_incr:N \l_loop_int \exp_args:Ne \hook_new:n { item\int_use:N \l_loop_int }"
+        r"\exp_args:Nee \hook_gput_code:nnn {item\int_use:N \l_loop_int} {x\int_use:N \l_loop_int}"
+        r"{\typeout{Current:~\int_use:N \l_loop_int}}}"
+        r"\hook_use:n {item100}\debug_on:n{log-functions}\__kernel_debug_log:e{log~\int_use:N\l_loop_int}"
+        r"\debug_off:n{log-functions}\__kernel_debug_log:e{disabled~log}"
+        r"\ExplSyntaxOff\end{document}", encoding="utf-8",
+    )
+    loop_console = run(loop.name)
+    loop_log = loop.with_suffix(".log").read_text(encoding="utf-8")
+    assert "Current: 100" in loop_log and "log 100" in loop_log, loop_log
+    assert "disabled log" not in loop_log and "log 100" not in loop_console
+
+    properties = root / "properties.tex"
+    properties.write_text(
+        r"\documentclass{article}\begin{document}First\newpage Second"
+        r"\RecordProperties{where}{page,abspage,pagenum}"
+        r"\typeout{Seen: \RefProperty{where}{page}}\end{document}", encoding="utf-8",
+    )
+    run(properties.name)
+    aux = properties.with_suffix(".aux").read_text(encoding="utf-8")
+    assert r"\new@label@record{where}{{page}{2}{abspage}{2}{pagenum}{2}}" in aux, aux
+    run(properties.name)
+    property_log = properties.with_suffix(".log").read_text(encoding="utf-8")
+    assert "Seen: 2" in property_log, property_log
+    with mu.open(properties.with_suffix(".pdf")) as doc:
+        assert len(doc) == 2 and "Second" in doc[1].get_text() and "where" not in doc[1].get_text()
+
     generated_source = root / "generated-input.tex"
     generated_source.write_text(
         r"\documentclass{article}" "\n"

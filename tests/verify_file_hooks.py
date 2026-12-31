@@ -226,6 +226,112 @@ def verify(exe, root):
     check("jobname file hook", "job-before\n(myjob-part.tex\njob-part\n)\njob-after" in log, log)
     check("self file/after hook", "(self.tex\nself-body\n)\nself-after" in log, log)
 
+    # 8. Macro-expanded filecontents, input, includeonly, and package filenames (lthooks-027, filehook-001/006).
+    (root / "present.tex").write_text(r"\typeout{present-body}", encoding="utf-8")
+    (root / "inc-edef.tex").write_text(r"\typeout{inc-edef-body}", encoding="utf-8")
+    (root / "inc-skip.tex").write_text(r"\typeout{inc-skip-body}", encoding="utf-8")
+    src = root / "macro-filenames.tex"
+    src.write_text(
+        r"\documentclass{article}" "\n"
+        r"\def\foo#1{bar}" "\n"
+        r"\def\mypkg{custom-pkg}" "\n"
+        r"\def\sel{inc-edef}" "\n"
+        r"\edef\target{\sel}" "\n"
+        r"\def\sel{inc-skip}" "\n"
+        r"\begin{filecontents}{my-\foo{english}.xxx}" "\n"
+        r"\typeout{macro-fc-body}" "\n"
+        r"% raw \foo{english}" "\n"
+        r"\end{filecontents}" "\n"
+        r"\begin{filecontents}{\jobname-pkg.sty}" "\n"
+        r"\typeout{job-pkg-loaded}" "\n"
+        r"\end{filecontents}" "\n"
+        r"\begin{filecontents}{\mypkg.sty}" "\n"
+        r"\typeout{custom-pkg-loaded}" "\n"
+        r"\end{filecontents}" "\n"
+        r"\usepackage{\jobname-pkg}" "\n"
+        r"\usepackage{\mypkg}" "\n"
+        r"\includeonly{\target}" "\n"
+        r"\def\loader#1{\input{#1}}" "\n"
+        r"\newcommand{\pkgloader}[1]{\usepackage{#1}}" "\n"
+        r"\newcommand{\fcmaker}[1]{\begin{filecontents}{#1.tex}" "\n"
+        r"ignored" "\n"
+        r"\end{filecontents}}" "\n"
+        r"\AddToHook{file/my-\foo{english}.xxx/after}{\typeout{macro-after}}" "\n"
+        r"\begin{document}" "\n"
+        r"\input{my-\foo{english}.xxx}" "\n"
+        r"\def\endfile{present.tex}" "\n"
+        r"\InputIfFileExists{\endfile}{\typeout{found-1}}{\typeout{miss-1}}" "\n"
+        r"\def\endfile{dontexist}" "\n"
+        r"\InputIfFileExists{\endfile}{\typeout{found-2}}{\typeout{miss-2}}" "\n"
+        r"\include{\target}" "\n"
+        r"\include{\sel}" "\n"
+        r"\end{document}" "\n",
+        encoding="utf-8",
+    )
+    run_bloodtex(exe, root, src.name, "-jobname=my_job")
+    log = read_log(root, "my_job")
+    gen_fc = root / "my-bar.xxx"
+    check("lthooks-027 filecontents expanded", gen_fc.exists(), log)
+    check("lthooks-027 filecontents raw body preserved",
+          gen_fc.exists() and r"\foo{english}" in gen_fc.read_text(encoding="utf-8"), log)
+    check("lthooks-027 input expanded", "macro-fc-body" in log, log)
+    check("filehook-001 jobname package with underscore", (root / "my_job-pkg.sty").exists(), log)
+    check("macro package generated", (root / "custom-pkg.sty").exists(), log)
+    check("filehook-005/010 unexpanded #1 not written", not (root / "#1.tex").exists(), log)
+    check("filehook-006 redef found then missing",
+          "found-1" in log and "present-body" in log and "miss-2" in log and "found-2" not in log, log)
+    check("edef includeonly expanded",
+          "inc-edef-body" in log and "inc-skip-body" not in log, log)
+
+    # 9. Negative checks: path traversal, absolute macro paths, unresolved macros, and cycles.
+    work = root / "work"
+    work.mkdir()
+    (root / "outside.tex").write_text(r"\typeout{LEAKED}", encoding="utf-8")
+    neg_cases = [
+        ("neg-fc-traversal",
+         r"\documentclass{article}\def\bad{../badwrite}\begin{filecontents}{\bad}" "\n"
+         r"nope" "\n" r"\end{filecontents}\begin{document}x\end{document}"),
+        ("neg-fc-undef",
+         r"\documentclass{article}\begin{filecontents}{\nosuchmacro.tex}" "\n"
+         r"nope" "\n" r"\end{filecontents}\begin{document}x\end{document}"),
+        ("neg-pkg-traversal",
+         r"\documentclass{article}\def\bad{../outside}\usepackage{\bad}\begin{document}x\end{document}"),
+        ("neg-input-traversal",
+         r"\documentclass{article}\def\bad{../outside}\begin{document}\input{\bad}\end{document}"),
+        ("neg-input-abs",
+         r"\documentclass{article}\def\bad{/etc/passwd}\begin{document}\input{\bad}\end{document}"),
+        ("neg-input-undef",
+         r"\documentclass{article}\begin{document}\input{\nosuchmacro}\end{document}"),
+        ("neg-input-cycle",
+         r"\documentclass{article}\def\cyc{\cyc}\begin{document}\input{\cyc}\end{document}"),
+    ]
+    for case_name, content in neg_cases:
+        case_src = work / f"{case_name}.tex"
+        case_src.write_text(content + "\n", encoding="utf-8")
+        run_bloodtex(exe, work, case_src.name, fail=True)
+        check(f"{case_name} rejected", True)
+    check("neg-fc-traversal no write outside", not (root / "badwrite.tex").exists())
+
+    safe_if = work / "safe-if.tex"
+    safe_if.write_text(
+        r"\documentclass{article}" "\n"
+        r"\def\bad{../outside}" "\n"
+        r"\begin{document}" "\n"
+        r"\IfFileExists{\bad}{\typeout{LEAK-IF}}{\typeout{SAFE-IF}}" "\n"
+        r"\InputIfFileExists{\bad}{\typeout{LEAK-IIF}}{\typeout{SAFE-IIF}}" "\n"
+        r"\IfFileExists{\nosuchmacro}{\typeout{LEAK-UNDEF}}{\typeout{SAFE-UNDEF}}" "\n"
+        r"\end{document}" "\n",
+        encoding="utf-8",
+    )
+    run_bloodtex(exe, work, safe_if.name)
+    safe_log = read_log(work, "safe-if")
+    check("IfFileExists blocks traversal",
+          "SAFE-IF" in safe_log and "LEAK-IF" not in safe_log, safe_log)
+    check("InputIfFileExists blocks traversal",
+          "SAFE-IIF" in safe_log and "LEAK-IIF" not in safe_log and "LEAKED" not in safe_log, safe_log)
+    check("IfFileExists blocks unresolved macro",
+          "SAFE-UNDEF" in safe_log and "LEAK-UNDEF" not in safe_log, safe_log)
+
     print(f"File hooks passed={passed} failed=0")
 
 

@@ -289,12 +289,6 @@ priv fn expln_read_rel(store: TexStore, src: str, start: u64) -> (bool, u8, u64)
     (false, 0, start)
 }
 
-priv fn expln_rel_str(rel: u8) -> str {
-    if rel == '<' { return "<" }
-    if rel == '>' { return ">" }
-    "="
-}
-
 priv fn expln_compare(a: i64, rel: u8, b: i64) -> bool {
     if rel == '<' { return a < b }
     if rel == '>' { return a > b }
@@ -763,16 +757,12 @@ priv fn expln_handle_int(mut store: TexStore, base: str, sig: str, cmd: str, src
         let (rhs, c2, e2) = expln_eval_int(store, rhs_raw, 0)
         if c2 != 0 { return expln_err(e2) }
         let cond = expln_compare(lhs, rel, rhs)
-        let rstr = expln_rel_str(rel)
-        if base == "int_do_while" {
-            return expln_out(p4, "${body}\\int_while_do:nNnn {${lhs_raw}} ${rstr} {${rhs_raw}} {${body}}", true)
+        if (base == "int_while_do" && !cond) || (base == "int_until_do" && cond) {
+            return expln_ok(p4)
         }
-        if base == "int_do_until" {
-            return expln_out(p4, "${body}\\int_until_do:nNnn {${lhs_raw}} ${rstr} {${rhs_raw}} {${body}}", true)
-        }
-        let go = if base == "int_while_do" { cond } else { !cond }
-        if !go { return expln_ok(p4) }
-        return expln_out(p4, "${body}\\${cmd} {${lhs_raw}} ${rstr} {${rhs_raw}} {${body}}", true)
+        let repeat_cmd = if base == "int_do_while" { "int_while_do:nNnn" }
+            else if base == "int_do_until" { "int_until_do:nNnn" } else { cmd.clone() }
+        return TexExplResult { next: p4, text: body, expand: true, repeat_cmd }
     }
 
     // --- Inline stepping ---
@@ -1175,12 +1165,12 @@ test "explnumbers handles lthooks-012 loops, comparisons, and step_inline" {
     let _ = expln_test_call(mut store, "int_set:Nn", " \\l_test_int { 1 }")
     let w_on = expln_test_call(mut store, "int_while_do:nNnn", " \\l_test_int < {2000} {BODY}")
     assert w_on.error.is_empty() && w_on.expand
-    assert w_on.text == "BODY\\int_while_do:nNnn {\\l_test_int} < {2000} {BODY}"
+    assert w_on.text == "BODY" && w_on.repeat_cmd == "int_while_do:nNnn"
     let _ = expln_test_call(mut store, "int_set:Nn", " \\l_test_int { 2000 }")
     let w_off = expln_test_call(mut store, "int_while_do:nNnn", " \\l_test_int < {2000} {BODY}")
     assert w_off.error.is_empty() && w_off.text.is_empty() && !w_off.expand
     let u_on = expln_test_call(mut store, "int_until_do:nNnn", " \\l_test_int < {2000} {BODY}")
-    assert u_on.expand && u_on.text.starts_with("BODY\\int_until_do:nNnn")
+    assert u_on.expand && u_on.text == "BODY" && u_on.repeat_cmd == "int_until_do:nNnn"
     let cmp_t = expln_test_call(mut store, "int_compare:nNnTF", " { 3 } = { 3 } {Y} {N}")
     assert cmp_t.text == "Y" && cmp_t.expand
     let cmp_f = expln_test_call(mut store, "int_compare:nNnF", " { 1 } = { 2 } {DIFF}")

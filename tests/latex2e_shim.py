@@ -48,9 +48,8 @@ UNSUPPORTED_FEATURES = {
     ),
     "END_checks": (
         "In pdfLaTeX, \\END checks \\currentgrouplevel and \\currentiflevel "
-        "and terminates via saved \\@@end. BloodTex lacks \\currentgrouplevel, "
-        "\\currentiflevel, and \\@@end, so \\END emits END-TEST-LOG and lets "
-        "the following \\end{document} finish compilation."
+        "and terminates via saved \\@@end. BloodTex implements primitive "
+        "termination but lacks \\currentgrouplevel and \\currentiflevel."
     ),
     "NEWLINE_inside_LONGTYPEOUT": (
         "Outside \\LONGTYPEOUT, \\NEWLINE emits a blank line via \\typeout{} "
@@ -145,7 +144,7 @@ SHIM = r"""% BloodTex custom compatibility shim; not upstream regression-test.te
       \expandafter\btOrigEnd\fi
   }
 \else
-  \def\END{\typeout{END-TEST-LOG}}
+  \def\END{\typeout{END-TEST-LOG}\btOrigEnd}
 \fi
 %
 % Test structure and boolean/value reporting macros.

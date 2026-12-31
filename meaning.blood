@@ -96,6 +96,7 @@ priv fn meaning_format_macro(store: TexStore, reg: TexBinding, multiline: bool) 
     if (reg.value & MEANING_FLAG_PROTECTED) != 0 {
         out.push_str("\\protected ")
     }
+    if (reg.value & CMDHOOK_FLAG_LONG) != 0 { out.push_str("\\long ") }
     out.push_str("macro:")
     if multiline { out.push_byte('\n') }
     if !reg.signature.is_empty() {

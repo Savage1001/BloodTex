@@ -1,0 +1,799 @@
+namespace bloodtex
+
+// Native generic expl3 \exp_args:<sig> scanning, staging, token reassembly,
+// and f-expansion helpers backed by TexStore.
+//
+// Design:
+//   primitives.blood owns the private TexMachine / tex_command / tex_expand_run
+//   machinery, so explargs.blood does not reference private items from
+//   primitives.blood. Instead it exposes a staged plan API:
+//     1. tex_expl_args_begin(store, cmd, src, after) -> TexExpArgsPlan
+//     2. Loop while plan.index < plan.specs.len():
+//          req = tex_expl_args_next(store, plan)
+//          (wrapper runs tex_expand_run / tex_command / f-loop per req.kind)
+//          tex_expl_args_apply(store, mut plan, expanded)
+//     3. tex_expl_args_finish(store, plan) -> TexExplResult
+//   The returned TexExplResult holds the reassembled invocation prefix and
+//   `next` immediately after the consumed \exp_args:<sig> arguments so the
+//   wrapper can invoke the resulting head token with the remaining source tail.
+
+pub const EXPARGS_ACT_NONE: u64 = 0
+pub const EXPARGS_ACT_ONCE: u64 = 1
+pub const EXPARGS_ACT_FULL: u64 = 2
+pub const EXPARGS_ACT_FRONT: u64 = 3
+pub const EXPARGS_ACT_CSNAME: u64 = 4
+pub const EXPARGS_ACT_VAR_CS: u64 = 5
+
+pub const EXPARGS_MAX_ARGS: u64 = 16
+pub const EXPARGS_MAX_F_STEPS: u64 = 1024
+
+priv const EXPARGS_MAX_ALIAS_HOPS: u64 = 32
+
+pub struct TexExpArgsStep {
+    pub kind: u64 = 0,
+    pub raw: str = "",
+    pub out_text: str = "",
+    pub done: bool = false,
+    pub error: str = "",
+}
+
+pub struct TexExpArgsPlan {
+    pub active: bool = false,
+    pub next: u64 = 0,
+    pub sig: str = "",
+    pub specs: Vec<u8> = [],
+    pub raw_args: Vec<str> = [],
+    pub is_braced: Vec<bool> = [],
+    pub results: Vec<str> = [],
+    pub index: u64 = 0,
+    pub error: str = "",
+}
+
+pub struct TexExpArgsHead {
+    pub ok: bool = false,
+    pub start: u64 = 0,
+    pub stop: u64 = 0,
+    pub name: str = "",
+}
+
+pub struct TexExpArgsFProbe {
+    pub action: u64 = 0,
+    pub cur: str = "",
+    pub start: u64 = 0,
+    pub stop: u64 = 0,
+    pub name: str = "",
+    pub text: str = "",
+}
+
+priv fn expargs_step_len(src: str, i: u64) -> u64 {
+    let step = uni_utf8_len(src, i)
+    if step == 0 { 1 } else { step }
+}
+
+priv fn expargs_is_spec(b: u8) -> bool {
+    b == 'N' || b == 'n' || b == 'c' || b == 'o' || b == 'f'
+        || b == 'e' || b == 'x' || b == 'V' || b == 'v'
+}
+
+priv fn expargs_alias_target(store: TexStore, name: str) -> str {
+    let cur = name.clone()
+    let hops: u64 = 0
+    while hops < EXPARGS_MAX_ALIAS_HOPS {
+        let k = tex_binding(store, cur)
+        if k >= store.rows.len() || store.rows[k].kind != TEX_ALIAS { return cur }
+        cur = store.rows[k].body.clone()
+        hops += 1
+    }
+    ""
+}
+
+priv fn expargs_builtin_var_value(name: str) -> (bool, str) {
+    if name == "c_true_bool" { return (true, "\\c_true_bool") }
+    if name == "c_false_bool" { return (true, "\\c_false_bool") }
+    if name == "c_zero_int" { return (true, "0") }
+    if name == "c_one_int" { return (true, "1") }
+    if name == "c_minus_one_int" { return (true, "-1") }
+    if name == "c_max_int" { return (true, "2147483647") }
+    if name == "c_empty_tl" { return (true, "") }
+    if name == "c_space_tl" { return (true, " ") }
+    (false, "")
+}
+
+priv fn expargs_var_value(store: TexStore, name: str) -> (bool, str) {
+    if name.is_empty() { return (false, "") }
+    let target = expargs_alias_target(store, name)
+    if target.is_empty() { return (false, "") }
+    let k = tex_binding(store, target)
+    if k >= store.rows.len() {
+        return expargs_builtin_var_value(target)
+    }
+    let reg = store.rows[k]
+    if reg.kind == TEX_MACRO && reg.arity == 0 {
+        return (true, reg.body.clone())
+    }
+    if reg.kind == TEX_TOKS {
+        return (true, reg.body.clone())
+    }
+    if reg.kind == TEX_COUNT || reg.kind == TEX_COUNTER
+            || reg.kind == TEX_DIMEN || reg.kind == TEX_GLUE {
+        return (true, tex_show_register(reg))
+    }
+    if reg.kind == TEX_BOOL {
+        return (true, if reg.value != 0 { "\\c_true_bool" } else { "\\c_false_bool" })
+    }
+    if reg.kind == TEX_CHAR {
+        return (true, uni_encode_codepoint(reg.value.to_u64()))
+    }
+    (false, "")
+}
+
+priv fn expargs_read_group(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    if !store.special_codes { return cli_read_braced(src, start) }
+    let p = tex_skip(store, src, start)
+    if p >= src.len() || tex_category(store, src.byte(p).to_u64()) != 1 {
+        return (false, "", start)
+    }
+    let i = p + 1
+    let depth: u64 = 1
+    while i < src.len() {
+        let cat = tex_category(store, src.byte(i).to_u64())
+        if cat == 0 {
+            i = tex_command_end(store, src, i)
+            continue
+        }
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            continue
+        }
+        if cat == 1 { depth += 1 }
+        if cat == 2 {
+            depth -= 1
+            if depth == 0 { return (true, src[p + 1..i].clone(), i + 1) }
+        }
+        i += expargs_step_len(src, i)
+    }
+    (false, "", start)
+}
+
+// Read one undelimited TeX argument: strips outer braces if braced, else reads
+// a single control sequence or UTF-8 scalar. Returns (ok, raw, braced, next).
+priv fn expargs_read_arg(store: TexStore, src: str, start: u64) -> (bool, str, bool, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", false, start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 {
+        let (ok, inner, next) = expargs_read_group(store, src, p)
+        return (ok, inner, true, next)
+    }
+    if cat == 2 { return (false, "", false, start) }
+    let end = if cat == 0 { tex_command_end(store, src, p) } else { p + expargs_step_len(src, p) }
+    (true, src[p..end].clone(), false, end)
+}
+
+// Read one single non-space, non-brace token for an N specifier.
+priv fn expargs_read_n_token(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 1 || cat == 2 { return (false, "", start) }
+    let end = if cat == 0 { tex_command_end(store, src, p) } else { p + expargs_step_len(src, p) }
+    (true, src[p..end].clone(), end)
+}
+
+// Read one single control sequence or active character token for a V specifier.
+priv fn expargs_read_v_token(store: TexStore, src: str, start: u64) -> (bool, str, u64) {
+    let p = tex_skip(store, src, start)
+    if p >= src.len() { return (false, "", start) }
+    let cat = tex_category(store, src.byte(p).to_u64())
+    if cat == 13 {
+        let end = p + expargs_step_len(src, p)
+        return (true, src[p..end].clone(), end)
+    }
+    if cat != 0 { return (false, "", start) }
+    let end = tex_command_end(store, src, p)
+    (true, src[p..end].clone(), end)
+}
+
+priv fn expargs_extract_cs_name(store: TexStore, raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let cat = tex_category(store, raw.byte(0).to_u64())
+    if cat == 13 {
+        return "active:$raw"
+    }
+    if cat == 0 && raw.len() > 1 {
+        return raw[1..raw.len()].clone()
+    }
+    ""
+}
+
+// Skip ignored chars (cat 9) and comments (cat 14), optionally skipping space
+// tokens (cat 10) and end-of-line markers.
+priv fn expargs_skip_prefix(store: TexStore, s: str, start: u64, skip_spaces: bool) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 14 {
+            while i < s.len() && s.byte(i) != 10 && s.byte(i) != 13 { i += 1 }
+            while i < s.len() && (s.byte(i) == 10 || s.byte(i) == 13) { i += 1 }
+        } else if cat == 9 {
+            i += 1
+        } else if skip_spaces && (cat == 10 || ((b == 10 || b == 13) && cat == 5)) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn expargs_is_word_cs_name(store: TexStore, name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if store.special_codes {
+            if tex_category(store, b.to_u64()) != 11 { return false }
+        } else if !cli_is_cmd_char(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn expargs_ends_with_control_word(store: TexStore, s: str) -> bool {
+    let i: u64 = 0
+    let last_word = false
+    while i < s.len() {
+        let cat = tex_category(store, s.byte(i).to_u64())
+        if cat == 0 {
+            let end = tex_command_end(store, s, i)
+            if i + 1 < end {
+                last_word = if store.special_codes {
+                    tex_category(store, s.byte(i + 1).to_u64()) == 11
+                } else {
+                    cli_is_cmd_char(s.byte(i + 1))
+                }
+            } else {
+                last_word = false
+            }
+            i = end
+        } else if cat == 14 {
+            while i < s.len() && s.byte(i) != 10 && s.byte(i) != 13 { i += 1 }
+            last_word = false
+        } else {
+            last_word = false
+            i += expargs_step_len(s, i)
+        }
+    }
+    last_word
+}
+
+priv fn expargs_starts_with_letter(store: TexStore, s: str) -> bool {
+    if s.is_empty() { return false }
+    let b = s.byte(0)
+    if store.special_codes {
+        tex_category(store, b.to_u64()) == 11
+    } else {
+        cli_is_cmd_char(b)
+    }
+}
+
+priv fn expargs_join_tokens(store: TexStore, left: str, right: str) -> str {
+    if left.is_empty() { return right.clone() }
+    if right.is_empty() { return left.clone() }
+    if expargs_ends_with_control_word(store, left) && expargs_starts_with_letter(store, right) {
+        return "${left} ${right}"
+    }
+    "${left}${right}"
+}
+
+priv fn expargs_normalize_csname(store: TexStore, raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let skip_space = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 14 {
+            while i < raw.len() && raw.byte(i) != 10 && raw.byte(i) != 13 { i += 1 }
+            while i < raw.len() && (raw.byte(i) == 10 || raw.byte(i) == 13) { i += 1 }
+            skip_space = true
+        } else if cat == 9 {
+            i += 1
+        } else if cat == 10 || b == 10 || b == 13 {
+            if !skip_space { out.push_byte(' ') }
+            skip_space = true
+            i += 1
+        } else {
+            let step = expargs_step_len(raw, i)
+            out.push_str(raw[i..i + step])
+            skip_space = false
+            i += step
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn expargs_format_cs_token(store: TexStore, name: str) -> str {
+    if name.is_empty() { return "\\csname\\endcsname" }
+    if expargs_is_word_cs_name(store, name) { return "\\${name}" }
+    if expargs_step_len(name, 0) == name.len() { return "\\${name}" }
+    "\\csname ${name}\\endcsname"
+}
+
+// Parse an \exp_args:<sig> command and eagerly scan all arguments named by <sig>.
+// Returns active = false (with empty error) for non-exp_args commands or unknown
+// specifiers so tex_command can fall through cleanly.
+pub fn tex_expl_args_begin(store: TexStore, cmd: str, src: str, after: u64) -> TexExpArgsPlan {
+    if !cmd.starts_with("exp_args:") { return TexExpArgsPlan {} }
+    let sig = cmd[9..cmd.len()].clone()
+    if sig.is_empty() || sig.len() > EXPARGS_MAX_ARGS { return TexExpArgsPlan {} }
+    let specs: Vec<u8> = []
+    for i in 0..sig.len() {
+        let b = sig.byte(i)
+        if !expargs_is_spec(b) { return TexExpArgsPlan {} }
+        specs.push(b)
+    }
+    let raw_args: Vec<str> = []
+    let is_braced: Vec<bool> = []
+    let pos = after
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        if spec == 'N' {
+            let (ok, raw, next) = expargs_read_n_token(store, src, pos)
+            if !ok {
+                return TexExpArgsPlan {
+                    active: true, sig,
+                    error: "Expected single token for N argument in \\exp_args:${sig}",
+                }
+            }
+            raw_args.push(raw)
+            is_braced.push(false)
+            pos = next
+        } else if spec == 'V' {
+            let (ok, raw, next) = expargs_read_v_token(store, src, pos)
+            if !ok {
+                return TexExpArgsPlan {
+                    active: true, sig,
+                    error: "Expected variable token for V argument in \\exp_args:${sig}",
+                }
+            }
+            raw_args.push(raw)
+            is_braced.push(false)
+            pos = next
+        } else {
+            let (ok, raw, braced, next) = expargs_read_arg(store, src, pos)
+            if !ok {
+                return TexExpArgsPlan {
+                    active: true, sig,
+                    error: "Missing argument for \\exp_args:${sig}",
+                }
+            }
+            raw_args.push(raw)
+            is_braced.push(braced)
+            pos = next
+        }
+    }
+    TexExpArgsPlan { active: true, next: pos, sig, specs, raw_args, is_braced }
+}
+
+// Describe the expansion action needed for the current argument (plan.index).
+pub fn tex_expl_args_next(store: TexStore, plan: TexExpArgsPlan) -> TexExpArgsStep {
+    if !plan.active || !plan.error.is_empty() || plan.index >= plan.specs.len() {
+        return TexExpArgsStep { done: true, error: plan.error.clone() }
+    }
+    let spec = plan.specs[plan.index]
+    let raw = plan.raw_args[plan.index].clone()
+    if spec == 'N' || spec == 'n' {
+        return TexExpArgsStep { kind: EXPARGS_ACT_NONE, raw: raw.clone(), out_text: raw, done: true }
+    }
+    if spec == 'V' {
+        let name = expargs_extract_cs_name(store, raw)
+        let (found, val) = expargs_var_value(store, name)
+        if !found {
+            return TexExpArgsStep { error: "Variable '\\${name}' is not defined" }
+        }
+        return TexExpArgsStep { kind: EXPARGS_ACT_NONE, raw, out_text: val, done: true }
+    }
+    if spec == 'o' { return TexExpArgsStep { kind: EXPARGS_ACT_ONCE, raw } }
+    if spec == 'f' { return TexExpArgsStep { kind: EXPARGS_ACT_FRONT, raw } }
+    if spec == 'e' || spec == 'x' { return TexExpArgsStep { kind: EXPARGS_ACT_FULL, raw } }
+    if spec == 'c' { return TexExpArgsStep { kind: EXPARGS_ACT_CSNAME, raw } }
+    if spec == 'v' { return TexExpArgsStep { kind: EXPARGS_ACT_VAR_CS, raw } }
+    TexExpArgsStep { error: "Unsupported expansion specifier in \\exp_args:${plan.sig}" }
+}
+
+// Commit the resolved/expanded text for the current argument and advance plan.index.
+pub fn tex_expl_args_apply(store: TexStore, mut plan: TexExpArgsPlan, expanded: str) {
+    if !plan.active || !plan.error.is_empty() || plan.index >= plan.specs.len() { return }
+    let spec = plan.specs[plan.index]
+    if spec == 'N' {
+        plan.results.push(expanded.clone())
+    } else if spec == 'c' {
+        let name = expargs_normalize_csname(store, expanded)
+        plan.results.push(expargs_format_cs_token(store, name))
+    } else if spec == 'v' {
+        let name = expargs_normalize_csname(store, expanded)
+        let (found, val) = expargs_var_value(store, name)
+        if !found {
+            plan.error = "Variable '\\${name}' is not defined"
+            return
+        }
+        plan.results.push("{${val}}")
+    } else {
+        plan.results.push("{${expanded}}")
+    }
+    plan.index += 1
+}
+
+// Assemble the final invocation prefix after all arguments have been resolved.
+pub fn tex_expl_args_finish(store: TexStore, plan: TexExpArgsPlan) -> TexExplResult {
+    if !plan.error.is_empty() { return TexExplResult { error: plan.error.clone() } }
+    if !plan.active { return TexExplResult {} }
+    if plan.index < plan.specs.len() {
+        return TexExplResult { error: "Incomplete expansion for \\exp_args:${plan.sig}" }
+    }
+    let out = ""
+    for i in 0..plan.results.len() {
+        out = expargs_join_tokens(store, out, plan.results[i])
+    }
+    TexExplResult { next: plan.next, text: out, expand: true }
+}
+
+// Locate the leading expandable token in `src` WITHOUT skipping space tokens
+// (used for o-expansion and for dispatching the assembled invocation prefix).
+pub fn tex_expl_args_head(store: TexStore, src: str) -> TexExpArgsHead {
+    let pos = expargs_skip_prefix(store, src, 0, false)
+    if pos >= src.len() { return TexExpArgsHead { start: pos, stop: pos } }
+    let cat = tex_category(store, src.byte(pos).to_u64())
+    if cat == 0 {
+        let end = tex_command_end(store, src, pos)
+        let name = if end > pos + 1 { src[pos + 1..end].clone() } else { "" }
+        return TexExpArgsHead { ok: !name.is_empty(), start: pos, stop: end, name }
+    }
+    if cat == 13 {
+        let end = pos + expargs_step_len(src, pos)
+        let ch = src[pos..end]
+        return TexExpArgsHead { ok: true, start: pos, stop: end, name: "active:${ch}" }
+    }
+    TexExpArgsHead { start: pos, stop: pos }
+}
+
+// Replace the single leading expanded token for o-expansion while protecting
+// control-word boundaries and leaving all following tokens untouched.
+pub fn tex_expl_args_replace_once(store: TexStore, raw: str, start: u64, stop: u64,
+        step_next: u64, step_text: str) -> str {
+    if step_next == 0 || step_next < stop || step_next > raw.len() {
+        return raw.clone()
+    }
+    expargs_join_tokens(store, step_text, raw[step_next..raw.len()].clone())
+}
+
+// Probe the head token for one step of f-expansion (\romannumeral-`0 semantics).
+// Leading spaces/ignored chars/comments are skipped; \exp_stop_f: terminates
+// expansion immediately and is consumed.
+pub fn tex_expl_args_f_probe(store: TexStore, cur: str) -> TexExpArgsFProbe {
+    let pos = expargs_skip_prefix(store, cur, 0, true)
+    if pos >= cur.len() {
+        return TexExpArgsFProbe { action: 0, cur: cur.clone(), start: pos, stop: pos, text: "" }
+    }
+    let cat = tex_category(store, cur.byte(pos).to_u64())
+    if cat == 0 {
+        let end = tex_command_end(store, cur, pos)
+        let name = if end > pos + 1 { cur[pos + 1..end].clone() } else { "" }
+        if name == "exp_stop_f:" {
+            return TexExpArgsFProbe {
+                action: 0, cur: cur.clone(), start: pos, stop: end, name,
+                text: cur[end..cur.len()].clone(),
+            }
+        }
+        if !name.is_empty() {
+            return TexExpArgsFProbe { action: 1, cur: cur.clone(), start: pos, stop: end, name }
+        }
+    }
+    if cat == 13 {
+        let end = pos + expargs_step_len(cur, pos)
+        let ch = cur[pos..end]
+        return TexExpArgsFProbe { action: 1, cur: cur.clone(), start: pos, stop: end, name: "active:${ch}" }
+    }
+    TexExpArgsFProbe {
+        action: 0, cur: cur.clone(), start: pos, stop: pos,
+        text: cur[pos..cur.len()].clone(),
+    }
+}
+
+// Apply the outcome of one tex_command step during f-expansion.
+// Returns (continue_expanding, next_or_final_text).
+pub fn tex_expl_args_f_apply(store: TexStore, cur: str, start: u64, stop: u64,
+        step_next: u64, step_text: str, step_expand: bool) -> (bool, str) {
+    if step_next == 0 || step_next < stop || step_next > cur.len() {
+        return (false, cur[start..cur.len()].clone())
+    }
+    let tail = cur[step_next..cur.len()].clone()
+    if !step_expand {
+        let trim = expargs_skip_prefix(store, step_text, 0, true)
+        if trim >= step_text.len() {
+            return (true, tail)
+        }
+        return (false, expargs_join_tokens(store, step_text[trim..step_text.len()].clone(), tail))
+    }
+    (true, expargs_join_tokens(store, step_text, tail))
+}
+
+// Combine an executed head step with the remaining source tail without causing
+// runaway recursion depth across sequential \exp_args calls.
+pub fn tex_expl_args_merge_tail(tail_start: u64, step_next: u64, joined: str) -> (bool, u64, str) {
+    let joined_len = joined.len()
+    if step_next >= joined_len {
+        return (true, tail_start + (step_next - joined_len), "")
+    }
+    (false, tail_start, joined[step_next..joined_len].clone())
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+priv fn expargs_test_enable_syntax(mut store: TexStore) {
+    let chars: Vec<u64> = [9, 10, 13, 32, 34, 58, 94, 95, 124, 126]
+    let cats: Vec<i64> = [9, 9, 9, 9, 12, 11, 7, 11, 12, 10]
+    for i in 0..chars.len() {
+        let cp = chars[i]
+        tex_assign(mut store, TexBinding { name: "cat:$cp", kind: TEX_CATCODE, value: cats[i] }, true)
+    }
+    store.special_codes = true
+}
+
+// Minimal local expander used only by unit tests in this file to drive the
+// exact same staged API that primitives.blood wraps around TexMachine.
+priv fn expargs_test_step(store: TexStore, src: str, start: u64, stop: u64, name: str) -> (u64, str, bool) {
+    if name == "space" { return (stop, " ", false) }
+    if name == "use_none:n" {
+        let (ok, _, _, next) = expargs_read_arg(store, src, stop)
+        if ok { return (next, "", true) }
+        return (0, "", false)
+    }
+    if name == "use:n" {
+        let (ok, raw, _, next) = expargs_read_arg(store, src, stop)
+        if ok { return (next, raw, true) }
+        return (0, "", false)
+    }
+    if name == "exp_not:N" || name == "exp_not:n" {
+        let (ok, raw, _, next) = expargs_read_arg(store, src, stop)
+        if ok { return (next, raw, false) }
+        return (0, "", false)
+    }
+    if name == "tl_to_str:n" {
+        let (ok, raw, _, next) = expargs_read_arg(store, src, stop)
+        if ok { return (next, raw, false) }
+        return (0, "", false)
+    }
+    if name == "int_use:N" {
+        let (ok, tok, next) = expargs_read_v_token(store, src, stop)
+        if !ok { return (0, "", false) }
+        let vname = expargs_extract_cs_name(store, tok)
+        let (found, val) = expargs_var_value(store, vname)
+        if found { return (next, val, false) }
+        return (0, "", false)
+    }
+    let k = tex_resolve(store, name)
+    if k < store.rows.len() && store.rows[k].kind == TEX_MACRO && store.rows[k].arity == 0 {
+        return (stop, store.rows[k].body.clone(), true)
+    }
+    (0, "", false)
+}
+
+priv fn expargs_test_expand_full(store: TexStore, src: str, depth: u64) -> str {
+    if depth > 16 { return "" }
+    let out = ""
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        let cat = tex_category(store, b.to_u64())
+        if cat == 14 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 { i += 1 }
+            while i < src.len() && (src.byte(i) == 10 || src.byte(i) == 13) { i += 1 }
+        } else if cat == 9 {
+            i += 1
+        } else if cat == 10 {
+            out = expargs_join_tokens(store, out, " ")
+            i += 1
+        } else if cat == 0 {
+            let end = tex_command_end(store, src, i)
+            let name = if end > i + 1 { src[i + 1..end].clone() } else { "" }
+            let (next, text, expand) = expargs_test_step(store, src, i, end, name)
+            if next > i {
+                let piece = if expand { expargs_test_expand_full(store, text, depth + 1) } else { text }
+                out = expargs_join_tokens(store, out, piece)
+                i = next
+            } else {
+                out = expargs_join_tokens(store, out, src[i..end].clone())
+                i = end
+            }
+        } else {
+            let step = expargs_step_len(src, i)
+            out = expargs_join_tokens(store, out, src[i..i + step].clone())
+            i += step
+        }
+    }
+    out
+}
+
+priv fn expargs_test_expand_front(store: TexStore, raw: str) -> str {
+    let cur = raw.clone()
+    let steps: u64 = 0
+    while steps < EXPARGS_MAX_F_STEPS {
+        let probe = tex_expl_args_f_probe(store, cur)
+        if probe.action == 0 { return probe.text }
+        let (next, text, expand) = expargs_test_step(store, probe.cur, probe.start, probe.stop, probe.name)
+        let (cont, updated) = tex_expl_args_f_apply(store, probe.cur, probe.start, probe.stop, next, text, expand)
+        if !cont { return updated }
+        cur = updated
+        steps += 1
+    }
+    cur
+}
+
+priv fn expargs_test_drive(store: TexStore, cmd: str, args: str) -> TexExplResult {
+    let src = "\\${cmd}${args}"
+    let plan = tex_expl_args_begin(store, cmd, src, cmd.len() + 1)
+    if !plan.error.is_empty() { return TexExplResult { error: plan.error.clone() } }
+    if !plan.active { return TexExplResult {} }
+    while plan.index < plan.specs.len() {
+        let req = tex_expl_args_next(store, plan)
+        if !req.error.is_empty() { return TexExplResult { error: req.error.clone() } }
+        let expanded = req.out_text.clone()
+        if req.kind == EXPARGS_ACT_FULL || req.kind == EXPARGS_ACT_CSNAME || req.kind == EXPARGS_ACT_VAR_CS {
+            expanded = expargs_test_expand_full(store, req.raw, 0)
+        } else if req.kind == EXPARGS_ACT_ONCE {
+            let head = tex_expl_args_head(store, req.raw)
+            if head.ok {
+                let (next, text, _) = expargs_test_step(store, req.raw, head.start, head.stop, head.name)
+                expanded = tex_expl_args_replace_once(store, req.raw, head.start, head.stop, next, text)
+            } else {
+                expanded = req.raw.clone()
+            }
+        } else if req.kind == EXPARGS_ACT_FRONT {
+            expanded = expargs_test_expand_front(store, req.raw)
+        }
+        tex_expl_args_apply(store, mut plan, expanded)
+        if !plan.error.is_empty() { return TexExplResult { error: plan.error.clone() } }
+    }
+    tex_expl_args_finish(store, plan)
+}
+
+test "explargs scans generic signatures including lthooks-012 and rejects malformed calls" {
+    let store = TexStore {}
+    expargs_test_enable_syntax(mut store)
+
+    let lthooks_src = "\\exp_args:Nee\\hook_gput_code:nnn{\\int_use:N\\l_test_int}{\\int_use:N\\l_testii_int xx}{\\typeout{\\int_use:N\\l_testii_int}}"
+    let p1 = tex_expl_args_begin(store, "exp_args:Nee", lthooks_src, 13)
+    assert p1.active && p1.error.is_empty()
+    assert p1.specs.len() == 3 && p1.raw_args.len() == 3
+    assert p1.raw_args[0] == "\\hook_gput_code:nnn" && !p1.is_braced[0]
+    assert p1.raw_args[1] == "\\int_use:N\\l_test_int" && p1.is_braced[1]
+    assert p1.raw_args[2] == "\\int_use:N\\l_testii_int xx" && p1.is_braced[2]
+    assert lthooks_src[p1.next..lthooks_src.len()] == "{\\typeout{\\int_use:N\\l_testii_int}}"
+
+    let p_nno = tex_expl_args_begin(store, "exp_args:Nno", "\\exp_args:Nno \\fn {lit} \\tok tail", 13)
+    assert p_nno.active && p_nno.error.is_empty()
+    assert p_nno.raw_args[0] == "\\fn" && p_nno.raw_args[1] == "lit" && p_nno.raw_args[2] == "\\tok"
+
+    let p_ncno = tex_expl_args_begin(store, "exp_args:Ncno", "\\exp_args:Ncno \\fn {my_cs} {a} \\b", 14)
+    assert p_ncno.active && p_ncno.error.is_empty() && p_ncno.specs.len() == 4
+
+    let p_co = tex_expl_args_begin(store, "exp_args:co", "\\exp_args:co {dyn_fn} \\arg", 12)
+    assert p_co.active && p_co.error.is_empty() && p_co.specs.len() == 2
+
+    let p_skip = tex_expl_args_begin(store, "tl_set:Nn", "\\tl_set:Nn \\a {b}", 10)
+    assert !p_skip.active && p_skip.error.is_empty()
+    let p_empty = tex_expl_args_begin(store, "exp_args:", "\\exp_args: \\a", 10)
+    assert !p_empty.active && p_empty.error.is_empty()
+    let p_unknown = tex_expl_args_begin(store, "exp_args:Nz", "\\exp_args:Nz \\a {b}", 12)
+    assert !p_unknown.active && p_unknown.error.is_empty()
+
+    let p_bad_n = tex_expl_args_begin(store, "exp_args:Ne", "\\exp_args:Ne {not_a_token} {b}", 12)
+    assert !p_bad_n.error.is_empty()
+    let p_missing = tex_expl_args_begin(store, "exp_args:Nee", "\\exp_args:Nee \\fn {only_one}", 13)
+    assert !p_missing.error.is_empty()
+    let p_close = tex_expl_args_begin(store, "exp_args:No", "\\exp_args:No \\fn }", 12)
+    assert !p_close.error.is_empty()
+}
+
+test "explargs formats cs names, avoids control-word merging, and resolves V/v with scoping" {
+    let store = TexStore {}
+    expargs_test_enable_syntax(mut store)
+    tex_assign(mut store, TexBinding { name: "l_a_tl", kind: TEX_MACRO, body: "outer" }, true)
+    tex_assign(mut store, TexBinding { name: "l_n_int", kind: TEX_COUNT, value: 42 }, true)
+    tex_assign(mut store, TexBinding { name: "l_flag_bool", kind: TEX_BOOL, value: 1 }, true)
+    tex_assign(mut store, TexBinding { name: "l_toks_toks", kind: TEX_TOKS, body: "tk" }, true)
+    tex_assign(mut store, TexBinding { name: "l_ch_ch", kind: TEX_CHAR, value: 65 }, true)
+    tex_assign(mut store, TexBinding { name: "fn:n", kind: TEX_MACRO, arity: 1, signature: "#1", body: "#1" }, true)
+    tex_assign(mut store, TexBinding { name: "l_alias_tl", kind: TEX_ALIAS, body: "c_one_int" }, true)
+
+    assert expargs_format_cs_token(store, "foo_bar:n") == "\\foo_bar:n"
+    assert expargs_format_cs_token(store, "a b") == "\\csname a b\\endcsname"
+    assert expargs_format_cs_token(store, "") == "\\csname\\endcsname"
+    assert expargs_join_tokens(store, "\\foo", "a") == "\\foo a"
+    assert expargs_join_tokens(store, "\\foo", "{a}") == "\\foo{a}"
+    assert expargs_join_tokens(store, "\\foo", "\\bar") == "\\foo\\bar"
+    assert expargs_join_tokens(store, "\\\\", "a") == "\\\\a"
+    assert expargs_join_tokens(store, "\\\\\\foo", "a") == "\\\\\\foo a"
+
+    assert expargs_test_drive(store, "exp_args:NV", "\\fn \\l_a_tl").text == "\\fn{outer}"
+    assert expargs_test_drive(store, "exp_args:NV", "\\fn \\l_n_int").text == "\\fn{42}"
+    assert expargs_test_drive(store, "exp_args:NV", "\\fn \\l_flag_bool").text == "\\fn{\\c_true_bool}"
+    assert expargs_test_drive(store, "exp_args:NV", "\\fn \\l_toks_toks").text == "\\fn{tk}"
+    assert expargs_test_drive(store, "exp_args:NV", "\\fn \\l_ch_ch").text == "\\fn{A}"
+    assert expargs_test_drive(store, "exp_args:NV", "\\fn \\l_alias_tl").text == "\\fn{1}"
+    assert expargs_test_drive(store, "exp_args:NV", "\\fn \\c_empty_tl").text == "\\fn{}"
+    assert !expargs_test_drive(store, "exp_args:NV", "\\fn \\l_missing_tl").error.is_empty()
+    assert !expargs_test_drive(store, "exp_args:NV", "\\fn \\fn:n").error.is_empty()
+
+    tex_group_open(mut store)
+    tex_assign(mut store, TexBinding { name: "l_a_tl", kind: TEX_MACRO, body: "inner" }, false)
+    assert expargs_test_drive(store, "exp_args:Nv", "\\fn {l_a_tl}").text == "\\fn{inner}"
+    tex_group_close(mut store)
+    assert expargs_test_drive(store, "exp_args:Nv", "\\fn {l_a_tl}").text == "\\fn{outer}"
+
+    let joined = "\\fn{1}{2}"
+    let (full, next_pos, rem) = tex_expl_args_merge_tail(20, joined.len() + 3, joined)
+    assert full && next_pos == 23 && rem.is_empty()
+    let (full2, next_pos2, rem2) = tex_expl_args_merge_tail(20, "\\fn".len(), "\\fn{1}{2}{3}")
+    assert !full2 && next_pos2 == 20 && rem2 == "{1}{2}{3}"
+}
+
+test "explargs drives Ne, Nee, No, Nf, Nc, Nno, Ncc, co, and f-stop semantics" {
+    let store = TexStore {}
+    expargs_test_enable_syntax(mut store)
+    tex_assign(mut store, TexBinding { name: "l_test_int", kind: TEX_COUNT, value: 7 }, true)
+    tex_assign(mut store, TexBinding { name: "l_testii_int", kind: TEX_COUNT, value: 2 }, true)
+    tex_assign(mut store, TexBinding { name: "outer_tl", kind: TEX_MACRO, body: "\\inner_tl" }, true)
+    tex_assign(mut store, TexBinding { name: "inner_tl", kind: TEX_MACRO, body: "val" }, true)
+    tex_assign(mut store, TexBinding { name: "name_tl", kind: TEX_MACRO, body: "target_fn:n" }, true)
+
+    let r_ne = expargs_test_drive(store, "exp_args:Ne", "\\hook_new:n{\\int_use:N\\l_test_int}")
+    assert r_ne.error.is_empty() && r_ne.expand && r_ne.text == "\\hook_new:n{7}"
+
+    let r_nee = expargs_test_drive(store, "exp_args:Nee",
+        "\\hook_gput_code:nnn{\\int_use:N\\l_test_int}{\\int_use:N\\l_testii_int xx}{body}")
+    assert r_nee.error.is_empty() && r_nee.text == "\\hook_gput_code:nnn{7}{2xx}"
+
+    // o-expansion must expand only once and must not skip leading space token (~).
+    let r_no = expargs_test_drive(store, "exp_args:No", "\\fn\\outer_tl")
+    assert r_no.error.is_empty() && r_no.text == "\\fn{\\inner_tl}"
+    let r_no_space = expargs_test_drive(store, "exp_args:No", "\\fn{~\\outer_tl}")
+    assert r_no_space.error.is_empty() && r_no_space.text == "\\fn{~\\outer_tl}"
+    let r_no_boundary = tex_expl_args_replace_once(store, "\\outer_tl x", 0, 9, 9, "\\inner_tl")
+    assert r_no_boundary == "\\inner_tl x"
+    let h_comment = tex_expl_args_head(store, "%ignored\n\\outer_tl")
+    assert h_comment.ok && h_comment.name == "outer_tl"
+
+    let r_nno = expargs_test_drive(store, "exp_args:Nno", "\\fn{\\outer_tl}\\outer_tl")
+    assert r_nno.error.is_empty() && r_nno.text == "\\fn{\\outer_tl}{\\inner_tl}"
+
+    let r_nc = expargs_test_drive(store, "exp_args:Nc", "\\cs_use:N{\\name_tl}")
+    assert r_nc.error.is_empty() && r_nc.text == "\\cs_use:N\\target_fn:n"
+
+    let r_ncc = expargs_test_drive(store, "exp_args:Ncc", "\\cs_eq:NN{a_fn}{b_fn}")
+    assert r_ncc.error.is_empty() && r_ncc.text == "\\cs_eq:NN\\a_fn\\b_fn"
+
+    let r_co = expargs_test_drive(store, "exp_args:co", "{\\name_tl}\\outer_tl")
+    assert r_co.error.is_empty() && r_co.text == "\\target_fn:n{\\inner_tl}"
+
+    // f-expansion expands leading chain until unexpandable, swallows spaces and \exp_stop_f:.
+    let r_nf_chain = expargs_test_drive(store, "exp_args:Nf", "\\fn{~\\space\\use:n{\\outer_tl}\\outer_tl}")
+    assert r_nf_chain.error.is_empty() && r_nf_chain.text == "\\fn{val\\outer_tl}"
+
+    let r_nf_stop = expargs_test_drive(store, "exp_args:Nf", "\\fn{\\use_none:n{x}\\exp_stop_f:\\outer_tl}")
+    assert r_nf_stop.error.is_empty() && r_nf_stop.text == "\\fn{\\outer_tl}"
+
+    let r_nf_not = expargs_test_drive(store, "exp_args:Nf", "\\fn{\\exp_not:n{\\outer_tl}\\outer_tl}")
+    assert r_nf_not.error.is_empty() && r_nf_not.text == "\\fn{\\outer_tl\\outer_tl}"
+
+    let r_nf_str = expargs_test_drive(store, "exp_args:Nf", "\\fn{\\tl_to_str:n{abc}\\outer_tl}")
+    assert r_nf_str.error.is_empty() && r_nf_str.text == "\\fn{abc\\outer_tl}"
+
+    let r_nf_empty_not = expargs_test_drive(store, "exp_args:Nf", "\\fn{\\exp_not:n{}\\outer_tl}")
+    assert r_nf_empty_not.error.is_empty() && r_nf_empty_not.text == "\\fn{val}"
+}

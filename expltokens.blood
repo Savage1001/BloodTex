@@ -7,6 +7,8 @@ pub struct TexExplResult {
     pub next: u64 = 0,
     pub text: str = "",
     pub expand: bool = false,
+    // Re-evaluate an integer loop after expanding this iteration's body.
+    pub repeat_cmd: str = "",
     pub error: str = "",
 }
 
