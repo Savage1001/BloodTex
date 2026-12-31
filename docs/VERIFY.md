@@ -86,6 +86,32 @@ Per-case artifacts written under `<OutputRoot>\<case-id>\`:
 
 The runner records outcomes for the selected executable and test sources. Keep the toolchain version, the report files, and any failed case directories together. The manifest tracks fixtures, so its status fields alone do not describe a current build. Passing the corpus still leaves typography, package semantics and application integration to the separate comparisons above.
 
+## LaTeX2e upstream-test harness
+
+[tests/verify_latex2e.py](../tests/verify_latex2e.py) discovers `.lvt` files in a complete `latex3/latex2e` checkout without modifying that checkout. Each case is staged in separate reference and BloodTex workspaces. A custom compatibility shim replaces `regression-test.tex` in the staged workspaces and is identified as a BloodTex modification. Disabled/broken/unused directories, non-standalone files and legacy `test2e` inputs are reported as skipped with explicit reasons.
+
+```powershell
+python tests/verify_latex2e.py --self-test
+python tests/verify_latex2e.py --upstream <path\to\latex2e> --bloodtex .\bloodtex.exe --reference pdflatex --output .\out\latex2e --jobs 8
+```
+
+The runner requires PyMuPDF and the selected reference engine. Use `--list` or `--dry-run` to inspect selection, `--case` / `--category` / `--limit` to filter, and `--passes` to override the automatic pass counts. Automatic counts follow the upstream defaults and config overrides: base 2, `latex-lab` 4 with per-directory overrides, and tools 3. It writes `results.json` and `results.md` under the output directory. Per-pass output goes directly to log files; timeouts terminate the whole process tree so a Windows TeX child process cannot leave the harness blocked on a pipe.
+
+Engine-specific directories can be rerun with the appropriate reference engine:
+
+```powershell
+python tests/verify_latex2e.py --upstream <path\to\latex2e> --reference lualatex --category testfiles-math-luatex --category testfiles-table-luatex --category testfiles-OR-luatex --output .\out\latex2e-luatex
+python tests/verify_latex2e.py --upstream <path\to\latex2e> --reference xelatex --category testfiles-TU --output .\out\latex2e-xelatex
+```
+
+Each pass must exit successfully. When the reference produces a PDF, the harness compares page counts and normalized extracted text. When the reference produces no PDF, it compares BloodTex's marked test log with the upstream `.tlg` after removing the l3build header and honoring explicit `\OMIT` and `\TIMO` sections. Missing expectations or markers leave the case unscored. The custom shim implements a subset of the regression macros, so this runner measures compatibility with staged inputs.
+
+`bloodtex_compile_rate` and `full_parity_rate` use executed cases. `comparable_parity_rate` covers readable PDF pairs with non-empty text. Skips are reported separately. Failed, reference-failed, and unscored cases give the runner a nonzero exit status.
+
+## Historical LaTeX2e baseline before log comparison
+
+The combined report in `out/latex2e-combined` uses pdfLaTeX for the main run and engine-specific LuaLaTeX/XeLaTeX reruns. At upstream commit `f8c92e1fff43980d57d4dfb27278b8cfc2f013d1`, 1,597 `.lvt` files were discovered; 616 were executable and 981 were skipped. BloodTex 0.0.11 produced **0 passes**: 61 failed, 555 reference-failed, and `not_comparable=0`. BloodTex compiled 1 of 616 cases (0.16%); full parity was 0.00% and comparable parity was 0.00% (0 of 1 comparable case). LuaLaTeX reference cases timed out with empty logs, so they are not evidence of parity. `parity_claimed` remains false.
+
 ## Historical runner notes for Blood 0.0.21 and 0.0.22
 
 - **Prior isolated Blood `0.0.21` findings (not `0.0.22` verification)**:

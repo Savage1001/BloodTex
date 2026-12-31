@@ -47,6 +47,141 @@ def verify(exe, root):
     record = (output / "chapter.fls").read_text(encoding="utf-8").replace("\\", "/")
     for entry in ["INPUT main.tex", "INPUT part.tex", "OUTPUT build output/chapter.pdf"]:
         assert entry in record, record
+
+    # Job names are expanded while resolving file names, including nested
+    # inputs and the include-only list, before the document is typeset.
+    (root / "job-input.tex").write_text(
+        r"\documentclass{article}\includeonly{\jobname-selected}"
+        r"\begin{document}\input{\jobname-parent}"
+        r"\include{\jobname-selected}\include{\jobname-excluded}"
+        r"\IfFileExists{\jobname-present.tex}{Found.}{Missing.}"
+        r"\end{document}", encoding="utf-8")
+    (root / "chapter-parent.tex").write_text(
+        r"Parent. \input{\jobname-child}", encoding="utf-8")
+    (root / "chapter-child.tex").write_text("Nested.", encoding="utf-8")
+    (root / "chapter-selected.tex").write_text("Selected.", encoding="utf-8")
+    (root / "chapter-excluded.tex").write_text("Excluded.", encoding="utf-8")
+    (root / "chapter-present.tex").write_text("Present.", encoding="utf-8")
+    run("-jobname=chapter", "-recorder", "job-input.tex")
+    with mu.open(root / "chapter.pdf") as doc:
+        job_text = " ".join(" ".join(page.get_text().split()) for page in doc)
+    assert all(value in job_text for value in ("Parent.", "Nested.", "Selected.", "Found.")), job_text
+    assert "Excluded." not in job_text and "Missing." not in job_text, job_text
+    job_record = (root / "chapter.fls").read_text(encoding="utf-8").replace("\\", "/")
+    assert "INPUT chapter-child.tex" in job_record, job_record
+    assert "INPUT chapter-excluded.tex" not in job_record, job_record
+
+    log_source = root / "typeout.tex"
+    log_source.write_text(
+        r"\documentclass{article}\begin{document}"
+        r"\def\messagevalue{expanded}\typeout{Regression: \messagevalue}"
+        r"Visible text.\end{document}", encoding="utf-8"
+    )
+    run(log_source.name)
+    assert "Regression: expanded" in log_source.with_suffix(".log").read_text(encoding="utf-8")
+    with mu.open(log_source.with_suffix(".pdf")) as doc:
+        assert "Regression:" not in doc[0].get_text()
+
+    generated_source = root / "generated-input.tex"
+    generated_source.write_text(
+        r"\documentclass{article}" "\n"
+        r"\begin{filecontents*}{\jobname-part.tex}" "\n"
+        "Generated text.\n"
+        r"\end{filecontents*}" "\n"
+        r"\begin{document}\input{\jobname-part}\end{document}",
+        encoding="utf-8",
+    )
+    run("-jobname=generated", generated_source.name)
+    part = root / "generated-part.tex"
+    assert part.read_text(encoding="utf-8") == "Generated text.\n"
+    with mu.open(root / "generated.pdf") as doc:
+        assert "Generated text." in doc[0].get_text()
+    part.write_text("Keep this file.\n", encoding="utf-8")
+    run("-jobname=generated", generated_source.name)
+    assert part.read_text(encoding="utf-8") == "Keep this file.\n"
+
+    hook_source = root / "include-hooks.tex"
+    hook_source.write_text(
+        r"\documentclass{article}\includeonly{hook-present,hook-missing}"
+        r"\AddToHook{include/before}{\typeout{before include}}"
+        r"\AddToHook{include/after}{\typeout{after include}}"
+        r"\AddToHook{include/hook-excluded/excluded}{\typeout{excluded include}}"
+        r"\begin{document}\include{hook-present}\include{hook-excluded}"
+        r"\include{hook-missing}\end{document}", encoding="utf-8"
+    )
+    (root / "hook-present.tex").write_text(r"\typeout{inside include}Body.", encoding="utf-8")
+    run(hook_source.name)
+    hook_log = hook_source.with_suffix(".log").read_text(encoding="utf-8")
+    expected = ("before include\n(hook-present.tex\ninside include\n)\nafter include\nexcluded include\n"
+                "before include\nNo file hook-missing.tex.\nafter include")
+    assert expected in hook_log, hook_log
+
+    expl_source = root / "expl-syntax.tex"
+    expl_source.write_text(
+        r"\documentclass{article}" "\n"
+        r"\ExplSyntaxOn\cs_set:Npn \sample_message:n #1 {Hello~#1}" "\n"
+        r"\ExplSyntaxOff\begin{document}Ordinary text." "\n"
+        r"\ExplSyntaxOn\typeout{\sample_message:n {world}}\ExplSyntaxOff" "\n"
+        r"\end{document}", encoding="utf-8",
+    )
+    run(expl_source.name)
+    expl_log = expl_source.with_suffix(".log").read_text(encoding="utf-8")
+    assert "Hello world" in expl_log, expl_log
+    with mu.open(expl_source.with_suffix(".pdf")) as doc:
+        assert "Ordinary text." in doc[0].get_text()
+
+    debug_source = root / "expl-debug.tex"
+    debug_source.write_text(
+        r"\documentclass{article}\begin{document}\ExplSyntaxOn"
+        r"\__kernel_deprecation_code:nn{\typeout{deprecation~on}}{\typeout{deprecation~off}}"
+        r"\debug_on:n{deprecation,check-declarations}"
+        r"\cs_set:Npn\sample_defined:{}\__kernel_chk_cs_exist:N\sample_defined:"
+        r"\debug_off:n{deprecation,check-declarations}"
+        r"\__kernel_chk_cs_exist:N\sample_missing:"
+        r"\ExplSyntaxOff Text.\end{document}", encoding="utf-8",
+    )
+    run(debug_source.name)
+    debug_log = debug_source.with_suffix(".log").read_text(encoding="utf-8")
+    assert "deprecation on\ndeprecation off" in debug_log, debug_log
+    debug_source.write_text(
+        r"\documentclass{article}\begin{document}\ExplSyntaxOn"
+        r"\debug_on:n{check-declarations}\__kernel_chk_cs_exist:N\sample_missing:"
+        r"\ExplSyntaxOff\end{document}", encoding="utf-8",
+    )
+    assert "has not been declared" in run(debug_source.name, fail=True)
+
+    named_hooks = root / "named-hooks.tex"
+    named_hooks.write_text(
+        r"\documentclass{article}\NewHook{demo}\AddToHook{demo}{\typeout{used hook}}"
+        r"\AtBeginDocument{\typeout{document begin}}\AtEndDocument{\typeout{document end}}"
+        r"\AddToHook{env/itemize/begin}{\typeout{list begin}}"
+        r"\AddToHook{env/itemize/end}{\typeout{list end}}"
+        r"\begin{document}\begin{itemize}\item List text.\UseHook{demo}"
+        r"\end{itemize}\end{document}", encoding="utf-8",
+    )
+    run(named_hooks.name)
+    hook_log = named_hooks.with_suffix(".log").read_text(encoding="utf-8")
+    assert "document begin\nlist begin\nused hook\nlist end\ndocument end" in hook_log, hook_log
+    named_hooks.write_text(
+        r"\documentclass{article}\NewHook{demo}"
+        r"\AddToHook{demo}[second]{\typeout{second}}"
+        r"\AddToHook{demo}[first]{\typeout{first}}"
+        r"\AddToHook{demo}[second]{\typeout{second again}}"
+        r"\DeclareHookRule{demo}{first}{before}{second}"
+        r"\begin{document}\LogHook{demo}\UseHook{demo}Text.\end{document}",
+        encoding="utf-8",
+    )
+    run(named_hooks.name)
+    hook_log = named_hooks.with_suffix(".log").read_text(encoding="utf-8")
+    assert "Hook 'demo' execution order: first, second\nfirst\nsecond\nsecond again" in hook_log
+    named_hooks.write_text(
+        r"\documentclass{article}\NewHook{demo}"
+        r"\AddToHook{demo}[a]{A}\AddToHook{demo}[b]{B}\AddToHook{demo}[c]{C}"
+        r"\DeclareHookRule{demo}{a}{before}{b}\DeclareHookRule{demo}{b}{before}{c}"
+        r"\DeclareHookRule{demo}{c}{before}{a}"
+        r"\begin{document}\UseHook{demo}\end{document}", encoding="utf-8",
+    )
+    assert "Cyclic ordering rules" in run(named_hooks.name, fail=True)
     old_pdf = (output / "chapter.pdf").read_bytes()
     run(*args, "-draftmode", "main.tex")
     assert old_pdf == (output / "chapter.pdf").read_bytes()
