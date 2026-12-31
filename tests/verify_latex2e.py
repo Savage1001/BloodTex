@@ -148,7 +148,9 @@ FIRSTAID_VER_RE = re.compile(
 REGISTER_ASSIGN_RE = re.compile(
     r"(\\[A-Za-z@_:]+)=\\(" + REGISTER_TYPES_RE + r")\d+"
 )
-INPUT_LINE_RE = re.compile(r"(on input line )\d+")
+INPUT_LINE_RE = re.compile(r"(on (?:input )?line )\d+")
+WRAPPED_MESSAGE_LINE_RE = re.compile(r"^(\([a-zA-Z0-9]+\)\s+)\d+\.$")
+STREAM_OPEN_RE = re.compile(r"^\\open(?:in|out)\d{1,2} = ")
 AT_LINES_RE = re.compile(r"(at lines )\d+(?:--\d+)?")
 L_DOT_LINE_RE = re.compile(r"^(l\.)\s*\d+ ?")
 PAREN_LOAD_START_RE = re.compile(
@@ -474,7 +476,7 @@ def stage_workspace(upstream, case, work, *, for_reference=False):
         copy_module_files(module_dir, work, boundary_root=upstream_root)
     copy_module_files(upstream / "required" / "firstaid", work, boundary_root=upstream_root)
 
-    protected = {"regression-test.tex", "regression-test.cfg"} if for_reference else ()
+    protected = {"regression-test.tex", "regression-test.cfg", input_name, source.name}
     for source_file in sorted(source.parent.iterdir()):
         if not source_file.is_file() or source_file.is_symlink():
             continue
@@ -487,14 +489,14 @@ def stage_workspace(upstream, case, work, *, for_reference=False):
         copy_file(source_file, work / source_file.name, boundary_root=upstream_root)
     copy_tree(source.parent / "helpers", work / "helpers", boundary_root=upstream_root)
     copy_tree(source.parent / "support", work / "support", boundary_root=upstream_root)
+    # Some documents inspect their own .lvt file, e.g. with \GetFileInfo.
+    # Stage the original source under its own name alongside the .tex driver.
+    copy_file(source, work / source.name, boundary_root=upstream_root)
+    for folder in ("helpers", "support"):
+        _flatten_support_dir(
+            source.parent / folder, work, upstream_root, protected_names=protected
+        )
     if for_reference:
-        # Match l3build testsuppdir by also exposing helper/support files at cwd.
-        _flatten_support_dir(
-            source.parent / "helpers", work, upstream_root, protected_names=protected
-        )
-        _flatten_support_dir(
-            source.parent / "support", work, upstream_root, protected_names=protected
-        )
         for name in ("regression-test.tex", "regression-test.cfg"):
             upstream_file = support_dir / name
             if upstream_file.is_file() and not upstream_file.is_symlink():
@@ -726,8 +728,9 @@ def run_engine(engine, staged, reference, passes, timeout, *,
                if reference else None)
     for index in range(passes):
         if reference:
+            flag = "--" if reference_engine_key(resolved) == "luatex" else "-"
             command = [str(resolved), *options,
-                       f"-output-directory={work_dir}", input_name]
+                       f"{flag}output-directory={work_dir}", input_name]
         else:
             command = [str(resolved), input_name, "-o", str(staged["pdf"])]
         log = work_dir / f"pass{index + 1}.txt"
@@ -747,7 +750,7 @@ def run_engine(engine, staged, reference, passes, timeout, *,
             if not (reference and returncode == 1 and diagnostic_check
                     and diagnostic_check({"passes": records}, index + 1)):
                 break
-            records[-1]["verified_diagnostic_exit"] = True
+            records[-1]["diagnostic_exit"] = True
     ok = len(records) == passes and all(
         not item["timed_out"] and item["exit_code"] == 0 for item in records
     )
@@ -894,6 +897,7 @@ def normalize_l3build_line(line, work_dir=None):
     line = FIRSTAID_VER_RE.sub(r"\1....-..-..\2...", line)
     line = REGISTER_ASSIGN_RE.sub(r"\1=\\\2...", line)
     line = INPUT_LINE_RE.sub(r"\1...", line)
+    line = WRAPPED_MESSAGE_LINE_RE.sub(r"\1....", line)
     line = AT_LINES_RE.sub(r"\1...", line)
     line = L_DOT_LINE_RE.sub(r"\1 ...", line)
     line = FILE_TOKEN_PATH_RE.sub(lambda m: _normalize_path_match(m, work_dir_norm), line)
@@ -902,7 +906,10 @@ def normalize_l3build_line(line, work_dir=None):
 
 def normalize_l3build_lines(lines, work_dir=None, unwrap=False):
     working = _unwrap_tex_log_lines(lines) if unwrap else list(lines)
-    normalized = [normalize_l3build_line(line, work_dir=work_dir) for line in working]
+    # l3build's killcheck removes engine stream-open tracing. Keep actual
+    # file-load records, user output and diagnostics about opening files.
+    normalized = [normalize_l3build_line(line, work_dir=work_dir)
+                  for line in working if not STREAM_OPEN_RE.match(line)]
     normalized = _join_adjacent_paren_loads(normalized)
     # l3build-check.lua discards space-only TeX context padding, including
     # between diagnostics. Preserve all whitespace on nonempty records.
@@ -1122,7 +1129,7 @@ def _classify_reference_failure(reference_run, reference_pdf, expected_diagnosti
     return ""
 
 
-def matches_diagnostic_run(run, passes, staged, expectation, diagnostics):
+def matches_diagnostic_run(run, passes, staged, expectation, diagnostics, *, settling=False):
     r"""Accept TeX's exit 1 only for a complete, verified diagnostic transcript.
 
     In nonstop mode even a successful \show operation sets TeX's error
@@ -1146,6 +1153,14 @@ def matches_diagnostic_run(run, passes, staged, expectation, diagnostics):
         return False
     if not diagnostics.get("has_error") and re.search(r"(?m)^!", log):
         return False
+    if settling:
+        # Some diagnostics occur on every pass, while last-page numbers
+        # and labels depend on the previous aux file. Allow another pass
+        # only after a complete diagnostic run. This never awards a pass.
+        lines, err = extract_marked_log_lines(path)
+        if err or lines is None:
+            return False
+        return any(line.startswith(("! ", "> ")) for line in lines)
     return compare_upstream_log_detailed(expectation, path, staged["work"])["match"] is True
 
 
@@ -1234,7 +1249,8 @@ def run_case(upstream, case, output_root, reference, bloodtex, passes, timeout, 
         if passes > 1 and (expected_diagnostics["has_error"] or expected_diagnostics["has_show"]):
             def check_diagnostic(run, count):
                 return matches_diagnostic_run(
-                    run, count, reference_staged, tlg_path, expected_diagnostics
+                    run, count, reference_staged, tlg_path, expected_diagnostics,
+                    settling=count < passes,
                 )
             ref_kwargs["diagnostic_check"] = check_diagnostic
         reference_run = run_engine(
@@ -1318,6 +1334,10 @@ def run_case(upstream, case, output_root, reference, bloodtex, passes, timeout, 
     except Exception as error:
         result["errors"].append(str(error))
         result["status"] = "failed"
+    if "workspace" in result:
+        # Persist completed cases even if the caller interrupts a long run.
+        # A new run always stages a fresh workspace and reruns both engines.
+        (case_dir / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
 
 

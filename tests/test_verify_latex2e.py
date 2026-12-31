@@ -40,6 +40,16 @@ def _make_log(path, body, start_header=False):
 
 
 class DiagnosticExitTests(unittest.TestCase):
+    def test_stream_records_and_wrapped_diagnostic_lines(self):
+        self.assertEqual(v.normalize_l3build_lines([
+            r"\openout15 = `x.tex'.", r"\openin1 = `sample.sty'.",
+            "LaTeX Warning: Page 33 on line 12.", "(hooks)          123.",
+            "File opened on input line 7", r"\openout123 = kept", r"literal \openin1 = kept",
+        ]), [
+            "LaTeX Warning: Page 33 on line ....", "(hooks)          ....",
+            "File opened on input line ...", r"\openout123 = kept", r"literal \openin1 = kept",
+        ])
+
     def test_nonzero_reference_needs_a_complete_matching_diagnostic(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

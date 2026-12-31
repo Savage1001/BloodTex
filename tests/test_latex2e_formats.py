@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -32,6 +34,43 @@ def _make_minimal_upstream(root: Path) -> Path:
         "% ini\n", encoding="utf-8"
     )
     return root
+
+
+def _make_minimal_icc(
+    total_size: int = 128,
+    *,
+    declared_size: int | None = None,
+    color_space: bytes = b"RGB ",
+    signature: bytes = b"acsp",
+    dev_class: bytes = b"mntr",
+    pcs: bytes = b"XYZ ",
+) -> bytes:
+    buf = bytearray(total_size)
+    size_value = total_size if declared_size is None else declared_size
+    if len(buf) >= 4:
+        struct.pack_into(">I", buf, 0, size_value)
+    if len(buf) >= 16:
+        buf[12:16] = dev_class
+    if len(buf) >= 20:
+        buf[16:20] = color_space
+    if len(buf) >= 24:
+        buf[20:24] = pcs
+    if len(buf) >= 40:
+        buf[36:40] = signature
+    return bytes(buf)
+
+
+def _make_unpacked_bundles(root: Path) -> tuple[Path, Path, dict[str, Path]]:
+    base_dir = root / "unpack" / "base"
+    support_dir = root / "support"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    support_dir.mkdir(parents=True, exist_ok=True)
+    bundles: dict[str, Path] = {}
+    for spec in lf.REQUIRED_BUNDLES:
+        bdir = root / "unpack" / spec.name
+        bdir.mkdir(parents=True, exist_ok=True)
+        bundles[spec.name] = bdir
+    return base_dir, support_dir, bundles
 
 
 class FormatSpecAndEnvTests(unittest.TestCase):
@@ -298,6 +337,383 @@ class ValidationAndSecurityTests(unittest.TestCase):
         d3 = lf._format_input_digest({**base_hashes, "base": "changed"}, fp1)
         self.assertNotEqual(d1, d2)
         self.assertNotEqual(d1, d3)
+
+    def test_format_input_digest_refreshes_policy_from_legacy_nonrecursive(self):
+        base_hashes = {
+            "base": "a",
+            "bundle:firstaid": "b",
+            "support": "c",
+            "texmf_format_inputs": "d",
+        }
+        fp = {"path": "C:/bin/pdftex.exe", "size": 100, "mtime_ns": 1, "version": "4.23"}
+        legacy_payload = {
+            "schema_version": lf.SCHEMA_VERSION,
+            "base": base_hashes["base"],
+            "firstaid": base_hashes["bundle:firstaid"],
+            "support": base_hashes["support"],
+            "texmf_format_inputs": base_hashes["texmf_format_inputs"],
+            "binary": fp,
+            "policy": "openin_any=p;openout_any=p;strict_initex",
+        }
+        legacy_digest = hashlib.sha256(
+            json.dumps(legacy_payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        current_digest = lf._format_input_digest(base_hashes, fp)
+        self.assertIn("l3packages_recursive=1", lf.FORMAT_POLICY)
+        self.assertNotEqual(current_digest, legacy_digest)
+
+    def test_l3packages_enumerated_recursively_at_initex_and_runtime_without_reparse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            upstream = _make_minimal_upstream(tmp_path / "upstream")
+            for bundle in lf.REQUIRED_BUNDLES:
+                bsrc = upstream.joinpath(*bundle.src_rel)
+                bsrc.mkdir(parents=True, exist_ok=True)
+                for ins_file in bundle.ins_files:
+                    (bsrc / ins_file).write_text("% ins\n", encoding="utf-8")
+            l3pkg = upstream / "texmf" / "tex" / "latex" / "l3packages"
+            xparse = l3pkg / "xparse"
+            xtemplate = l3pkg / "xtemplate"
+            nested = xtemplate / "sub"
+            reparse_dir = l3pkg / "evil_junction"
+            for d in (xparse, xtemplate, nested, reparse_dir):
+                d.mkdir(parents=True)
+            base_dir, support_dir, bundles = _make_unpacked_bundles(tmp_path / "cache")
+
+            orig_is_reparse = lf._is_reparse_or_symlink
+            reparse_resolved = reparse_dir.resolve()
+
+            def fake_is_reparse(path: Path) -> bool:
+                try:
+                    if Path(os.path.abspath(path)).resolve() == reparse_resolved:
+                        return True
+                except OSError:
+                    pass
+                return orig_is_reparse(path)
+
+            with mock.patch.object(lf, "_is_reparse_or_symlink", side_effect=fake_is_reparse):
+                initex_tex, _ = lf._format_initex_search_paths(
+                    upstream, base_dir, bundles["firstaid"], support_dir
+                )
+                initex_resolved = {p.resolve() for p in initex_tex}
+                for expected in (l3pkg, xparse, xtemplate, nested):
+                    self.assertIn(expected.resolve(), initex_resolved)
+                self.assertNotIn(reparse_resolved, initex_resolved)
+
+                for engine in ("pdftex", "luatex", "xetex"):
+                    with self.subTest(engine=engine):
+                        rt_tex, _ = lf._runtime_search_paths(
+                            upstream, engine, base_dir, support_dir, bundles
+                        )
+                        for expected in (l3pkg, xparse, xtemplate, nested):
+                            self.assertIn(expected.resolve(), rt_tex)
+                        self.assertNotIn(reparse_resolved, rt_tex)
+
+    def test_expand_tree_dirs_rejects_boundary_escape_and_reparse_ancestors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            upstream = _make_minimal_upstream(tmp_path / "upstream")
+            outside = tmp_path / "outside"
+            outside.mkdir()
+            l3pkg = upstream / "texmf" / "tex" / "latex" / "l3packages"
+            xparse = l3pkg / "xparse"
+            xparse.mkdir(parents=True)
+
+            # Outside boundary must return empty.
+            self.assertEqual(lf._expand_tree_dirs(outside, boundary=upstream), [])
+
+            orig_is_reparse = lf._is_reparse_or_symlink
+
+            # Reparse intermediate directory between upstream and l3packages.
+            latex_parent = upstream / "texmf" / "tex" / "latex"
+            with mock.patch.object(
+                lf,
+                "_is_reparse_or_symlink",
+                side_effect=lambda p: Path(os.path.abspath(p)) == Path(os.path.abspath(latex_parent))
+                or orig_is_reparse(p),
+            ):
+                self.assertEqual(lf._expand_tree_dirs(l3pkg, boundary=upstream), [])
+
+            # Reparse root directory itself.
+            with mock.patch.object(
+                lf,
+                "_is_reparse_or_symlink",
+                side_effect=lambda p: Path(os.path.abspath(p)) == Path(os.path.abspath(l3pkg))
+                or orig_is_reparse(p),
+            ):
+                self.assertEqual(lf._expand_tree_dirs(l3pkg, boundary=upstream), [])
+                self.assertEqual(
+                    lf._hash_selected_files(l3pkg, recursive=True),
+                    lf._hash_selected_files(tmp_path / "does-not-exist", recursive=True),
+                )
+
+    def test_srgb_icc_validation_accepts_valid_and_rejects_invalid(self):
+        valid = _make_minimal_icc(256)
+        self.assertTrue(lf._is_valid_srgb_icc_bytes(valid))
+        self.assertFalse(lf._is_valid_srgb_icc_bytes(b""))
+        self.assertFalse(lf._is_valid_srgb_icc_bytes(_make_minimal_icc(64)))
+        self.assertFalse(
+            lf._is_valid_srgb_icc_bytes(_make_minimal_icc(256, declared_size=512))
+        )
+        self.assertFalse(
+            lf._is_valid_srgb_icc_bytes(_make_minimal_icc(256, color_space=b"CMYK"))
+        )
+        self.assertFalse(
+            lf._is_valid_srgb_icc_bytes(_make_minimal_icc(256, color_space=b"GRAY"))
+        )
+        self.assertFalse(
+            lf._is_valid_srgb_icc_bytes(_make_minimal_icc(256, signature=b"NOPE"))
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            icm = tmp_path / "sRGB Color Space Profile.icm"
+            icm.write_bytes(valid)
+            result = lf._read_verified_srgb_icc(icm)
+            self.assertIsNotNone(result)
+            data, digest = result
+            self.assertEqual(data, valid)
+            self.assertEqual(digest, hashlib.sha256(valid).hexdigest())
+
+            # Wrong extension rejected.
+            wrong_ext = tmp_path / "profile.txt"
+            wrong_ext.write_bytes(valid)
+            self.assertIsNone(lf._read_verified_srgb_icc(wrong_ext))
+
+            # Directory rejected.
+            dir_icm = tmp_path / "dir.icm"
+            dir_icm.mkdir()
+            self.assertIsNone(lf._read_verified_srgb_icc(dir_icm))
+
+            # Corrupted bytes rejected.
+            bad_icm = tmp_path / "bad.icm"
+            bad_icm.write_bytes(_make_minimal_icc(256, signature=b"bad!"))
+            self.assertIsNone(lf._read_verified_srgb_icc(bad_icm))
+
+            # Oversized profile rejected.
+            oversized = tmp_path / "big.icm"
+            oversized.write_bytes(b"\x00" * (lf.MAX_ICC_PROFILE_SIZE + 1))
+            self.assertIsNone(lf._read_verified_srgb_icc(oversized))
+
+            # Reparse point rejected.
+            with mock.patch.object(lf, "_is_reparse_or_symlink", return_value=True):
+                self.assertIsNone(lf._read_verified_srgb_icc(icm))
+
+    def test_find_windows_srgb_profile_graceful_skip_and_trust_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            color_dir = tmp_path / "System32" / "spool" / "drivers" / "color"
+            color_dir.mkdir(parents=True)
+            icm = color_dir / lf.WINDOWS_SRGB_PROFILE_NAME
+            icm.write_bytes(_make_minimal_icc(256))
+
+            # Non-Windows gracefully skips.
+            with mock.patch.object(lf.os, "name", "posix"):
+                self.assertIsNone(lf._find_windows_srgb_profile({"SystemRoot": str(tmp_path)}))
+
+            # Simulate Windows lookup with trusted SystemRoot.
+            with mock.patch.object(lf.os, "name", "nt"):
+                self.assertEqual(
+                    lf._find_windows_srgb_profile({"SystemRoot": str(tmp_path)}),
+                    icm.resolve(),
+                )
+                self.assertIsNone(lf._find_windows_srgb_profile({}))
+                self.assertIsNone(lf._find_windows_srgb_profile({"SystemRoot": "relative/path"}))
+                self.assertIsNone(
+                    lf._find_windows_srgb_profile({"SystemRoot": f"{tmp_path}{os.pathsep}evil"})
+                )
+                self.assertIsNone(
+                    lf._find_windows_srgb_profile({"SystemRoot": f"{tmp_path}\n"})
+                )
+                # Reparse point anywhere on the Windows profile path is skipped.
+                orig_is_reparse = lf._is_reparse_or_symlink
+                with mock.patch.object(
+                    lf,
+                    "_is_reparse_or_symlink",
+                    side_effect=lambda p: Path(os.path.abspath(p)) == Path(os.path.abspath(color_dir))
+                    or orig_is_reparse(p),
+                ):
+                    self.assertIsNone(lf._find_windows_srgb_profile({"SystemRoot": str(tmp_path)}))
+
+    def test_stage_srgb_icc_stages_reuses_updates_and_skips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            managed = tmp_path / "cache" / lf.MANAGED_DIR_NAME
+            managed.mkdir(parents=True)
+            src = tmp_path / lf.WINDOWS_SRGB_PROFILE_NAME
+            v1 = _make_minimal_icc(256)
+            v2 = _make_minimal_icc(384)
+            src.write_bytes(v1)
+            manifest: dict[str, object] = {}
+
+            # Stage initial valid ICC.
+            with mock.patch.object(lf, "_find_windows_srgb_profile", return_value=src.resolve()):
+                icc_dir = lf._stage_srgb_icc(managed, manifest)
+            self.assertEqual(icc_dir, (managed / lf.ICC_DIR_NAME).resolve())
+            staged_file = icc_dir / lf.SRGB_ICC_NAME
+            self.assertTrue(staged_file.is_file())
+            self.assertEqual(staged_file.read_bytes(), v1)
+            self.assertEqual(manifest["icc"]["sha256"], hashlib.sha256(v1).hexdigest())
+            self.assertEqual(manifest["icc"]["size"], len(v1))
+            self.assertEqual(manifest["icc"]["file"], lf.SRGB_ICC_NAME)
+
+            # Reuse cache without replacing directory when hash matches.
+            with mock.patch.object(lf, "_find_windows_srgb_profile", return_value=src.resolve()):
+                with mock.patch.object(lf, "_safe_replace_dir") as replace_spy:
+                    reused = lf._stage_srgb_icc(managed, manifest)
+            self.assertEqual(reused, icc_dir)
+            replace_spy.assert_not_called()
+
+            # Re-stage when cached file is tampered with on disk.
+            staged_file.write_bytes(_make_minimal_icc(256, signature=b"evil"))
+            with mock.patch.object(lf, "_find_windows_srgb_profile", return_value=src.resolve()):
+                restaged = lf._stage_srgb_icc(managed, manifest)
+            self.assertEqual(restaged, icc_dir)
+            self.assertEqual(staged_file.read_bytes(), v1)
+
+            # Update cache when source profile changes.
+            src.write_bytes(v2)
+            with mock.patch.object(lf, "_find_windows_srgb_profile", return_value=src.resolve()):
+                updated = lf._stage_srgb_icc(managed, manifest)
+            self.assertEqual(updated, icc_dir)
+            self.assertEqual(staged_file.read_bytes(), v2)
+            self.assertEqual(manifest["icc"]["sha256"], hashlib.sha256(v2).hexdigest())
+
+            # Graceful skip when unavailable clears stale manifest metadata.
+            with mock.patch.object(lf, "_find_windows_srgb_profile", return_value=None):
+                skipped = lf._stage_srgb_icc(managed, manifest)
+            self.assertIsNone(skipped)
+            self.assertNotIn("icc", manifest)
+
+            # Graceful skip when source fails verification.
+            src.write_bytes(b"not-an-icc")
+            manifest["icc"] = {"stale": True}
+            with mock.patch.object(lf, "_find_windows_srgb_profile", return_value=src.resolve()):
+                self.assertIsNone(lf._stage_srgb_icc(managed, manifest))
+            self.assertNotIn("icc", manifest)
+
+            # Refuses tampered reparse-point managed icc directory.
+            src.write_bytes(v1)
+            orig_is_reparse = lf._is_reparse_or_symlink
+            with mock.patch.object(lf, "_find_windows_srgb_profile", return_value=src.resolve()):
+                with mock.patch.object(
+                    lf,
+                    "_is_reparse_or_symlink",
+                    side_effect=lambda p: Path(os.path.abspath(p)) == Path(os.path.abspath(icc_dir))
+                    or orig_is_reparse(p),
+                ):
+                    with self.assertRaises(lf.FormatBuildError):
+                        lf._stage_srgb_icc(managed, manifest)
+
+    def test_runtime_search_paths_include_icc_dir_only_in_tex_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            upstream = _make_minimal_upstream(tmp_path / "upstream")
+            base_dir, support_dir, bundles = _make_unpacked_bundles(tmp_path / "cache")
+            icc_dir = tmp_path / "cache" / lf.MANAGED_DIR_NAME / lf.ICC_DIR_NAME
+            icc_dir.mkdir(parents=True)
+
+            for engine in ("pdftex", "luatex", "xetex"):
+                with self.subTest(engine=engine):
+                    tex_paths, lua_paths = lf._runtime_search_paths(
+                        upstream, engine, base_dir, support_dir, bundles, icc_dir=icc_dir
+                    )
+                    self.assertIn(icc_dir.resolve(), tex_paths)
+                    self.assertNotIn(icc_dir.resolve(), lua_paths)
+
+            orig_is_reparse = lf._is_reparse_or_symlink
+            with mock.patch.object(
+                lf,
+                "_is_reparse_or_symlink",
+                side_effect=lambda p: Path(os.path.abspath(p)) == Path(os.path.abspath(icc_dir))
+                or orig_is_reparse(p),
+            ):
+                tex_paths, lua_paths = lf._runtime_search_paths(
+                    upstream, "pdftex", base_dir, support_dir, bundles, icc_dir=icc_dir
+                )
+                self.assertNotIn(icc_dir.resolve(), tex_paths)
+                self.assertNotIn(icc_dir.resolve(), lua_paths)
+
+    def test_prepare_formats_stages_icc_for_runtime_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            upstream = _make_minimal_upstream(tmp_path / "upstream")
+            for bundle in lf.REQUIRED_BUNDLES:
+                bsrc = upstream.joinpath(*bundle.src_rel)
+                bsrc.mkdir(parents=True, exist_ok=True)
+                for ins_file in bundle.ins_files:
+                    (bsrc / ins_file).write_text("% ins\n", encoding="utf-8")
+            l3pkg = upstream / "texmf" / "tex" / "latex" / "l3packages"
+            (l3pkg / "xparse").mkdir(parents=True)
+            (l3pkg / "xtemplate").mkdir(parents=True)
+            cache = tmp_path / "cache"
+            fake_bin = tmp_path / "pdftex.exe"
+            fake_bin.write_bytes(b"bin")
+            src_icm = tmp_path / lf.WINDOWS_SRGB_PROFILE_NAME
+            icc_bytes = _make_minimal_icc(256)
+            src_icm.write_bytes(icc_bytes)
+            initex_texinputs: list[str] = []
+
+            def fake_run(command, *, cwd, timeout, log_path, env, stdin_file=None):
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_path.write_text("ok\n", encoding="utf-8")
+                cmd_str = " ".join(command)
+                if "-ini" in command:
+                    initex_texinputs.append(env["TEXINPUTS"])
+                    (cwd / "pdflatex.fmt").write_bytes(b"fmt")
+                elif "unpack.ins" in cmd_str:
+                    (cwd / "latex.ltx").write_text("% ltx\n", encoding="utf-8")
+                return 0, False
+
+            with (
+                mock.patch.object(
+                    lf, "_resolve_engine_binary", return_value=(fake_bin.resolve(), True, "pdftex 1")
+                ),
+                mock.patch.object(lf, "_find_windows_srgb_profile", return_value=src_icm.resolve()),
+                mock.patch.object(lf, "_run_process", side_effect=fake_run),
+            ):
+                specs = lf.prepare_formats(upstream, cache, {"pdftex"}, timeout=30)
+
+            icc_dir = (cache / lf.MANAGED_DIR_NAME / lf.ICC_DIR_NAME).resolve()
+            self.assertEqual(len(initex_texinputs), 1)
+            self.assertNotIn(lf._to_tex_path(icc_dir), initex_texinputs[0])
+            self.assertIn(lf._to_tex_path((l3pkg / "xparse").resolve()), initex_texinputs[0])
+            self.assertIn(lf._to_tex_path((l3pkg / "xtemplate").resolve()), initex_texinputs[0])
+            self.assertIn(icc_dir, specs["pdftex"].tex_paths)
+            self.assertNotIn(icc_dir, specs["pdftex"].lua_paths)
+            self.assertIn((l3pkg / "xparse").resolve(), specs["pdftex"].tex_paths)
+            self.assertIn((l3pkg / "xtemplate").resolve(), specs["pdftex"].tex_paths)
+            self.assertEqual((icc_dir / lf.SRGB_ICC_NAME).read_bytes(), icc_bytes)
+            manifest = lf._load_manifest(cache / lf.MANAGED_DIR_NAME / lf.MANIFEST_NAME)
+            self.assertEqual(manifest["icc"]["sha256"], hashlib.sha256(icc_bytes).hexdigest())
+
+            # When unavailable on a subsequent call, gracefully skip ICC without rebuilding initex.
+            initex_texinputs.clear()
+            with (
+                mock.patch.object(
+                    lf, "_resolve_engine_binary", return_value=(fake_bin.resolve(), True, "pdftex 1")
+                ),
+                mock.patch.object(lf, "_find_windows_srgb_profile", return_value=None),
+                mock.patch.object(lf, "_run_process", side_effect=fake_run),
+            ):
+                specs_no_icc = lf.prepare_formats(upstream, cache, {"pdftex"}, timeout=30)
+            self.assertEqual(initex_texinputs, [])
+            self.assertNotIn(icc_dir, specs_no_icc["pdftex"].tex_paths)
+            manifest_after = lf._load_manifest(cache / lf.MANAGED_DIR_NAME / lf.MANIFEST_NAME)
+            self.assertNotIn("icc", manifest_after)
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only system sRGB profile probe")
+    def test_windows_system_srgb_profile_verifies_if_present(self):
+        src = lf._find_windows_srgb_profile()
+        if src is None:
+            self.skipTest("Windows sRGB Color Space Profile.icm unavailable")
+        verified = lf._read_verified_srgb_icc(src)
+        self.assertIsNotNone(verified)
+        data, digest = verified
+        self.assertEqual(len(digest), 64)
+        self.assertGreaterEqual(len(data), lf.MIN_ICC_PROFILE_SIZE)
+        self.assertEqual(data[16:20], b"RGB ")
+        self.assertEqual(data[36:40], b"acsp")
 
     def test_stage_support_skips_texlive_scripts(self):
         with tempfile.TemporaryDirectory() as tmp:

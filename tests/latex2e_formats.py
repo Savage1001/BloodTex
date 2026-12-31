@@ -27,6 +27,7 @@ from pathlib import Path
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import tempfile
 import threading
@@ -37,6 +38,12 @@ SCHEMA_VERSION = 1
 MANAGED_DIR_NAME = "_latex2e_formats"
 MANIFEST_NAME = "manifest.json"
 STAGING_PREFIX = ".staging-"
+FORMAT_POLICY = "openin_any=p;openout_any=p;strict_initex;l3packages_recursive=1"
+ICC_DIR_NAME = "icc"
+SRGB_ICC_NAME = "sRGB.icc"
+WINDOWS_SRGB_PROFILE_NAME = "sRGB Color Space Profile.icm"
+MIN_ICC_PROFILE_SIZE = 128
+MAX_ICC_PROFILE_SIZE = 1024 * 1024
 
 SUPPORTED_ENGINES: frozenset[str] = frozenset({"pdftex", "luatex", "xetex"})
 
@@ -455,7 +462,7 @@ def _sha256_file(path: Path) -> str:
 def _hash_selected_files(root: Path, patterns: Sequence[str] | None = None, *, recursive: bool = False, skip: frozenset[str] = frozenset()) -> str:
     """Hash relative paths and contents of matching non-symlink regular files."""
     digest = hashlib.sha256()
-    if not root.is_dir():
+    if _is_reparse_or_symlink(root) or not root.is_dir():
         digest.update(b"<missing>")
         return digest.hexdigest()
     boundary = root.resolve()
@@ -720,19 +727,237 @@ def _join_search_paths(paths: Iterable[Path], *, allow_system_fallback: bool) ->
     return joined
 
 
-def _expand_tree_dirs(root: Path) -> list[Path]:
-    """Return ``root`` plus all non-symlink descendant directories in sorted order."""
-    if not root.is_dir() or _is_reparse_or_symlink(root):
+def _expand_tree_dirs(root: Path, *, boundary: Path | None = None) -> list[Path]:
+    """Return ``root`` plus all non-symlink descendant directories in sorted order.
+
+    When ``boundary`` is given, refuse to traverse if ``root`` escapes
+    ``boundary`` or if any component from ``boundary`` through ``root`` is a
+    symlink or reparse point.
+    """
+    boundary_resolved: Path | None = None
+    if boundary is not None:
+        boundary_abs = Path(os.path.abspath(boundary))
+        root_abs = Path(os.path.abspath(root))
+        try:
+            rel = root_abs.relative_to(boundary_abs)
+        except ValueError:
+            return []
+        current = boundary_abs
+        if _is_reparse_or_symlink(current):
+            return []
+        for part in rel.parts:
+            current = current / part
+            if _is_reparse_or_symlink(current):
+                return []
+        try:
+            boundary_resolved = boundary_abs.resolve()
+        except OSError:
+            return []
+    if _is_reparse_or_symlink(root) or not root.is_dir():
         return []
-    result: list[Path] = [root.resolve()]
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        return []
+    if boundary_resolved is not None and not root_resolved.is_relative_to(boundary_resolved):
+        return []
+    result: list[Path] = [root_resolved]
     for cur, dirs, _files in os.walk(root, topdown=True, followlinks=False):
         dirs.sort()
         cur_path = Path(cur)
-        safe_dirs = [d for d in dirs if not _is_reparse_or_symlink(cur_path / d)]
+        safe_dirs: list[str] = []
+        for name in dirs:
+            candidate = cur_path / name
+            if _is_reparse_or_symlink(candidate):
+                continue
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(root_resolved):
+                continue
+            if boundary_resolved is not None and not resolved.is_relative_to(boundary_resolved):
+                continue
+            safe_dirs.append(name)
+            result.append(resolved)
         dirs[:] = safe_dirs
-        for name in safe_dirs:
-            result.append((cur_path / name).resolve())
     return result
+
+
+def _is_valid_srgb_icc_bytes(data: bytes) -> bool:
+    """Validate an ICC profile header for bounded size, RGB color space, and ``acsp``."""
+    length = len(data)
+    if not (MIN_ICC_PROFILE_SIZE <= length <= MAX_ICC_PROFILE_SIZE):
+        return False
+    declared_size = struct.unpack_from(">I", data, 0)[0]
+    if declared_size != length:
+        return False
+    if data[16:20] != b"RGB ":
+        return False
+    if data[36:40] != b"acsp":
+        return False
+    return True
+
+
+def _read_verified_srgb_icc(src: Path) -> tuple[bytes, str] | None:
+    """Read and validate an sRGB ICC/ICM regular file, returning ``(data, sha256)``."""
+    if _is_reparse_or_symlink(src):
+        return None
+    if src.suffix.lower() not in {".icm", ".icc"}:
+        return None
+    try:
+        lst = os.lstat(src)
+    except OSError:
+        return None
+    if not stat.S_ISREG(lst.st_mode):
+        return None
+    if not (MIN_ICC_PROFILE_SIZE <= lst.st_size <= MAX_ICC_PROFILE_SIZE):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(src, flags)
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None
+        if fst.st_size != lst.st_size:
+            return None
+        if lst.st_ino and (fst.st_ino != lst.st_ino or fst.st_dev != lst.st_dev):
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1  # Ownership transferred to file object.
+            data = fh.read(MAX_ICC_PROFILE_SIZE + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(data) != lst.st_size:
+        return None
+    if not _is_valid_srgb_icc_bytes(data):
+        return None
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def _find_windows_srgb_profile(env: Mapping[str, str] | None = None) -> Path | None:
+    """Return the trusted Windows sRGB Color Space Profile path if available."""
+    if os.name != "nt":
+        return None
+    source_env = os.environ if env is None else env
+    system_root = ""
+    for key in ("SystemRoot", "WINDIR"):
+        for env_key, value in source_env.items():
+            if env_key.lower() == key.lower() and value:
+                system_root = value
+                break
+        if system_root:
+            break
+    if not system_root:
+        return None
+    try:
+        _validate_path_string(system_root, "SystemRoot")
+    except ValueError:
+        return None
+    if not os.path.isabs(system_root):
+        return None
+    root_path = Path(system_root)
+    if _is_reparse_or_symlink(root_path):
+        return None
+    current = root_path
+    for part in ("System32", "spool", "drivers", "color", WINDOWS_SRGB_PROFILE_NAME):
+        current = current / part
+        if _is_reparse_or_symlink(current):
+            return None
+    if not current.is_file():
+        return None
+    try:
+        resolved_root = root_path.resolve()
+        resolved_current = current.resolve()
+    except OSError:
+        return None
+    if not resolved_current.is_relative_to(resolved_root):
+        return None
+    return resolved_current
+
+
+def _stage_srgb_icc(
+    managed_root: Path,
+    manifest: dict[str, object],
+) -> Path | None:
+    """Stage a verified Windows sRGB profile as ``sRGB.icc`` inside ``managed_root/icc``.
+
+    Gracefully skips (returning ``None``) on non-Windows hosts or when the
+    system profile is unavailable or fails verification.
+    """
+    src = _find_windows_srgb_profile()
+    if src is None:
+        manifest.pop("icc", None)
+        return None
+    verified = _read_verified_srgb_icc(src)
+    if verified is None:
+        manifest.pop("icc", None)
+        return None
+    data, src_sha256 = verified
+    src_str = str(src)
+    src_size = len(data)
+
+    icc_dir = managed_root / ICC_DIR_NAME
+    icc_file = icc_dir / SRGB_ICC_NAME
+    if icc_dir.exists() or _is_reparse_or_symlink(icc_dir):
+        _assert_strictly_within(icc_dir, managed_root)
+        if not icc_dir.is_dir():
+            raise FormatBuildError(
+                f"expected owned ICC directory but found non-directory: {icc_dir}",
+                stage="stage_icc",
+            )
+        _ensure_no_reparse_descendants(icc_dir)
+
+    cached = manifest.get("icc")
+    if isinstance(cached, dict):
+        cached_source = cached.get("source")
+        if (
+            cached.get("file") == SRGB_ICC_NAME
+            and isinstance(cached_source, str)
+            and os.path.normcase(cached_source) == os.path.normcase(src_str)
+            and cached.get("size") == src_size
+            and cached.get("sha256") == src_sha256
+            and icc_dir.is_dir()
+            and not _is_reparse_or_symlink(icc_dir)
+            and icc_file.is_file()
+            and not _is_reparse_or_symlink(icc_file)
+            and stat.S_ISREG(os.lstat(icc_file).st_mode)
+            and icc_file.stat().st_size == src_size
+            and _sha256_file(icc_file) == src_sha256
+        ):
+            return icc_dir.resolve()
+
+    staging = Path(tempfile.mkdtemp(prefix=f"{STAGING_PREFIX}{ICC_DIR_NAME}-", dir=str(managed_root)))
+    try:
+        staged_file = staging / SRGB_ICC_NAME
+        staged_file.write_bytes(data)
+        if staged_file.stat().st_size != src_size or _sha256_file(staged_file) != src_sha256:
+            raise FormatBuildError(
+                f"staged ICC verification failed for {staged_file}",
+                stage="stage_icc",
+            )
+        _safe_replace_dir(staging, icc_dir, managed_root, frozenset({ICC_DIR_NAME}))
+    except Exception:
+        if staging.exists():
+            _safe_remove_owned_dir(staging, managed_root)
+        raise
+
+    manifest["icc"] = {
+        "file": SRGB_ICC_NAME,
+        "source": src_str,
+        "size": src_size,
+        "sha256": src_sha256,
+    }
+    return icc_dir.resolve()
 
 
 def _infer_fmt_dir(spec: FormatSpec) -> Path | None:
@@ -1136,8 +1361,9 @@ def _format_initex_search_paths(
     support_dir: Path,
 ) -> tuple[list[Path], list[Path]]:
     texmf_tex = upstream / "texmf" / "tex"
-    luatex_dirs = _expand_tree_dirs(texmf_tex / "luatex")
-    lualatex_dirs = _expand_tree_dirs(texmf_tex / "lualatex")
+    l3packages_dirs = _expand_tree_dirs(texmf_tex / "latex" / "l3packages", boundary=upstream)
+    luatex_dirs = _expand_tree_dirs(texmf_tex / "luatex", boundary=upstream)
+    lualatex_dirs = _expand_tree_dirs(texmf_tex / "lualatex", boundary=upstream)
     tex_dirs = [
         base_dir,
         firstaid_dir,
@@ -1146,7 +1372,7 @@ def _format_initex_search_paths(
         texmf_tex / "latex" / "latexconfig",
         texmf_tex / "generic" / "tex-ini-files",
         texmf_tex / "generic" / "unicode-data",
-        texmf_tex / "latex" / "l3packages",
+        *l3packages_dirs,
         *luatex_dirs,
         *lualatex_dirs,
     ]
@@ -1154,9 +1380,12 @@ def _format_initex_search_paths(
         base_dir,
         firstaid_dir,
         support_dir,
-        *_expand_tree_dirs(texmf_tex),
+        *_expand_tree_dirs(texmf_tex, boundary=upstream),
     ]
-    return [p for p in tex_dirs if p.is_dir()], [p for p in lua_dirs if p.is_dir()]
+    return (
+        [p for p in tex_dirs if p.is_dir() and not _is_reparse_or_symlink(p)],
+        [p for p in lua_dirs if p.is_dir() and not _is_reparse_or_symlink(p)],
+    )
 
 
 def _runtime_search_paths(
@@ -1165,9 +1394,11 @@ def _runtime_search_paths(
     base_dir: Path,
     support_dir: Path,
     bundles: dict[str, Path],
+    icc_dir: Path | None = None,
 ) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
     texmf_tex = upstream / "texmf" / "tex"
     texmf_ctx = upstream / "texmf" / "context" / "base" / "mkii"
+    l3packages_dirs = _expand_tree_dirs(texmf_tex / "latex" / "l3packages", boundary=upstream)
     common_unpacked = [
         bundles["latex-lab"],
         bundles["firstaid"],
@@ -1180,7 +1411,7 @@ def _runtime_search_paths(
     tex_dirs: list[Path] = [
         *common_unpacked,
         texmf_tex / "latex" / "l3kernel",
-        texmf_tex / "latex" / "l3packages",
+        *l3packages_dirs,
         texmf_tex / "latex" / "pdfmanagement",
         texmf_tex / "latex" / "tagpdf",
         texmf_tex / "latex" / "graphics-def",
@@ -1189,11 +1420,13 @@ def _runtime_search_paths(
         texmf_tex / "generic" / "unicode-data",
         texmf_tex / "latex" / "latexconfig",
     ]
-    luatex_dirs = _expand_tree_dirs(texmf_tex / "luatex")
-    lualatex_dirs = _expand_tree_dirs(texmf_tex / "lualatex")
+    luatex_dirs = _expand_tree_dirs(texmf_tex / "luatex", boundary=upstream)
+    lualatex_dirs = _expand_tree_dirs(texmf_tex / "lualatex", boundary=upstream)
     if engine_key == "luatex":
         tex_dirs.extend(luatex_dirs)
         tex_dirs.extend(lualatex_dirs)
+    if icc_dir is not None:
+        tex_dirs.append(icc_dir)
 
     lua_dirs: list[Path] = [
         *common_unpacked,
@@ -1209,7 +1442,7 @@ def _runtime_search_paths(
         out: list[Path] = []
         seen: set[str] = set()
         for item in items:
-            if not item.is_dir():
+            if _is_reparse_or_symlink(item) or not item.is_dir():
                 continue
             resolved = item.resolve()
             key = os.path.normcase(str(resolved))
@@ -1230,7 +1463,7 @@ def _format_input_digest(hashes: dict[str, str], binary_fp: dict[str, object]) -
         "support": hashes["support"],
         "texmf_format_inputs": hashes["texmf_format_inputs"],
         "binary": binary_fp,
-        "policy": "openin_any=p;openout_any=p;strict_initex",
+        "policy": FORMAT_POLICY,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -1250,6 +1483,7 @@ def _build_engine_format(
     support_dir: Path,
     bundles: dict[str, Path],
     timeout: int,
+    icc_dir: Path | None = None,
 ) -> FormatSpec:
     fmt_name = FORMAT_NAMES[engine_key]
     ini_path = upstream.joinpath(*ENGINE_INI_REL[engine_key])
@@ -1330,7 +1564,7 @@ def _build_engine_format(
         manifest["formats"] = formats_meta
 
     tex_paths, lua_paths = _runtime_search_paths(
-        upstream, engine_key, base_dir, support_dir, bundles
+        upstream, engine_key, base_dir, support_dir, bundles, icc_dir=icc_dir
     )
     return FormatSpec(
         binary=binary,
@@ -1419,6 +1653,7 @@ def prepare_formats(
         support_dir = _stage_support(
             upstream_resolved, managed_root, manifest, hashes["support"]
         )
+        icc_dir = _stage_srgb_icc(managed_root, manifest)
         base_dir = _unpack_base(
             upstream_resolved,
             managed_root,
@@ -1462,6 +1697,7 @@ def prepare_formats(
                 support_dir=support_dir,
                 bundles=bundles,
                 timeout=timeout,
+                icc_dir=icc_dir,
             )
 
         manifest["schema_version"] = SCHEMA_VERSION

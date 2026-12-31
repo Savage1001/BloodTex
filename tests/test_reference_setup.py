@@ -208,8 +208,8 @@ class ReferenceFormatRunTests(unittest.TestCase):
                 result = v.run_engine("pdflatex", staged, True, 3, 10, diagnostic_check=check)
                 self.assertFalse(result["ok"])
                 self.assertEqual(len(result["passes"]), 2)
-                self.assertTrue(result["passes"][0]["verified_diagnostic_exit"])
-                self.assertNotIn("verified_diagnostic_exit", result["passes"][1])
+                self.assertTrue(result["passes"][0]["diagnostic_exit"])
+                self.assertNotIn("diagnostic_exit", result["passes"][1])
 
 
 class ReferenceWorkspaceStagingTests(unittest.TestCase):
@@ -264,6 +264,9 @@ class ReferenceWorkspaceStagingTests(unittest.TestCase):
             bt_work = Path(tmp) / "bt_work"
             v.stage_workspace(upstream, case, bt_work, for_reference=False)
             self.assertIn("BloodTex custom compatibility shim", (bt_work / "regression-test.tex").read_text(encoding="utf-8"))
+            for work in (ref_work, bt_work):
+                self.assertTrue((work / "ltpara.sty").is_file())
+                self.assertEqual((work / case["path"].name).read_bytes(), case["path"].read_bytes())
 
     def test_validate_safe_basename_rejects_traversal(self):
         for bad in ("", ".", "..", "../evil.tex", "a/b.tex", "a\\b.tex", "bad\x00.tex"):
