@@ -3,7 +3,7 @@ namespace bloodtex
 // Single source of truth for the BloodTex application version and the
 // pinned Blood toolchain version. Keep these distinct.
 pub fn bloodtex_version() -> str {
-    "0.0.13"
+    "0.0.14"
 }
 
 pub fn blood_toolchain_version() -> str {

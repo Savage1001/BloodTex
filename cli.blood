@@ -2272,10 +2272,47 @@ priv struct CliInputBranch {
     pending: str = "",
 }
 
+priv struct PreviewInput {
+    name: str,
+    path: str,
+    text: str,
+}
+
 priv struct CliInputSearch {
+    immutable: bool = false,
+    next_input: u64 = 0,
+    cached_bytes: u64 = 0,
+    cache: Vec<PreviewInput> = [],
     has_only: bool,
     only_list: Vec<str>,
     stack: Vec<str>,
+}
+
+// Only a host that owns a private, immutable working directory may opt in.
+// Resolve external paths on every pass. Match the ordered input stream so
+// a changed include list never reuses an unrelated entry.
+priv fn cli_preview_input(mut search: CliInputSearch, base_dir: str, name: str, ext: str)
+    -> (u64, str, str) needs { std.sys.Fs } {
+    if !search.immutable || cli_absolute_path(name) || name.contains("..") || name.contains(":")
+            || cli_absolute_path(base_dir) || base_dir.contains("..") {
+        return cli_read_project_text(base_dir, name, ext)
+    }
+    let index = search.next_input
+    search.next_input += 1
+    if index < search.cache.len() {
+        let hit = search.cache[index]
+        if hit.name == name { return (0, hit.path.clone(), hit.text.clone()) }
+        search.cache.clear()
+        search.cached_bytes = 0
+        search.next_input = 0
+        return cli_read_project_text(base_dir, name, ext)
+    }
+    let (status, path, text) = cli_read_project_text(base_dir, name, ext)
+    if status == 0 && index == search.cache.len() && index < 4096 && search.cached_bytes + text.len() <= 32 * 1024 * 1024 {
+        search.cached_bytes += text.len()
+        search.cache.push(PreviewInput { name: name.clone(), path: path.clone(), text: text.clone() })
+    }
+    (status, path, text)
 }
 
 priv fn cli_append_input(
@@ -2285,7 +2322,7 @@ priv fn cli_append_input(
 ) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { CliError } {
     let ext = if has_tex_extension(name) { "" } else { ".tex" }
     let display_name = "$name$ext"
-    let (status, resolved_path, text) = cli_read_project_text(base_dir, name, ext)
+    let (status, resolved_path, text) = cli_preview_input(mut search, base_dir, name, ext)
     if status == 2 {
         fail cli_input_error(input_path, tex, cmd_off, "input file '$display_name' is not valid UTF-8")
     }
@@ -2470,6 +2507,14 @@ priv fn cli_expand_inputs_record(
     input_path: str, base_dir: str, tex: str, envs: Vec<EnvMatch>,
     mut files: Vec<str>, mut trace: SourceTrace, mut catalog: FontCatalog,
 ) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { CliError } {
+    let search = CliInputSearch { has_only: false, only_list: [], stack: [] }
+    cli_expand_with_search(input_path, base_dir, tex, envs, mut files, mut trace, mut catalog, mut search)?
+}
+
+priv fn cli_expand_with_search(
+    input_path: str, base_dir: str, tex: str, envs: Vec<EnvMatch>,
+    mut files: Vec<str>, mut trace: SourceTrace, mut catalog: FontCatalog, mut search: CliInputSearch,
+) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { CliError } {
     let (has_only, only_list) = if tex.contains("\\includeonly") {
         cli_collect_includeonly(cli_protect_inline_verbs(mask_verbatim_bodies(tex, envs)))
     } else { (false, Vec.new<str>()) }
@@ -2478,7 +2523,10 @@ priv fn cli_expand_inputs_record(
     } else {
         input_path.clone()
     }
-    let search = CliInputSearch { has_only, only_list, stack: [cli_normalize_path(init_path)] }
+    search.has_only = has_only
+    search.only_list = only_list
+    search.stack = [cli_normalize_path(init_path)]
+    search.next_input = 0
     let out = std.bytes.Bytes.new()
     out.reserve(tex.len())
     cli_expand_inputs_rec(input_path, base_dir, tex, envs,
@@ -4507,10 +4555,11 @@ priv fn cli_jobname(tex: str, output_path: str) -> str {
 }
 
 priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
-    compile_file_with_source(opts, .None)?
+    let search = CliInputSearch { has_only: false, only_list: [], stack: [] }
+    compile_file_with_source(opts, .None, mut search)?
 }
 
-priv fn compile_file_with_source(opts: CliArgs, preview: Option<str>) -> CompileSummary needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
+priv fn compile_file_with_source(opts: CliArgs, preview: Option<str>, mut search: CliInputSearch) -> CompileSummary needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let input_path = opts.input_path.clone()
     let output_path = opts.output_path
     if !has_tex_extension(input_path) {
@@ -4525,7 +4574,7 @@ priv fn compile_file_with_source(opts: CliArgs, preview: Option<str>) -> Compile
     let catalog = FontCatalog {}
     let inc_tex = if cli_has_inputs(tex) {
         let raw_envs = try { env_match(tex)? } catch { EnvError { .. } => [], }
-        cli_expand_inputs_record(input_path, base_dir, tex, raw_envs, mut inputs, mut trace, mut catalog)?
+        cli_expand_with_search(input_path, base_dir, tex, raw_envs, mut inputs, mut trace, mut catalog, mut search)?
     } else { tex.clone() }
     let protected = cli_protect_inline_verbs(inc_tex)
     let expanded = if protected.contains("\\jobname") { cli_jobname(protected, output_path) } else { protected }
@@ -5690,10 +5739,12 @@ priv fn read_preview_frame() -> Option<str> needs { std.sys.Stdio } fails { std.
 
 pub fn run_preview_worker() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     try {
+        let immutable = std.sys.Env.var_non_empty("REFRACT_IMMUTABLE_INPUTS") is .Some("1")
+        let search = CliInputSearch { has_only: false, only_list: [], stack: [], immutable }
         while read_preview_frame()? is .Some(text) {
             let options = parse_args(std.os.args())?
             if options.draft || options.recorder || !(options.synctex is .Some(0)) { return 1 }
-            let _ = compile_file_with_source(options, .Some(text))?
+            let _ = compile_file_with_source(options, .Some(text), mut search)?
         }
         0
     } catch {

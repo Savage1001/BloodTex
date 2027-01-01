@@ -310,6 +310,7 @@ priv struct TocSpan {
 }
 
 priv struct Cursor {
+    word_cache: Vec<WordBreaks> = [],
     colors: Vec<NamedColor> = [],
     fragment_images: Vec<PdfImage> = [],
     fonts: FontMetrics = FontMetrics {},
@@ -4507,7 +4508,32 @@ priv fn layout_push_discretionary(mut pieces: Vec<InlinePiece>, st: StyleState, 
     pieces[slot].discretionary = .Some(BreakText { pre: pre.clone(), post: post.clone() })
 }
 
-priv fn layout_push_prose_word_piece(mut pieces: Vec<InlinePiece>, text: str, st: StyleState, bank: HyphenBank) {
+priv struct WordBreaks {
+    word: str = "",
+    settings: HyphenSettings = HyphenSettings {},
+    points: Vec<u64> = [],
+}
+
+// A small direct-mapped cache for the built-in English patterns. Custom
+// dictionaries and mutable exceptions always take the uncached path.
+priv fn prose_breaks(bank: HyphenBank, settings: HyphenSettings, word: str, mut cache: Vec<WordBreaks>) -> Vec<u64> {
+    if settings.dictionary != 0 || !bank.exceptions.is_empty() || word.len() > 63 || word.is_empty() {
+        return hyphen_word(bank, settings, word)
+    }
+    let key: u64 = word.len()
+    for i in 0..word.len() { key = (key * 31 + word.byte(i).to_u64()) % 512 }
+    if cache.is_empty() {
+        for i in 0..512 { cache.push(WordBreaks {}) }
+    }
+    if cache[key].word == word && cache[key].settings == settings {
+        return cache[key].points.clone()
+    }
+    let result = hyphen_word(bank, settings, word)
+    cache[key] = WordBreaks { word: word.clone(), settings, points: result.clone() }
+    result
+}
+
+priv fn layout_push_prose_word_piece(mut pieces: Vec<InlinePiece>, text: str, st: StyleState, bank: HyphenBank, mut cache: Vec<WordBreaks>) {
     if text.contains("-") && st.family != 2 && st.hyphen.explicit {
         let start: u64 = 0
         for k in 0..text.len() {
@@ -4536,7 +4562,7 @@ priv fn layout_push_prose_word_piece(mut pieces: Vec<InlinePiece>, text: str, st
         if c >= 128 || layout_is_ascii_alpha(c) || (c >= '0' && c <= '9') || c == '-' { break }
         end -= 1
     }
-    let points = hyphen_word(bank, st.hyphen, text[first..end])
+    let points = prose_breaks(bank, st.hyphen, text[first..end].clone(), mut cache)
     if first > 0 {
         for pt in mut points { pt += first }
     }
@@ -5852,7 +5878,7 @@ priv fn layout_push_raw_text_inline(
         let b = src[i]
         if uni_is_ascii_ws(b) {
             if !word.is_empty() {
-                layout_push_prose_word_piece(mut pieces, std.text.from_utf8_lossy(word.view_of()), st, cursor.languages)
+                layout_push_prose_word_piece(mut pieces, std.text.from_utf8_lossy(word.view_of()), st, cursor.languages, mut cursor.word_cache)
                 if (cursor.sync.enabled || !cursor.anchor_offsets.is_empty()) && src.len() == cursor.source_len && !pieces.is_empty() {
                     pieces[pieces.len() - 1].source_end = i
                 }
@@ -5895,7 +5921,7 @@ priv fn layout_push_raw_text_inline(
             }
         } else if smart_typo && b == '~' {
             if !word.is_empty() {
-                layout_push_prose_word_piece(mut pieces, std.text.from_utf8_lossy(word.view_of()), st, cursor.languages)
+                layout_push_prose_word_piece(mut pieces, std.text.from_utf8_lossy(word.view_of()), st, cursor.languages, mut cursor.word_cache)
                 if cursor.sync.enabled && src.len() == cursor.source_len && !pieces.is_empty() {
                     pieces[pieces.len() - 1].source_end = i
                 }
@@ -5938,7 +5964,7 @@ priv fn layout_push_raw_text_inline(
         }
     }
     if !word.is_empty() {
-        layout_push_prose_word_piece(mut pieces, word.into_str_lossy(), st, cursor.languages)
+        layout_push_prose_word_piece(mut pieces, word.into_str_lossy(), st, cursor.languages, mut cursor.word_cache)
         if (cursor.sync.enabled || !cursor.anchor_offsets.is_empty()) && src.len() == cursor.source_len && !pieces.is_empty() {
             pieces[pieces.len() - 1].source_end = end
         }
@@ -10487,7 +10513,8 @@ test "layout optimal dp breaker avoids single word orphan on short paragraph" {
 test "layout DP emits Liang hyphen breaks and preserves unbroken words" {
     let st = layout_default_style_state(BODY_FONT_SIZE)
     let pieces = Vec.new<InlinePiece>()
-    layout_push_prose_word_piece(mut pieces, "hyphenation", st, HyphenBank {})
+    let cache: Vec<WordBreaks> = []
+    layout_push_prose_word_piece(mut pieces, "hyphenation", st, HyphenBank {}, mut cache)
     assert pieces.len() == 3
     assert pieces[0].text == "hy"
     assert pieces[1].text == "phen"
@@ -10503,9 +10530,10 @@ test "layout DP emits Liang hyphen breaks and preserves unbroken words" {
     }
     assert rebuilt == "hyphenation"
     layout_push_space_piece(mut pieces, st)
-    layout_push_prose_word_piece(mut pieces, "algorithm", st, HyphenBank {})
+    let cache: Vec<WordBreaks> = []
+    layout_push_prose_word_piece(mut pieces, "algorithm", st, HyphenBank {}, mut cache)
     layout_push_space_piece(mut pieces, st)
-    layout_push_prose_word_piece(mut pieces, "document", st, HyphenBank {})
+    layout_push_prose_word_piece(mut pieces, "document", st, HyphenBank {}, mut cache)
     let cur = Cursor { page: 0, y: 700, top_y: 700, indent: 0 }
     let lines = Vec.new<PositionedLine>()
     let rules = Vec.new<PageRule>()
