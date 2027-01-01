@@ -1,5 +1,9 @@
 namespace bloodtex
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
-    provide { std.tasks.PoolTasks } { run_cli(std.os.args()) }
+    provide { std.tasks.PoolTasks } {
+        if std.sys.Env.var_non_empty("REFRACT_PREVIEW_WORKER") is .Some("1") {
+            if std.sys.Env.var_non_empty("REFRACT_PDF_STDOUT") is .Some("1") { run_preview_worker() } else { 1 }
+        } else { run_cli(std.os.args()) }
+    }
 }

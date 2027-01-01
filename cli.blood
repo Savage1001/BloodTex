@@ -4507,13 +4507,18 @@ priv fn cli_jobname(tex: str, output_path: str) -> str {
 }
 
 priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
+    compile_file_with_source(opts, .None)?
+}
+
+priv fn compile_file_with_source(opts: CliArgs, source: Option<str>) -> CompileSummary needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let input_path = opts.input_path.clone()
     let output_path = opts.output_path
     if !has_tex_extension(input_path) {
         let found = try { std.sys.Fs.exists(input_path)? } catch { std.sys.IoError { .. } => false, }
         if !found { input_path.push(".tex") }
     }
-    let tex = uni_normalize_line_endings(read_input_text(input_path)?)
+    let input = if source is .Some(text) { text } else { read_input_text(input_path)? }
+    let tex = uni_normalize_line_endings(input)
     let base_dir = parent_dir_of(input_path)
     let inputs: Vec<str> = [input_path.clone()]
     let trace = SourceTrace {}
@@ -4564,7 +4569,7 @@ priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std
             aux: result.aux_content, toc: result.toc_content, lof: result.lof_content, lot: result.lot_content,
         },
     }
-    if !cli_write_aux_and_log(job) {
+    if source is .None && !cli_write_aux_and_log(job) {
         fail CliError { kind: CLI_ERR_IO, message: "$output_path: error: could not write auxiliary files" }
     }
     if sync_mode != 0 && !cli_matches_sidecar(sync_path, result.sync_bytes.view_of()) {
@@ -4581,7 +4586,10 @@ priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std
         }
     }
     if stream_pdf {
-        try { std.sys.Stdio.write_out(result.pdf)? } catch {
+        try {
+            if source is .Some(_) { std.sys.Stdio.write_out("$pdf_bytes\n")? }
+            std.sys.Stdio.write_out(result.pdf)?
+        } catch {
             std.sys.IoError { .. } => fail CliError { kind: CLI_ERR_IO, message: "error: could not stream PDF" },
         }
     }
@@ -5654,4 +5662,46 @@ test "cli handles UTF-8 boundaries, escaped bibliography, empty inputs and huge 
         joined == "ab" && bib_out == bib_in
     }
     assert valid
+}
+
+priv fn read_preview_frame() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 8 {
+        if std.sys.Stdio.read_in(mut bytes)? == 0 { return .None }
+    }
+    let size: u64 = 0
+    {
+        let view = bytes.view_of()
+        for i in 0..8 {
+            let c = view[i]
+            if c < 48 || c > 57 { return .None }
+            size = size * 10 + (c - 48).to_u64()
+        }
+    }
+    if size == 0 || size > 32 * 1024 * 1024 { return .None }
+    let end = 8 + size
+    while bytes.len() < end {
+        if std.sys.Stdio.read_in(mut bytes)? == 0 { return .None }
+    }
+    if bytes.len() != end { return .None }
+    let text = bytes.to_str()?
+    .Some(text[8..text.len()].clone())
+}
+
+pub fn run_preview_worker() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        while read_preview_frame()? is .Some(text) {
+            let options = parse_args(std.os.args())?
+            if options.draft || options.recorder || !(options.synctex is .Some(0)) { return 1 }
+            let _ = compile_file_with_source(options, .Some(text))?
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.Malformed { .. } => 1,
+        CliError { kind, message, .. } => {
+            try { std.sys.Stdio.write_err_bytes("$message\n")? } catch { std.sys.IoError { .. } => (), }
+            exit_code_for_error(kind)
+        },
+    }
 }
