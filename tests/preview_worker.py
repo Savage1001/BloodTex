@@ -25,4 +25,3 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         if p.poll() is None: p.kill()
 print("Two PDFs from a single process, source streamed via stdin, saved dependency re-read, no preview files written.")
-
