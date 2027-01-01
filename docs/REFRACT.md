@@ -62,3 +62,9 @@ python tests/verify_refract.py --bloodtex "$artifacts\editor\bloodtex.exe" --edi
 
 For an additional end-to-end project test supply `--project C:\Documents\sample\main.tex --pages 3` with the expected page count. The test copies the sample, runs the host's real compiler invocation, opens the retained PDF, extracts text, resolves links, and renders the result. On Windows it exercises the native Windows PDF renderer. No UI session is required.
 
+
+## Preview worker
+
+Set both `REFRACT_PREVIEW_WORKER=1` and `REFRACT_PDF_STDOUT=1`. Start the editor build with `main.tex -synctex=0 -o path/to/main.pdf` in the project directory. Use an isolated output directory for auxiliary reads. Draft and recorder flags are unsupported.
+
+Send eight ASCII decimal digits giving the UTF-8 byte count (1 through 33554432), followed by the root source. Read a decimal length terminated by LF and that many PDF bytes before sending the next request. Close stdin to stop. Discard incomplete replies and restart on errors or EOF. Run `python tests/preview_worker.py path/to/bloodtex-refract.exe` with pdftotext available to check the protocol.
