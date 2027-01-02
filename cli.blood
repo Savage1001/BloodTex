@@ -2288,6 +2288,8 @@ priv struct PreviewGraphic {
     page: u64,
     pagebox: str,
     path: str,
+    dirs: Vec<str>,
+    extensions: Vec<str>,
     resolved: str,
     size: GraphicSize,
     image: PdfImage,
@@ -2295,6 +2297,7 @@ priv struct PreviewGraphic {
 
 priv struct PreviewLinePatch {
     valid: bool = false,
+    prev_pdf_stale: bool = false,
     frame_ok: bool = false,
     odd_left: u64 = 0,
     text_width: u64 = 0,
@@ -2306,6 +2309,10 @@ priv struct PreviewLinePatch {
     prev_source: str = "",
     prev_pdf: Vec<u8> = [],
     prev_pdf_len: u64 = 0,
+    prev_xref: u64 = 0,
+    prev_xref_min: u64 = 0,
+    prev_xref_max: u64 = 0,
+    prev_has_shifted: bool = false,
     line_start: u64 = 0,
     line_end: u64 = 0,
     str_start: u64 = 0,
@@ -2320,7 +2327,6 @@ priv struct CliInputSearch {
     next_input: u64 = 0,
     cached_bytes: u64 = 0,
     cache: Vec<PreviewInput> = [],
-    graphic_bytes: u64 = 0,
     graphics_cache: Vec<PreviewGraphic> = [],
     line_patch: PreviewLinePatch = PreviewLinePatch {},
     has_only: bool,
@@ -3879,7 +3885,10 @@ priv fn compile_source_with_dir_and_aux(
     let assets = if has_img && !pkg_get_flag(pkg_state.reg, "graphicx@demo")
             && !cli_is_graphics_demo(final_tex) {
         cli_load_graphics(input_path, final_tex, base_dir, blocks, mut pkg_state.graphic_searches, mut pkg_state.chrome.graphics, mut inputs, mut preview_search)?
-    } else { Vec.new<PdfImage>() }
+    } else {
+        if preview_search.immutable { preview_search.graphics_cache.clear() }
+        Vec.new<PdfImage>()
+    }
     pkg_state.chrome.times = times_text
     let anchors = pkg_state.anchors
     let (doc, changed) = cli_layout_anchors(final_tex, blocks, final_envs, formulas, pkg_state.chrome, mut anchors, sync_mode != 0)
@@ -4400,6 +4409,20 @@ priv fn cli_decode_graphic(
     assets.push(img)
 }
 
+priv fn lp_str_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn lp_clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
 priv fn cli_load_graphics(
     input_path: str, tex: str, base_dir: str, blocks: Vec<Block>,
     mut searches: Vec<CliGraphicSearch>, mut sizes: Vec<GraphicSize>, mut inputs: Vec<str>,
@@ -4428,12 +4451,15 @@ priv fn cli_load_graphics(
     }
 
     // In immutable preview mode, reuse decoded graphics across keystrokes when
-    // the exact ordered request sequence matches.
+    // the exact ordered request sequence and search dirs/extensions match.
     if preview_search.immutable && !requests.is_empty() && requests.len() == preview_search.graphics_cache.len() {
         let all_match = for i in 0..requests.len() {
             let r = requests[i]
             let c = preview_search.graphics_cache[i]
-            if r.search != c.search || r.page != c.page || r.pagebox != c.pagebox || r.path != c.path {
+            if r.search >= searches.len() || r.search != c.search || r.page != c.page
+                    || r.pagebox != c.pagebox || r.path != c.path
+                    || !lp_str_vec_eq(searches[r.search].dirs, c.dirs)
+                    || !lp_str_vec_eq(searches[r.search].extensions, c.extensions) {
                 break false
             }
         } else { true }
@@ -4471,22 +4497,29 @@ priv fn cli_load_graphics(
         }
         start += count
     }
-    if preview_search.immutable && !requests.is_empty() && requests.len() <= 512
-            && sizes.len() == before_sizes + requests.len()
-            && inputs.len() == before_inputs + requests.len() {
-        let total: u64 = 0
-        for i in 0..assets.len() { total += assets[i].data.len() + assets[i].alpha.len() }
-        if total <= 64 * 1024 * 1024 {
-            preview_search.graphics_cache.clear()
-            preview_search.graphic_bytes = total
-            for i in 0..requests.len() {
-                let r = requests[i]
-                preview_search.graphics_cache.push(PreviewGraphic {
-                    search: r.search, page: r.page, pagebox: r.pagebox.clone(), path: r.path.clone(),
-                    resolved: inputs[before_inputs + i].clone(),
-                    size: sizes[before_sizes + i].clone(),
-                    image: assets[i].clone(),
-                })
+    if preview_search.immutable {
+        preview_search.graphics_cache.clear()
+        if !requests.is_empty() && requests.len() <= 512
+                && sizes.len() == before_sizes + requests.len()
+                && inputs.len() == before_inputs + requests.len() {
+            let total: u64 = 0
+            for i in 0..assets.len() { total += assets[i].data.len() + assets[i].alpha.len() }
+            if total <= 64 * 1024 * 1024 {
+                for i in 0..requests.len() {
+                    let r = requests[i]
+                    if r.search >= searches.len() {
+                        preview_search.graphics_cache.clear()
+                        break
+                    }
+                    preview_search.graphics_cache.push(PreviewGraphic {
+                        search: r.search, page: r.page, pagebox: r.pagebox.clone(), path: r.path.clone(),
+                        dirs: lp_clone_str_vec(searches[r.search].dirs),
+                        extensions: lp_clone_str_vec(searches[r.search].extensions),
+                        resolved: inputs[before_inputs + i].clone(),
+                        size: sizes[before_sizes + i].clone(),
+                        image: assets[i].clone(),
+                    })
+                }
             }
         }
     }
@@ -5823,7 +5856,9 @@ test "cli handles UTF-8 boundaries, escaped bibliography, empty inputs and huge 
 }
 
 test "preview line patch helpers guard plain text, diffs, envs and width" {
-    assert lp_is_plain_text("Hello, world. 123")
+    assert lp_is_plain_text("Hello, world.123")
+    assert lp_is_plain_text("Hello, world.")
+    assert !lp_is_plain_text("Hello. World")
     assert !lp_is_plain_text(" leading space")
     assert !lp_is_plain_text("two  spaces")
     assert !lp_is_plain_text("file")
@@ -5831,12 +5866,16 @@ test "preview line patch helpers guard plain text, diffs, envs and width" {
     assert !lp_is_plain_text("a(b)")
     assert lp_source_has_open_env("\\begin{document}\n\\begin{itemize}\n\nitem\n", 33)
     assert !lp_source_has_open_env("\\begin{document}\n\\begin{itemize}\n\\end{itemize}\n\nbody\n", 48)
+    assert lp_source_has_open_env("\\begin{document}\n\\begin{quote}\n% \\end{quote}\n\nbody\n", 46)
+    assert lp_source_has_open_env("\\begin{document}\n\\end{quote}\n\nbody\n", 30)
+    assert lp_source_has_open_env("\\begin{document}\n\\% \\begin{quote}\n\nbody\n", 35)
+    assert !lp_source_has_open_env("\\begin{document}\n\\\\\n\\begin{quote}\n\\end{quote}\n\nbody\n", 47)
     let prev = "\\begin{document}\n\nHello world.\n\n\\end{document}\n"
     let cur = "\\begin{document}\n\nHello there.\n\n\\end{document}\n"
     assert lp_single_line_diff(prev, cur) is .Some((18, 30, 30))
     assert lp_single_line_diff(prev, "\\begin{document}\n\nHello world.\nLine 2.\n\n\\end{document}\n") is .None
     assert lp_line_width_x100("WWWW", 10) > lp_line_width_x100("iiii", 10)
-    // Round-trip a synthetic PDF fragment through lp_patch_pdf_bytes
+    // Round-trip a synthetic PDF fragment through lp_patch_pdf_bytes and lp_scan_xref_for_shift
     let full = "1 0 obj\n<<>>\nendobj\n5 0 obj\n<< /Length         11 >>\nstream\n(Hello) Tj\n\nendstream\nendobj\n6 0 obj\n<<>>\nendobj\nxref\n0 7\n0000000000 65535 f \n0000000000 00000 n \n0000000000 00000 n \n0000000000 00000 n \n0000000000 00000 n \n0000000020 00000 n \n0000000089 00000 n \ntrailer\n<< /Size 7 >>\nstartxref\n109\n%%EOF\n"
     let bytes = std.bytes.of_str(full)
     let ss = lp_find_bytes(bytes.view_of(), std.bytes.of_str("Hello").view_of(), 0)
@@ -5844,12 +5883,23 @@ test "preview line patch helpers guard plain text, diffs, envs and width" {
     let obj6 = lp_find_bytes(bytes.view_of(), std.bytes.of_str("6 0 obj").view_of(), 0)
     let xref_p = lp_find_bytes(bytes.view_of(), std.bytes.of_str("xref\n0 7").view_of(), 0)
     assert ss is .Some(61) && lp is .Some(28) && obj6 is .Some(89) && xref_p is .Some(109)
+    assert lp_scan_xref_for_shift(bytes.view_of(), 5) is .Some((3, 109, 89, 89, true))
+    assert lp_can_shift_xref(109, 89, 89, true, 3)
+    assert !lp_can_shift_xref(109, 89, 89, true, -10)
+    assert !lp_can_shift_xref(109, 0, 9999999999, true, 1)
     let patched = lp_patch_pdf_bytes(bytes.view_of(), 61, 66, "Hi there", 39, 14, 5)
     assert patched is .Some(p)
         && lp_find_bytes(p.view_of(), std.bytes.of_str("(Hi there) Tj\n").view_of(), 0) is .Some(_)
         && lp_find_bytes(p.view_of(), std.bytes.of_str("<< /Length         14 >>").view_of(), 0) is .Some(_)
         && lp_find_bytes(p.view_of(), std.bytes.of_str("0000000092 00000 n ").view_of(), 0) is .Some(_)
         && lp_find_bytes(p.view_of(), std.bytes.of_str("startxref\n112\n%%EOF").view_of(), 0) is .Some(_)
+    // Verify lp_locate_in_pdf requires /CMR10 on object 3 and /F1 3 0 R on the page dict
+    let good_pdf = "%PDF-1.4\n3 0 obj\n<< /Type /Font /BaseFont /CMR10 /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [] >>\nendobj\n5 0 obj\n<< /Length         42 >>\nstream\nBT\n/F1 10 Tf\n1 0 0 1 72 700 Tm\n(Hello) Tj\n\nendstream\nendobj\n6 0 obj\n<< /Type /Page /Resources << /Font << /F1 3 0 R >> >> >>\nendobj\n"
+    assert lp_locate_in_pdf(std.bytes.of_str(good_pdf).view_of(), "Hello") is .Some(_)
+    let bad_f1_pdf = "%PDF-1.4\n3 0 obj\n<< /Type /Font /BaseFont /Times-Roman /Encoding /WinAnsiEncoding >>\nendobj\n4 0 obj\n<< /Type /Font /BaseFont /CMR10 /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [] >>\nendobj\n5 0 obj\n<< /Length         42 >>\nstream\nBT\n/F1 10 Tf\n1 0 0 1 72 700 Tm\n(Hello) Tj\n\nendstream\nendobj\n6 0 obj\n<< /Type /Page /Resources << /Font << /F1 3 0 R >> >> >>\nendobj\n"
+    assert lp_locate_in_pdf(std.bytes.of_str(bad_f1_pdf).view_of(), "Hello") is .None
+    let bad_size_pdf = "%PDF-1.4\n3 0 obj\n<< /Type /Font /BaseFont /CMR10 /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [] >>\nendobj\n5 0 obj\n<< /Length         42 >>\nstream\nBT\n/F1 12 Tf\n1 0 0 1 72 700 Tm\n(Hello) Tj\n\nendstream\nendobj\n6 0 obj\n<< /Type /Page /Resources << /Font << /F1 3 0 R >> >> >>\nendobj\n"
+    assert lp_locate_in_pdf(std.bytes.of_str(bad_size_pdf).view_of(), "Hello") is .None
 }
 
 priv fn read_preview_frame() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
@@ -5897,12 +5947,14 @@ priv fn lp_is_plain_text(s: str) -> bool {
     if n == 0 || n > 160 { return false }
     if s.byte(0) == ' ' || s.byte(n - 1) == ' ' { return false }
     let prev_space = false
+    let prev_punct = false
     let i: u64 = 0
     while i < n {
         let c = s.byte(i)
         if !lp_is_safe_byte(c) { return false }
-        if c == ' ' && prev_space { return false }
+        if c == ' ' && (prev_space || prev_punct) { return false }
         prev_space = c == ' '
+        prev_punct = c == '.' || c == '?' || c == '!'
         i += 1
     }
     !lp_has_ligature(s)
@@ -5924,8 +5976,14 @@ priv fn lp_source_has_open_env(src: str, pos: u64) -> bool {
     // narrowed/aligned/list/table/float environments before `pos`.
     let depth: i64 = 0
     let i: u64 = 0
-    while i + 6 < pos {
-        if src.byte(i) == '\\' {
+    while i < pos {
+        let c = src.byte(i)
+        if c == '%' {
+            while i < pos && src.byte(i) != '\n' { i += 1 }
+            if i < pos { i += 1 }
+            continue
+        }
+        if c == '\\' {
             if i + 7 <= pos && src[i..i + 7] == "\\begin{" {
                 let end = i + 7
                 while end < pos && src.byte(end) != '}' { end += 1 }
@@ -5940,11 +5998,17 @@ priv fn lp_source_has_open_env(src: str, pos: u64) -> bool {
                 while end < pos && src.byte(end) != '}' { end += 1 }
                 if end < pos {
                     let name = src[i + 5..end]
-                    if name != "document" { depth -= 1 }
+                    if name != "document" {
+                        depth -= 1
+                        if depth < 0 { return true }
+                    }
                     i = end + 1
                     continue
                 }
             }
+            // Skip escaped byte (handles `\%` and `\\` before `%`).
+            if i + 1 < pos { i += 2 } else { i += 1 }
+            continue
         }
         i += 1
     }
@@ -6059,12 +6123,32 @@ priv fn lp_parse_u64_ascii(bytes: [u8], start: u64, end: u64) -> Option<u64> {
     .Some(v)
 }
 
+priv fn lp_has_obj_substr(pdf: [u8], obj_header: str, needle_a: str, needle_b: str) -> bool {
+    let hdr = std.bytes.of_str(obj_header)
+    let start = match lp_find_bytes(pdf, hdr.view_of(), 0) {
+        .Some(p) => p + hdr.len(),
+        .None => return false,
+    }
+    let end_tag = std.bytes.of_str("\nendobj\n")
+    let end = match lp_find_bytes(pdf, end_tag.view_of(), start) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let slice = pdf[start..end]
+    if !needle_a.is_empty() && lp_find_bytes(slice, std.bytes.of_str(needle_a).view_of(), 0) is .None {
+        return false
+    }
+    if !needle_b.is_empty() && lp_find_bytes(slice, std.bytes.of_str(needle_b).view_of(), 0) is .None {
+        return false
+    }
+    true
+}
+
 priv fn lp_locate_in_pdf(pdf: [u8], line_text: str) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
-    // Only trust standard BloodTex /CMR10 font with full ASCII 32..126 widths.
-    let f_tag = std.bytes.of_str("/BaseFont /CMR10 /Encoding")
-    if lp_find_bytes(pdf, f_tag.view_of(), 0) is .None { return .None }
-    let w_tag = std.bytes.of_str("/FirstChar 32 /LastChar 126 /Widths")
-    if lp_find_bytes(pdf, w_tag.view_of(), 0) is .None { return .None }
+    // Only trust standard BloodTex /CMR10 font on object 3 with full ASCII 32..126 widths.
+    if !lp_has_obj_substr(pdf, "\n3 0 obj\n", "/BaseFont /CMR10 /Encoding", "/FirstChar 32 /LastChar 126 /Widths") {
+        return .None
+    }
     let needle = std.bytes.Bytes.new()
     needle.push_byte('(')
     needle.push_str(line_text)
@@ -6103,11 +6187,11 @@ priv fn lp_locate_in_pdf(pdf: [u8], line_text: str) -> Option<(u64, u64, u64, u6
     let stream_end = lp_find_bytes(pdf, end_tag.view_of(), stream_start)?
     if first < stream_start || first + needle.len() > stream_end { return .None }
     let (line_x, font_size) = lp_parse_prev_tm_x_and_font(pdf, stream_start, first)?
+    if font_size != 10 && font_size != 11 { return .None }
     let stream_len = stream_end - stream_start
     // Parse object id from `<id> 0 obj\n` immediately before hdr_pos.
     if hdr_pos < 8 { return .None }
     let obj_tag = std.bytes.of_str(" 0 obj\n")
-    if hdr_pos < 7 { return .None }
     let id_end = hdr_pos - 7
     if lp_find_bytes(pdf, obj_tag.view_of(), id_end) is .Some(p) {
         if p != id_end { return .None }
@@ -6116,9 +6200,65 @@ priv fn lp_locate_in_pdf(pdf: [u8], line_text: str) -> Option<(u64, u64, u64, u6
     while id_start > 0 && pdf[id_start - 1] >= '0' && pdf[id_start - 1] <= '9' { id_start -= 1 }
     let obj_id = lp_parse_u64_ascii(pdf, id_start, id_end)?
     if obj_id < 5 || (obj_id - 5) % 2 != 0 { return .None }
+    // Verify the owning page dictionary maps `/F1` to object `3 0 R`.
+    let page_hdr = "\n${cli_u64_text(obj_id + 1)} 0 obj\n"
+    if !lp_has_obj_substr(pdf, page_hdr, "/Resources << /Font << /F1 3 0 R", "") {
+        return .None
+    }
     let str_start = first + 1
     let str_end = str_start + line_text.len()
     .Some((str_start, str_end, len_pos, stream_len, obj_id, line_x, font_size))
+}
+
+priv fn lp_scan_xref_for_shift(view: [u8], content_obj_id: u64) -> Option<(u64, u64, u64, u64, bool)> {
+    let total = view.len()
+    let sx_search = if total > 128 { total - 128 } else { 0 }
+    let sx_tag = std.bytes.of_str("startxref\n")
+    let sx_pos = lp_find_bytes(view, sx_tag.view_of(), sx_search)? + 10
+    let sx_end = lp_find_bytes(view, std.bytes.of_str("\n%%EOF").view_of(), sx_pos)?
+    let old_xref = lp_parse_u64_ascii(view, sx_pos, sx_end)?
+    let sx_slot_len = sx_end - sx_pos
+    if cli_u64_text(old_xref).len() != sx_slot_len { return .None }
+    let xref_tag = std.bytes.of_str("xref\n0 ")
+    if lp_find_bytes(view, xref_tag.view_of(), old_xref) is .Some(p) {
+        if p != old_xref { return .None }
+    } else { return .None }
+    let count_start = old_xref + 7
+    let count_end = lp_find_bytes(view, std.bytes.of_str("\n").view_of(), count_start)?
+    let obj_count = lp_parse_u64_ascii(view, count_start, count_end)?
+    let entries_start = count_end + 1
+    if entries_start + obj_count * 20 > total { return .None }
+    let obj = content_obj_id + 1
+    let min_off: u64 = 0
+    let max_off: u64 = 0
+    let has_shifted = false
+    while obj < obj_count {
+        let off_pos = entries_start + obj * 20
+        let old_off = lp_parse_u64_ascii(view, off_pos, off_pos + 10)?
+        if !has_shifted {
+            min_off = old_off
+            max_off = old_off
+            has_shifted = true
+        } else {
+            if old_off < min_off { min_off = old_off }
+            if old_off > max_off { max_off = old_off }
+        }
+        obj += 1
+    }
+    .Some((sx_slot_len, old_xref, min_off, max_off, has_shifted))
+}
+
+priv fn lp_can_shift_xref(old_xref: u64, min_off: u64, max_off: u64, has_shifted: bool, delta: i64) -> bool {
+    let new_xref_i = old_xref.to_i64() + delta
+    if new_xref_i < 0 { return false }
+    let new_xref = new_xref_i.to_u64()
+    if cli_u64_text(new_xref).len() != cli_u64_text(old_xref).len() { return false }
+    if has_shifted {
+        let min_i = min_off.to_i64() + delta
+        let max_i = max_off.to_i64() + delta
+        if min_i < 0 || max_i < 0 || max_i >= 10000000000 { return false }
+    }
+    true
 }
 
 priv fn lp_patch_pdf_bytes(
@@ -6162,7 +6302,7 @@ priv fn lp_patch_pdf_bytes(
         if off_pos + 10 > total { return .None }
         let old_off = lp_parse_u64_ascii(view, off_pos, off_pos + 10)?
         let new_off_i = old_off.to_i64() + delta
-        if new_off_i < 0 { return .None }
+        if new_off_i < 0 || new_off_i >= 10000000000 { return .None }
         let new_off = new_off_i.to_u64()
         let v = new_off
         let p = off_pos + 10
@@ -6196,10 +6336,16 @@ priv fn lp_try_fast_emit(mut search: CliInputSearch, new_source: str, delta_mode
         .Some(v) => v,
         .None => return false,
     }
+    let same_line = search.line_patch.valid
+        && search.line_patch.line_start == ls && search.line_patch.line_end == ple
+    // In delta mode, `prev_pdf` is stale after the first delta frame; force a
+    // full compile if the user moves to a different paragraph line.
+    if search.line_patch.prev_pdf_stale && !same_line {
+        return false
+    }
     let old_line = search.line_patch.prev_source[ls..ple]
     let new_line = new_source[ls..cle]
-    let (str_start, str_end, len_pos, stream_len, obj_id, line_x, font_size, max_w_x100) = if search.line_patch.valid
-            && search.line_patch.line_start == ls && search.line_patch.line_end == ple {
+    let (str_start, str_end, len_pos, stream_len, obj_id, line_x, font_size, max_w_x100) = if same_line {
         (search.line_patch.str_start, search.line_patch.str_end,
          search.line_patch.len_pos, search.line_patch.stream_len, search.line_patch.content_obj_id,
          search.line_patch.line_x, search.line_patch.font_size, search.line_patch.max_w_x100)
@@ -6231,6 +6377,18 @@ priv fn lp_try_fast_emit(mut search: CliInputSearch, new_source: str, delta_mode
     let new_total = new_total_i.to_u64()
     let new_str_end = (str_end.to_i64() + delta).to_u64()
     if delta_mode {
+        let (old_xref, min_off, max_off, has_shifted) = if search.line_patch.prev_pdf_stale {
+            (search.line_patch.prev_xref, search.line_patch.prev_xref_min,
+             search.line_patch.prev_xref_max, search.line_patch.prev_has_shifted)
+        } else {
+            match lp_scan_xref_for_shift(search.line_patch.prev_pdf.view_of(), obj_id) {
+                .Some((_, ox, mn, mx, hs)) => (ox, mn, mx, hs),
+                .None => return false,
+            }
+        }
+        if !lp_can_shift_xref(old_xref, min_off, max_off, has_shifted, delta) {
+            return false
+        }
         let emitted = try {
             std.sys.Stdio.write_out("D$new_total $str_start ${str_end - str_start} ${new_line.len()} $len_pos $new_stream_len $obj_id $delta\n")?
             std.sys.Stdio.write_out(std.bytes.of_str(new_line))?
@@ -6240,11 +6398,16 @@ priv fn lp_try_fast_emit(mut search: CliInputSearch, new_source: str, delta_mode
         }
         if !emitted { return false }
         search.line_patch.valid = true
+        search.line_patch.prev_pdf_stale = true
         search.line_patch.line_x = line_x
         search.line_patch.font_size = font_size
         search.line_patch.max_w_x100 = max_w_x100
         search.line_patch.prev_source = new_source.clone()
         search.line_patch.prev_pdf_len = new_total
+        search.line_patch.prev_xref = (old_xref.to_i64() + delta).to_u64()
+        search.line_patch.prev_xref_min = if has_shifted { (min_off.to_i64() + delta).to_u64() } else { 0 }
+        search.line_patch.prev_xref_max = if has_shifted { (max_off.to_i64() + delta).to_u64() } else { 0 }
+        search.line_patch.prev_has_shifted = has_shifted
         search.line_patch.line_start = ls
         search.line_patch.line_end = cle
         search.line_patch.str_start = str_start
@@ -6269,6 +6432,7 @@ priv fn lp_try_fast_emit(mut search: CliInputSearch, new_source: str, delta_mode
     if !emitted { return false }
     search.line_patch = PreviewLinePatch {
         valid: true,
+        prev_pdf_stale: false,
         frame_ok: search.line_patch.frame_ok,
         odd_left: search.line_patch.odd_left,
         text_width: search.line_patch.text_width,
