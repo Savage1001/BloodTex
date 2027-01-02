@@ -2374,12 +2374,14 @@ priv struct PreviewLinePatch {
 priv struct CliInputSearch {
     immutable: bool = false,
     cache_fonts: bool = false,
+    cache_layout: bool = false,
     profile: bool = false,
     next_input: u64 = 0,
     cached_bytes: u64 = 0,
     cache: Vec<PreviewInput> = [],
     graphics_cache: Vec<PreviewGraphic> = [],
     cm_font_cache: Vec<PdfType1Font> = [],
+    layout_cache: PreviewLayoutCache = PreviewLayoutCache {},
     aux_cached: bool = false,
     aux_path: str = "",
     aux_status: u64 = 0,
@@ -3847,9 +3849,42 @@ priv fn cli_document_sidecars(tex: str, source: CliReferenceSource, doc: Documen
 }
 
 
+priv fn cli_preamble_sig(tex: str, envs: Vec<EnvMatch>) -> str {
+    let doc_start: u64 = 0
+    if env_has_kind(envs, ENV_KIND_DOCUMENT) {
+        let i: u64 = 0
+        while i < envs.len() {
+            if envs[i].kind == ENV_KIND_DOCUMENT {
+                doc_start = env_body_block(envs[i]).start
+                break
+            }
+            i += 1
+        }
+    }
+    if doc_start == 0 { "" } else { tex[0..doc_start].clone() }
+}
+
+priv fn cli_math_box_sig(preamble_sig: str, times_math: bool, times_text: bool, custom_main: bool, metrics: FontMetrics) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(preamble_sig)
+    out.push_str("|m:")
+    out.push_byte(if times_math { '1' } else { '0' })
+    out.push_byte(if times_text { '1' } else { '0' })
+    out.push_byte(if custom_main { '1' } else { '0' })
+    out.push_str("|f:${metrics.faces.len()}")
+    for ch in metrics.choices {
+        out.push_byte(',')
+        out.push_str(ch.command)
+        out.push_byte('=')
+        out.push_str(ch.name)
+    }
+    out.into_str_lossy()
+}
+
 priv fn cli_layout_anchors(
     tex: str, blocks: Vec<Block>, envs: Vec<EnvMatch>, math_asts: Vec<MathAst>,
     chrome: PageChrome, mut anchors: Vec<CliLabelValue>, sync: bool,
+    mut cache: PreviewLayoutCache,
 ) -> (DocumentLayout, bool) needs { std.sys.Fs, std.sys.Env } {
     let offsets = Vec.with_capacity<u64>(anchors.len())
     for item in anchors { offsets.push(item.offset) }
@@ -3857,11 +3892,11 @@ priv fn cli_layout_anchors(
         .Some(chrome.clone())
     } else { .None }
     // Plain fragments have no document-level state to resolve.
-    if !sync && envs.is_empty() && math_asts.is_empty() && offsets.is_empty() && settings is .None {
+    if !cache.enabled && !sync && envs.is_empty() && math_asts.is_empty() && offsets.is_empty() && settings is .None {
         return (layout_blocks(tex, blocks), false)
     }
     let languages = hyphen_prepare(tex, envs)
-    let doc = layout_prepared(tex, blocks, envs, math_asts, settings, move offsets, move languages, sync)
+    let doc = layout_prepared_cached(tex, blocks, envs, math_asts, settings, move offsets, move languages, sync, mut cache)
     // References below a heading and the matching contents row land at
     // the heading's top, even when the label followed the heading text.
     let di: u64 = 0
@@ -4018,9 +4053,22 @@ priv fn compile_source_with_dir_and_aux_inner(
     }
 
     // Math needs individual text tokens only inside formulas.
+    let preamble_sig = if preview_search.cache_layout { cli_preamble_sig(final_tex, final_envs) } else { "" }
+    if preview_search.cache_layout {
+        preview_search.layout_cache.math_ast_cache.hits = 0
+        preview_search.layout_cache.math_ast_cache.misses = 0
+        preview_search.layout_cache.word_hits = 0
+        preview_search.layout_cache.word_misses = 0
+        preview_search.layout_cache.math_box_hits = 0
+        preview_search.layout_cache.math_box_misses = 0
+    }
     let t_math = prof_now(prof.enabled)
     let formulas = try {
-        math_parse(final_tex)?
+        if preview_search.cache_layout {
+            math_parse_cached(final_tex, mut preview_search.layout_cache.math_ast_cache, preamble_sig)?
+        } else {
+            math_parse(final_tex)?
+        }
     } catch {
         MathError { kind, line, column, expected_start, expected_len, found_start, found_len } => {
             let err = MathError { kind, line, column, expected_start, expected_len, found_start, found_len }
@@ -4056,9 +4104,16 @@ priv fn compile_source_with_dir_and_aux_inner(
         Vec.new<PdfImage>()
     }
     pkg_state.chrome.times = times_text
+    if preview_search.cache_layout {
+        let mbsig = cli_math_box_sig(preamble_sig, times_math, times_text, custom_main, fonts.metrics)
+        if preview_search.layout_cache.math_preamble_sig != mbsig {
+            preview_search.layout_cache.math_box_slots.clear()
+            preview_search.layout_cache.math_preamble_sig = mbsig
+        }
+    }
     let anchors = pkg_state.anchors
     let t_layout = prof_now(prof.enabled)
-    let (doc, changed) = cli_layout_anchors(final_tex, blocks, final_envs, formulas, pkg_state.chrome, mut anchors, sync_mode != 0)
+    let (doc, changed) = cli_layout_anchors(final_tex, blocks, final_envs, formulas, pkg_state.chrome, mut anchors, sync_mode != 0, mut preview_search.layout_cache)
     prof.layout_ns += prof_delta(prof.enabled, t_layout)
     // Reflow only documents that print or link to changed page numbers.
     // The source is already expanded. Package loading and file I/O occur once.
@@ -4085,7 +4140,7 @@ priv fn compile_source_with_dir_and_aux_inner(
         } catch {
             MathError { .. } => fail CliError { kind: CLI_ERR_MATH, message: "$input_path: error: invalid formula after reference expansion" },
         }
-        let (next_doc, next_changed) = cli_layout_anchors(revised, next_blocks, revised_envs, next_math, pkg_state.chrome, mut next, sync_mode != 0)
+        let (next_doc, next_changed) = cli_layout_anchors(revised, next_blocks, revised_envs, next_math, pkg_state.chrome, mut next, sync_mode != 0, mut preview_search.layout_cache)
         doc = next_doc
         anchors = next
         final_tex = revised
@@ -4991,7 +5046,10 @@ priv fn compile_file_with_source_inner(opts: CliArgs, preview: Option<str>, mut 
     }
     if prof.enabled {
         prof.total_ns = prof_delta(prof.enabled, t_total)
-        let msg = "profile: total=${prof.total_ns / 1000}us aux=${prof.aux_ns / 1000}us env=${prof.env_ns / 1000}us pkg=${prof.pkg_ns / 1000}us parse=${prof.parse_ns / 1000}us math=${prof.math_ns / 1000}us layout=${prof.layout_ns / 1000}us fonts=${prof.fonts_ns / 1000}us pdf=${prof.pdf_ns / 1000}us\n"
+        let extra = if search.cache_layout {
+            " wh=${search.layout_cache.word_hits} wm=${search.layout_cache.word_misses} mah=${search.layout_cache.math_ast_cache.hits} mam=${search.layout_cache.math_ast_cache.misses} mbh=${search.layout_cache.math_box_hits} mbm=${search.layout_cache.math_box_misses}"
+        } else { "" }
+        let msg = "profile: total=${prof.total_ns / 1000}us aux=${prof.aux_ns / 1000}us env=${prof.env_ns / 1000}us pkg=${prof.pkg_ns / 1000}us parse=${prof.parse_ns / 1000}us math=${prof.math_ns / 1000}us layout=${prof.layout_ns / 1000}us fonts=${prof.fonts_ns / 1000}us pdf=${prof.pdf_ns / 1000}us$extra\n"
         try { std.sys.Stdio.write_err_bytes(msg)? } catch { std.sys.IoError { .. } => {}, }
     }
     CompileSummary { input_path, output_path: output_path.clone(), token_count, block_count, pdf_bytes, warnings }
@@ -6776,7 +6834,10 @@ pub fn run_preview_worker() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
         let profile = std.sys.Env.var_non_empty("BLOODTEX_PROFILE") is .Some("1")
         let options = parse_args(std.os.args())?
         if options.draft || options.recorder || !(options.synctex is .Some(0)) { return 1 }
-        let search = CliInputSearch { has_only: false, only_list: [], stack: [], immutable, cache_fonts: true, profile }
+        let search = CliInputSearch {
+            has_only: false, only_list: [], stack: [], immutable, cache_fonts: true, cache_layout: true,
+            layout_cache: PreviewLayoutCache { enabled: true }, profile,
+        }
         while read_preview_frame()? is .Some(raw_text) {
             let text = uni_normalize_line_endings(raw_text)
             if lp_try_fast_emit(mut search, text.clone(), delta_mode) { continue }
