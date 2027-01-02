@@ -5858,8 +5858,14 @@ test "cli handles UTF-8 boundaries, escaped bibliography, empty inputs and huge 
 test "preview line patch helpers guard plain text, diffs, envs and width" {
     assert lp_is_plain_text("Hello, world.123")
     assert lp_is_plain_text("Hello, world.")
+    assert lp_is_plain_text("well-known don't Note: a; b?!a/b+c=d")
+    assert !lp_is_plain_text("why? ok")
+    assert !lp_is_plain_text("hi! ok")
+    assert !lp_is_plain_text("pages 1--2")
+    assert !lp_is_plain_text("''quoted''")
     assert !lp_is_plain_text("Hello. World")
     assert !lp_is_plain_text(" leading space")
+    assert !lp_is_plain_text("trailing space ")
     assert !lp_is_plain_text("two  spaces")
     assert !lp_is_plain_text("file")
     assert !lp_is_plain_text("off")
@@ -5872,8 +5878,15 @@ test "preview line patch helpers guard plain text, diffs, envs and width" {
     assert !lp_source_has_open_env("\\begin{document}\n\\\\\n\\begin{quote}\n\\end{quote}\n\nbody\n", 47)
     let prev = "\\begin{document}\n\nHello world.\n\n\\end{document}\n"
     let cur = "\\begin{document}\n\nHello there.\n\n\\end{document}\n"
-    assert lp_single_line_diff(prev, cur) is .Some((18, 30, 30))
+    assert lp_single_line_diff(prev, cur) is .Some((18, 30, 30, 30, 30))
     assert lp_single_line_diff(prev, "\\begin{document}\n\nHello world.\nLine 2.\n\n\\end{document}\n") is .None
+    // Trailing space is trimmed for PDF matching while preserving source line_end.
+    assert lp_single_line_diff("\\begin{document}\n\nHello\n\n\\end{document}\n", "\\begin{document}\n\nHello \n\n\\end{document}\n") is .Some((18, 23, 24, 23, 23))
+    assert lp_single_line_diff("\\begin{document}\n\nHello \n\n\\end{document}\n", "\\begin{document}\n\nHello w\n\n\\end{document}\n") is .Some((18, 24, 25, 23, 25))
+    // Lines immediately after \maketitle\n or \begin{document}\n are accepted.
+    assert lp_single_line_diff("\\begin{document}\nHello\n\n\\end{document}\n", "\\begin{document}\nHelloa\n\n\\end{document}\n") is .Some((17, 22, 23, 22, 23))
+    assert lp_single_line_diff("\\title{T}\\maketitle\nHello\n\n\\end{document}\n", "\\title{T}\\maketitle\nHelloa\n\n\\end{document}\n") is .Some((20, 25, 26, 25, 26))
+    assert lp_single_line_diff("\\\\maketitle\nHello\n\n\\end{document}\n", "\\\\maketitle\nHelloa\n\n\\end{document}\n") is .None
     assert lp_line_width_x100("WWWW", 10) > lp_line_width_x100("iiii", 10)
     // Round-trip a synthetic PDF fragment through lp_patch_pdf_bytes and lp_scan_xref_for_shift
     let full = "1 0 obj\n<<>>\nendobj\n5 0 obj\n<< /Length         11 >>\nstream\n(Hello) Tj\n\nendstream\nendobj\n6 0 obj\n<<>>\nendobj\nxref\n0 7\n0000000000 65535 f \n0000000000 00000 n \n0000000000 00000 n \n0000000000 00000 n \n0000000000 00000 n \n0000000020 00000 n \n0000000089 00000 n \ntrailer\n<< /Size 7 >>\nstartxref\n109\n%%EOF\n"
@@ -5927,7 +5940,10 @@ priv fn read_preview_frame() -> Option<str> needs { std.sys.Stdio } fails { std.
 }
 
 priv fn lp_is_safe_byte(c: u8) -> bool {
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '.' || c == ','
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        || c == ' ' || c == '.' || c == ',' || c == '-' || c == '\''
+        || c == ':' || c == ';' || c == '?' || c == '!'
+        || c == '/' || c == '+' || c == '='
 }
 
 priv fn lp_has_ligature(s: str) -> bool {
@@ -5936,7 +5952,9 @@ priv fn lp_has_ligature(s: str) -> bool {
     while i + 1 < n {
         let a = s.byte(i)
         let b = s.byte(i + 1)
-        if a == 'f' && (b == 'i' || b == 'l' || b == 'f') { return true }
+        if (a == 'f' && (b == 'i' || b == 'l' || b == 'f'))
+            || (a == '-' && b == '-')
+            || (a == '\'' && b == '\'') { return true }
         i += 1
     }
     false
@@ -6082,8 +6100,23 @@ priv fn lp_find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
     .None
 }
 
+priv fn lp_is_standalone_start(src: str, ls: u64) -> bool {
+    if ls >= 2 && src.byte(ls - 1) == '\n' && src.byte(ls - 2) == '\n' {
+        return true
+    }
+    if ls >= 11 && src[ls - 11..ls] == "\\maketitle\n" {
+        return ls < 12 || src.byte(ls - 12) != '\\'
+    }
+    if ls >= 17 && src[ls - 17..ls] == "\\begin{document}\n" {
+        return ls < 18 || src.byte(ls - 18) != '\\'
+    }
+    false
+}
+
 // Locate the single changed standalone paragraph line between `prev` and `cur`.
-priv fn lp_single_line_diff(prev: str, cur: str) -> Option<(u64, u64, u64)> {
+// Returns `(ls, ple, cle, rple, rcle)` where `rple`/`rcle` trim trailing spaces
+// to match the PDF text stream while `ple`/`cle` preserve full source bounds.
+priv fn lp_single_line_diff(prev: str, cur: str) -> Option<(u64, u64, u64, u64, u64)> {
     let pn = prev.len()
     let cn = cur.len()
     if pn == 0 || cn == 0 || pn > 4 * 1024 * 1024 || cn > 4 * 1024 * 1024 { return .None }
@@ -6100,14 +6133,19 @@ priv fn lp_single_line_diff(prev: str, cur: str) -> Option<(u64, u64, u64)> {
     while ple < pn && prev.byte(ple) != '\n' { ple += 1 }
     let cle = cn - suf
     while cle < cn && cur.byte(cle) != '\n' { cle += 1 }
-    // Require standalone single-line paragraph surrounded by blank lines.
-    if ls < 2 || prev.byte(ls - 1) != '\n' || prev.byte(ls - 2) != '\n' { return .None }
+    // Require standalone single-line paragraph (blank line before, or directly
+    // after \maketitle\n / \begin{document}\n) and blank line after.
+    if !lp_is_standalone_start(prev, ls) || !lp_is_standalone_start(cur, ls) { return .None }
     if ple + 2 > pn || prev.byte(ple) != '\n' || prev.byte(ple + 1) != '\n' { return .None }
     if cle + 2 > cn || cur.byte(cle) != '\n' || cur.byte(cle + 1) != '\n' { return .None }
-    let old_line = prev[ls..ple]
-    let new_line = cur[ls..cle]
+    let rple = ple
+    while rple > ls && prev.byte(rple - 1) == ' ' { rple -= 1 }
+    let rcle = cle
+    while rcle > ls && cur.byte(rcle - 1) == ' ' { rcle -= 1 }
+    let old_line = prev[ls..rple]
+    let new_line = cur[ls..rcle]
     if !lp_is_plain_text(old_line) || !lp_is_plain_text(new_line) { return .None }
-    .Some((ls, ple, cle))
+    .Some((ls, ple, cle, rple, rcle))
 }
 
 priv fn lp_parse_u64_ascii(bytes: [u8], start: u64, end: u64) -> Option<u64> {
@@ -6332,7 +6370,7 @@ priv fn lp_try_fast_emit(mut search: CliInputSearch, new_source: str, delta_mode
             || search.line_patch.prev_source.is_empty() || search.line_patch.prev_pdf.is_empty() {
         return false
     }
-    let (ls, ple, cle) = match lp_single_line_diff(search.line_patch.prev_source, new_source) {
+    let (ls, ple, cle, rple, rcle) = match lp_single_line_diff(search.line_patch.prev_source, new_source) {
         .Some(v) => v,
         .None => return false,
     }
@@ -6343,8 +6381,8 @@ priv fn lp_try_fast_emit(mut search: CliInputSearch, new_source: str, delta_mode
     if search.line_patch.prev_pdf_stale && !same_line {
         return false
     }
-    let old_line = search.line_patch.prev_source[ls..ple]
-    let new_line = new_source[ls..cle]
+    let old_line = search.line_patch.prev_source[ls..rple]
+    let new_line = new_source[ls..rcle]
     let (str_start, str_end, len_pos, stream_len, obj_id, line_x, font_size, max_w_x100) = if same_line {
         (search.line_patch.str_start, search.line_patch.str_end,
          search.line_patch.len_pos, search.line_patch.stream_len, search.line_patch.content_obj_id,
