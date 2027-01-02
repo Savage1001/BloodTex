@@ -174,7 +174,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert cached_m[1] == fresh_m2
     assert cached_m[2] == fresh_m1
     assert 'mah=59 mam=1' in m_profs[1], m_profs[1]
-    assert 'mbh=59 mbm=1' in m_profs[1], m_profs[1]
+    assert 'mbh=0 mbm=1' in m_profs[1], m_profs[1]
+    assert 'ps=1/' in m_profs[1] and 'ps=1/0' not in m_profs[1], m_profs[1]
 
     # 3. Changing math macros (\newcommand / \renewcommand) and times/mathptmx/fontspec across frames
     macro_v1 = (
@@ -238,3 +239,186 @@ with tempfile.TemporaryDirectory() as tmp:
     assert cached_t[1] == fresh_t2
     assert cached_t[2] == fresh_t1
 print("Hyphenation, math_60eq, macro/times, cache eviction, and table cache tests produce byte-identical PDFs.")
+
+# Prefix block-snapshot reuse must produce byte-identical PDFs across edits at end,
+# middle, and line 1, reflow (line/page add/remove), structural/global switches,
+# open environments, and footnotes.
+def _assert_seq_parity(work: Path, label: str, sources: list[bytes], expect_hit_indices=(), expect_bail_indices=(), extra_env=None):
+    fresh = [_compile_sequence(work, extra_env or {}, [s])[0] for s in sources]
+    cached, profs = _compile_with_profiles(work, extra_env or {}, sources)
+    for idx, (f_pdf, c_pdf) in enumerate(zip(fresh, cached)):
+        assert c_pdf == f_pdf, f'{label}: byte mismatch at index {idx} (prof={profs[idx]})'
+    for idx in expect_hit_indices:
+        assert ' ps=1/' in profs[idx] and ' ps=1/0' not in profs[idx], f'{label}: expected snapshot hit at {idx}, got {profs[idx]}'
+    for idx in expect_bail_indices:
+        assert ' ps=0/0' in profs[idx], f'{label}: expected snapshot bail at {idx}, got {profs[idx]}'
+    return profs
+
+with tempfile.TemporaryDirectory() as tmp:
+    work = Path(tmp)
+    # large_150s: 80%, 50%, line 1, section rename, add/remove lines & page reflow
+    def _large150(edits=None, extra_tail=""):
+        edits = edits or {}
+        parts = ['\\documentclass[11pt]{article}', '\\begin{document}']
+        for i in range(1, 151):
+            sec = edits.get(('sec', i), f'Section {i}: Performance Analysis')
+            body = edits.get(('body', i),
+                f'Paragraph {i} examines algorithmic efficiency, memory locality, and deterministic '
+                f'typesetting behavior across multi-page technical manuscripts for revision {i}.')
+            parts.append(f'\\section{{{sec}}}')
+            parts.append(body)
+            parts.append('')
+        if extra_tail:
+            parts.append(extra_tail)
+        parts.append('\\end{document}\n')
+        return '\n'.join(parts).encode('ascii')
+
+    l_base = _large150()
+    l_end = _large150({('body', 120): 'Edited paragraph 120 with updated phrasing and extra words to shift lines.'})
+    l_mid = _large150({('body', 75): 'Edited paragraph 75 right in the middle of the manuscript.'})
+    l_start = _large150({('body', 1): 'Edited paragraph 1 on the first page must bail cleanly.'})
+    l_sec = _large150({('sec', 120): 'Section 120: Renamed Heading'})
+    l_reflow_grow = _large150(extra_tail='\n\n'.join(f'Extra reflow paragraph {k} forcing new page output.' for k in range(25)))
+    l_reflow_shrink = _large150({('body', 120): 'Short.'})
+    _assert_seq_parity(
+        work, 'large_150s',
+        [l_base, l_end, l_mid, l_sec, l_reflow_grow, l_reflow_shrink, l_start, l_base],
+        expect_hit_indices=(1, 2, 3, 4, 5),
+        expect_bail_indices=(0, 6, 7),
+    )
+
+    # math_60eq: 80%, 50%, line 1
+    def _math60_full(edits=None):
+        edits = edits or {}
+        parts = ['\\documentclass[11pt]{article}', '\\usepackage{amsmath}', '\\begin{document}']
+        for i in range(1, 61):
+            val = edits.get(i, i)
+            parts.append(f'\\noindent Eq {i}: $f_{{{i}}}(x) = \\frac{{x^2 + {val}}}{{\\sqrt{{x + 1}}}} + \\sum_{{k=1}}^{{n}} \\alpha_k \\beta_{{{i}}}$.\\par')
+            parts.append(f'\\[ g_{{{i}}}(x) = \\frac{{x^2 + {val}}}{{\\sqrt{{x + 1}}}} + \\int_0^\\infty e^{{-t^2}}\\,dt \\]')
+            parts.append('')
+        parts.append('\\end{document}\n')
+        return '\n'.join(parts).encode('ascii')
+
+    _assert_seq_parity(
+        work, 'math_60eq',
+        [_math60_full(), _math60_full({48: 999}), _math60_full({30: 888}), _math60_full({1: 777}), _math60_full()],
+        expect_hit_indices=(1, 2),
+        expect_bail_indices=(0, 3, 4),
+    )
+
+    # tables_25: 80%, 50%, line 1
+    def _tables25(edits=None):
+        edits = edits or {}
+        parts = ['\\documentclass[11pt]{article}', '\\begin{document}']
+        for i in range(1, 26):
+            val = edits.get(i, f'ColA {i}')
+            parts.append(f'\\section{{Table Section {i}}}')
+            rows = [f'Row {r} & {val}-{r} & {i*r} & $x_{{{r}}}^{{2}} + {i}$ \\\\' for r in range(1, 9)]
+            parts.append('\\begin{tabular}{llrr}\n\\hline\n' + '\n'.join(rows) + '\n\\hline\n\\end{tabular}')
+            parts.append('')
+        parts.append('\\end{document}\n')
+        return '\n'.join(parts).encode('ascii')
+
+    _assert_seq_parity(
+        work, 'tables_25',
+        [_tables25(), _tables25({20: 'EditedA'}), _tables25({13: 'MiddleA'}), _tables25({1: 'StartA'}), _tables25()],
+        expect_hit_indices=(1, 2),
+        expect_bail_indices=(0, 3, 4),
+    )
+
+    # Labels, refs, macros, preamble, twocolumn, twoside, geometry, open envs, footnotes
+    def _make_ref_doc(sec_title="Alpha", ref_target="sec:one", macro="one", doc_opts="11pt", extra_pkg="", body_extra="", use_newgeo=False, use_fn=False, open_item=False, open_table=False):
+        geo = '\\newgeometry{margin=2cm}\n' if use_newgeo else ''
+        fn = 'Note here\\footnote{Footnote text one.}.\n\n' if use_fn else ''
+        item = '\\begin{itemize}\n\\item First item\n\\item Second item edited\n\\end{itemize}\n\n' if open_item else ''
+        tab = '\\begin{table}[h]\n\\begin{tabular}{ll}\nA & B \\\\\nC & D \\\\\n\\end{tabular}\n\\caption{Tab}\n\\end{table}\n\n' if open_table else ''
+        blocks = '\n\n'.join(f'Padding paragraph {k} with enough text to cross snapshot boundaries cleanly.' for k in range(1, 16))
+        return (
+            f'\\documentclass[{doc_opts}]{{article}}\n{extra_pkg}\\newcommand{{\\myword}}{{{macro}}}\n'
+            f'\\begin{{document}}\n\\section{{{sec_title}}}\\label{{sec:one}}\nSee Section~\\ref{{{ref_target}}} and \\myword.\n\n'
+            f'{blocks}\n\n{geo}{fn}{item}{tab}\\section{{Tail}}\\label{{sec:two}}\nTail text {body_extra} referring to \\ref{{sec:one}} and \\ref{{sec:two}}.\n'
+            f'\\end{{document}}\n'
+        ).encode('ascii')
+
+    _assert_seq_parity(
+        work, 'guards_and_switches',
+        [
+            _make_ref_doc(),
+            _make_ref_doc(body_extra='updated'),
+            _make_ref_doc(sec_title='Alpha Renamed', body_extra='updated'),
+            _make_ref_doc(ref_target='sec:two', body_extra='updated'),
+            _make_ref_doc(macro='two', body_extra='updated'),
+            _make_ref_doc(doc_opts='12pt', body_extra='updated'),
+            _make_ref_doc(doc_opts='11pt,twocolumn', body_extra='updated'),
+            _make_ref_doc(doc_opts='11pt,twoside', body_extra='updated'),
+            _make_ref_doc(extra_pkg='\\usepackage[margin=1.5in]{geometry}\n', body_extra='updated'),
+            _make_ref_doc(extra_pkg='\\usepackage{geometry}\n', use_newgeo=True, body_extra='updated'),
+            _make_ref_doc(use_fn=True, body_extra='updated'),
+            _make_ref_doc(use_fn=True, body_extra='updated again'),
+            _make_ref_doc(open_item=True, body_extra='updated'),
+            _make_ref_doc(open_item=True, body_extra='updated twice'),
+            _make_ref_doc(open_table=True, body_extra='updated'),
+            _make_ref_doc(open_table=True, body_extra='updated thrice'),
+            _make_ref_doc(),
+        ],
+    )
+    # Footnote on page 1 followed by edits on page 2 and page 3
+    def _multi_page_fn(tail_word="one", fn_word="alpha"):
+        p1 = ' '.join(f'Intro sentence {k} with a footnote\\footnote{{Note {fn_word}.}}.' if k == 1 else f'Intro sentence {k} filling page one cleanly.' for k in range(1, 20))
+        p2 = '\n\n'.join(f'Page two paragraph {k} describing layout details clearly.' for k in range(1, 25))
+        return f'\\documentclass[11pt]{{article}}\n\\begin{{document}}\n{p1}\n\\clearpage\n{p2}\n\nTail {tail_word}.\n\\end{{document}}\n'.encode('ascii')
+
+    _assert_seq_parity(
+        work, 'footnotes_multipage',
+        [_multi_page_fn('one', 'alpha'), _multi_page_fn('two', 'alpha'), _multi_page_fn('two', 'beta'), _multi_page_fn('three', 'beta')],
+    )
+
+    # tikz_15 and images_60 byte-parity across 80%, 50%, and line 1 edits
+    def _tikz15(edits=None):
+        edits = edits or {}
+        parts = ['\\documentclass[11pt]{article}', '\\usepackage{tikz}', '\\begin{document}']
+        for i in range(1, 16):
+            lbl = edits.get(i, f'Label {i}')
+            parts.append(f'\\section{{Diagram {i}}}')
+            parts.append(
+                '\\begin{tikzpicture}\n'
+                f'\\draw[->] (0,0) -- (4,0) node[right] {{x{i}}};\n'
+                '\\draw[->] (0,0) -- (0,2) node[above] {y};\n'
+                f'\\node at (2,0.3) {{{lbl}}};\n'
+                '\\end{tikzpicture}\n'
+            )
+        parts.append('\\end{document}\n')
+        return '\n'.join(parts).encode('ascii')
+
+    _assert_seq_parity(
+        work, 'tikz_15',
+        [_tikz15(), _tikz15({12: 'Edit 12'}), _tikz15({8: 'Edit 8'}), _tikz15({1: 'Edit 1'}), _tikz15()],
+        expect_hit_indices=(1, 2),
+        expect_bail_indices=(0, 3, 4),
+    )
+
+    # Minimal valid 1x1 RGB PNG (67 bytes) so test has no extra dependency.
+    png_1x1 = (
+        b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01'
+        b'\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0'
+        b'\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82'
+    )
+    (work / 'px.png').write_bytes(png_1x1)
+    def _images60(edits=None):
+        edits = edits or {}
+        parts = ['\\documentclass[11pt]{article}', '\\usepackage{graphicx}', '\\begin{document}']
+        for i in range(1, 61):
+            cap = edits.get(i, f'Caption text for image {i} describing output.')
+            parts.append(cap)
+            parts.append('\\includegraphics[width=2cm]{px.png}')
+            parts.append('')
+        parts.append('\\end{document}\n')
+        return '\n'.join(parts).encode('ascii')
+
+    _assert_seq_parity(
+        work, 'images_60',
+        [_images60(), _images60({48: 'Edited caption 48.'}), _images60({30: 'Edited caption 30.'}), _images60({1: 'Edited caption 1.'}), _images60()],
+        expect_hit_indices=(1, 2),
+        expect_bail_indices=(0, 3, 4),
+    )
+print("Prefix block-snapshot byte-parity tests passed across large_150s, math_60eq, tables_25, tikz_15, images_60, reflow, switches, open envs, and footnotes.")
