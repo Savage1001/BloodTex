@@ -422,3 +422,129 @@ with tempfile.TemporaryDirectory() as tmp:
         expect_bail_indices=(0, 3, 4),
     )
 print("Prefix block-snapshot byte-parity tests passed across large_150s, math_60eq, tables_25, tikz_15, images_60, reflow, switches, open envs, and footnotes.")
+
+# Regression tests for v0.0.17 audit fixes:
+# 1. UTF-8 multi-byte chars near ls-12 / ls-18 in lp_is_standalone_start (no exit 101 crash)
+# 2. Commented / trailing % \maketitle and % \begin{document} (must emit FULL, exact byte-parity)
+# 3. PREFIX_SNAP preserving .page/.y (/Dest & /Dests) for \chapter, \part, empty \section{}, longtable \caption
+# 4. Missing main.aux -> created main.aux updates \ref{missing:lbl} from ?? to 42
+def _send_with_status(proc, source: bytes) -> tuple[str, bytes]:
+    proc.stdin.write(f'{len(source):08d}'.encode('ascii') + source)
+    proc.stdin.flush()
+    header = proc.stdout.readline().decode('ascii').strip()
+    if header.startswith('D'):
+        return 'DELTA', b''
+    return 'FULL', proc.stdout.read(int(header))
+
+def _run_delta_seq(work: Path, sources: list[bytes]) -> list[tuple[str, bytes]]:
+    run_env = dict(
+        os.environ,
+        REFRACT_PDF_STDOUT='1',
+        REFRACT_PREVIEW_WORKER='1',
+        REFRACT_IMMUTABLE_INPUTS='1',
+        REFRACT_PDF_DELTA='1',
+    )
+    proc = subprocess.Popen(
+        [exe, 'main.tex', '-synctex=0', '-o', 'main.pdf'],
+        cwd=work, env=run_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        out = [_send_with_status(proc, src) for src in sources]
+        proc.stdin.close()
+        rc = proc.wait(timeout=10)
+        stderr = proc.stderr.read().decode('utf-8', errors='replace')
+        assert rc == 0, f'preview worker exited {rc}: {stderr}'
+        return out
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+with tempfile.TemporaryDirectory() as tmp:
+    work = Path(tmp)
+    # 1. Multi-byte UTF-8 right at ls-12 and ls-18 (previously panicked with exit 101)
+    for prefix_a, prefix_b in [
+        ('ééééé\\maketitle', 'ééééé\\maketitle'),
+        ('% é\\begin{document}', '% é\\begin{document}'),
+        ('é\\maketitle', 'é\\maketitle'),
+    ]:
+        # Place valid \begin{document} first, then a line ending with the multi-byte pattern
+        d1 = (
+            f'\\documentclass{{article}}\n\\begin{{document}}\n'
+            f'{prefix_a}\nHello world\n\nTail.\n\\end{{document}}\n'
+        ).encode('utf-8')
+        d2 = (
+            f'\\documentclass{{article}}\n\\begin{{document}}\n'
+            f'{prefix_b}\nHello there\n\nTail.\n\\end{{document}}\n'
+        ).encode('utf-8')
+        fresh1 = _compile_sequence(work, {}, [d1])[0]
+        fresh2 = _compile_sequence(work, {}, [d2])[0]
+        out = _run_delta_seq(work, [d1, d2])
+        assert out[0] == ('FULL', fresh1)
+        assert out[1] == ('FULL', fresh2), f'expected exact FULL parity for {prefix_a!r}, got {out[1][0]}'
+
+    # 2. Commented % \maketitle and % \begin{document} preceding lines must emit FULL with byte-parity
+    for comment_line in ['% \\maketitle', '  % \\maketitle', '% \\begin{document}', '  % \\begin{document}', 'text \\maketitle']:
+        c1 = (
+            f'\\documentclass{{article}}\n\\begin{{document}}\n'
+            f'{comment_line}\nAlpha one\n\nTail.\n\\end{{document}}\n'
+        ).encode('utf-8')
+        c2 = (
+            f'\\documentclass{{article}}\n\\begin{{document}}\n'
+            f'{comment_line}\nAlpha two\n\nTail.\n\\end{{document}}\n'
+        ).encode('utf-8')
+        fresh1 = _compile_sequence(work, {}, [c1])[0]
+        fresh2 = _compile_sequence(work, {}, [c2])[0]
+        out = _run_delta_seq(work, [c1, c2])
+        assert out[0] == ('FULL', fresh1)
+        assert out[1] == ('FULL', fresh2), f'expected FULL parity for comment line {comment_line!r}, got {out[1][0]}'
+
+    # 3. PREFIX_SNAP must preserve /Dest & /Dests for \part, \chapter, empty \section{}, and longtable \caption
+    def _report_doc(tail_word: str) -> bytes:
+        pad = '\n\n'.join(f'Filler paragraph {i} with enough prose to cross snapshot spacing easily.' for i in range(1, 14))
+        return (
+            '\\documentclass{report}\n\\usepackage{hyperref}\n\\usepackage{longtable}\n'
+            '\\begin{document}\n'
+            '\\part{Part One}\n\\chapter{One}\\label{ch:one}\nIntro text citing Chapter~\\ref{ch:two} (p.~\\pageref{ch:two}) and Table~\\ref{tab:lt}.\n\n'
+            '\\part{Part Two}\\label{pt:two}\n'
+            '\\chapter{Two}\\label{ch:two}\n'
+            '\\section{}\n'
+            '\\begin{longtable}{ll}\n\\caption{Long table caption}\\label{tab:lt} \\\\\nA & B \\\\\n\\end{longtable}\n\n'
+            f'{pad}\n\nTail {tail_word} referencing \\ref{{ch:two}} on page \\pageref{{ch:two}} and \\ref{{tab:lt}}.\n'
+            '\\end{document}\n'
+        ).encode('ascii')
+
+    b1, b2 = _report_doc('alpha'), _report_doc('beta')
+    _assert_seq_parity(work, 'report_dests_snapshot', [b1, b2, b1], expect_hit_indices=(1,), expect_bail_indices=(0,))
+
+    # 4. Missing main.aux must NOT be cached as permanently missing across preview frames
+    aux_doc = (
+        '\\documentclass{article}\n\\begin{document}\n'
+        'Missing label ref: \\ref{missing:lbl}.\n\\end{document}\n'
+    ).encode('ascii')
+    aux_path = work / 'main.aux'
+    if aux_path.exists():
+        aux_path.unlink()
+    run_env = dict(os.environ, REFRACT_PDF_STDOUT='1', REFRACT_PREVIEW_WORKER='1', REFRACT_IMMUTABLE_INPUTS='1')
+    proc = subprocess.Popen(
+        [exe, 'main.tex', '-synctex=0', '-o', 'main.pdf'],
+        cwd=work, env=run_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        pdf_missing = _send_and_read(proc, aux_doc)
+        text_missing = subprocess.check_output(['pdftotext', '-', '-'], input=pdf_missing).decode()
+        assert '??' in text_missing, text_missing
+        aux_path.write_text('\\relax\n\\newlabel{missing:lbl}{{42}{1}}\n', encoding='ascii')
+        pdf_found = _send_and_read(proc, aux_doc)
+        text_found = subprocess.check_output(['pdftotext', '-', '-'], input=pdf_found).decode()
+        assert '42' in text_found and '??' not in text_found, text_found
+        # With immutable inputs enabled, caching valid aux labels still works on subsequent frames.
+        pdf_cached = _send_and_read(proc, aux_doc)
+        assert pdf_cached == pdf_found
+        proc.stdin.close()
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+print("v0.0.17 stability regression tests passed (UTF-8 boundary, comment guards, book/longtable destinations, aux retry).")
