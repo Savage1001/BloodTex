@@ -6,7 +6,7 @@
 
 **LaTeX documents, compiled to PDF in Blood.**
 
-[0.0.15 release notes](docs/releases/v0.0.15.md) · [Build](#build) · [Compile](#compile-a-document) · [Refract](docs/REFRACT.md) · [Tests](docs/VERIFY.md)
+[0.0.16 release notes](docs/releases/v0.0.16.md) · [Build](#build) · [Compile](#compile-a-document) · [Refract](docs/REFRACT.md) · [Tests](docs/VERIFY.md)
 
 </p>
 
