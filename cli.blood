@@ -4061,6 +4061,8 @@ priv fn compile_source_with_dir_and_aux_inner(
         preview_search.layout_cache.word_misses = 0
         preview_search.layout_cache.math_box_hits = 0
         preview_search.layout_cache.math_box_misses = 0
+        preview_search.layout_cache.prefix_snap_hits = 0
+        preview_search.layout_cache.prefix_snap_bytes = 0
     }
     let t_math = prof_now(prof.enabled)
     let formulas = try {
@@ -5047,7 +5049,7 @@ priv fn compile_file_with_source_inner(opts: CliArgs, preview: Option<str>, mut 
     if prof.enabled {
         prof.total_ns = prof_delta(prof.enabled, t_total)
         let extra = if search.cache_layout {
-            " wh=${search.layout_cache.word_hits} wm=${search.layout_cache.word_misses} mah=${search.layout_cache.math_ast_cache.hits} mam=${search.layout_cache.math_ast_cache.misses} mbh=${search.layout_cache.math_box_hits} mbm=${search.layout_cache.math_box_misses}"
+            " wh=${search.layout_cache.word_hits} wm=${search.layout_cache.word_misses} mah=${search.layout_cache.math_ast_cache.hits} mam=${search.layout_cache.math_ast_cache.misses} mbh=${search.layout_cache.math_box_hits} mbm=${search.layout_cache.math_box_misses} ps=${search.layout_cache.prefix_snap_hits}/${search.layout_cache.prefix_snap_bytes}"
         } else { "" }
         let msg = "profile: total=${prof.total_ns / 1000}us aux=${prof.aux_ns / 1000}us env=${prof.env_ns / 1000}us pkg=${prof.pkg_ns / 1000}us parse=${prof.parse_ns / 1000}us math=${prof.math_ns / 1000}us layout=${prof.layout_ns / 1000}us fonts=${prof.fonts_ns / 1000}us pdf=${prof.pdf_ns / 1000}us$extra\n"
         try { std.sys.Stdio.write_err_bytes(msg)? } catch { std.sys.IoError { .. } => {}, }

@@ -313,6 +313,8 @@ priv const WORD_CACHE_SLOTS: u64 = 2039
 priv const MATH_BOX_CACHE_SLOTS: u64 = 1021
 priv const MATH_BOX_MAX_RAW_LEN: u64 = 1024
 priv const MATH_BOX_MAX_ATOMS: u64 = 256
+priv const PREFIX_SNAP_MAX: u64 = 48
+priv const PREFIX_SNAP_MIN_BYTES: u64 = 128
 
 pub struct CachedMathPiece {
     body: MathBox,
@@ -329,6 +331,77 @@ pub struct MathBoxCacheEntry {
     pieces: Vec<CachedMathPiece> = [],
 }
 
+priv struct LayoutPrefixSnapshot {
+    source_offset: u64 = 0,
+    prev_gap_pos: u64 = 0,
+    bi: u64 = 0,
+    m_idx: u64 = 0,
+    division_index: u64 = 0,
+    caption_index: u64 = 0,
+    theorem_index: u64 = 0,
+    equation_index: u64 = 0,
+    lines_len: u64 = 0,
+    rules_len: u64 = 0,
+    vectors_len: u64 = 0,
+    links_len: u64 = 0,
+    images_len: u64 = 0,
+    contents_len: u64 = 0,
+    bib_lines_len: u64 = 0,
+    anchor_pages_len: u64 = 0,
+    stretch_len: u64 = 0,
+    stretch_start: u64 = 0,
+    shrink_used: u64 = 0,
+    tail_stretch: Vec<StretchBoundary> = [],
+    notes_len: u64 = 0,
+    page: u64 = 0,
+    y: u64 = 0,
+    top_y: u64 = 0,
+    indent: u64 = 0,
+    leading_fraction: u64 = 50,
+    last_baseline: u64 = 0,
+    last_line_end: u64 = 0,
+    last_position: u64 = 0,
+    parskip: u64 = 0,
+    par_shrink: u64 = 0,
+    float_end_y: u64 = 0,
+    fixed_bottom: u64 = 0,
+    fixed_boundary: u64 = 0,
+    fixed_after_heading: bool = false,
+    fixed_baseline: u64 = 0,
+    cur_style: StyleState,
+    flow: PageFlow,
+    usable_width: u64 = 0,
+    page_usable_width: u64 = 0,
+    parskip_pt: u64 = 0,
+    parindent_pt: u64 = 0,
+    para_after_heading: bool = false,
+    noindent_next: bool = false,
+    indent_next: bool = false,
+    last_group_was_large_heading: bool = false,
+    page_start_line_count: u64 = 0,
+    page_start_rule_count: u64 = 0,
+    footnote_no: u64 = 0,
+    chapter_no: u64 = 0,
+    chapter_end: u64 = 0,
+    part_no: u64 = 0,
+    heading_lines: u64 = 0,
+    heading_rank: u64 = 0,
+    theorem_end_lines: u64 = 0,
+    theorem_end_skip: u64 = 0,
+    display_end: u64 = 0,
+    display_lines: u64 = 0,
+    skip_until: u64 = 0,
+    font_resume: u64 = 0,
+    pending_cmd_end: u64 = 0,
+    pending_kind: u64 = BLOCK_PARAGRAPH,
+    abstract_indent: u64 = 0,
+    abstract_width: u64 = 0,
+    abstract_parindent: u64 = 0,
+    bib_indent: u64 = 0,
+    bib_first: bool = true,
+    colors_len: u64 = 0,
+}
+
 pub struct PreviewLayoutCache {
     pub enabled: bool = false,
     pub hyphen_sig: str = "",
@@ -340,6 +413,94 @@ pub struct PreviewLayoutCache {
     pub word_misses: u64 = 0,
     pub math_box_hits: u64 = 0,
     pub math_box_misses: u64 = 0,
+    pub prefix_sig: str = "",
+    pub prefix_tex: str = "",
+    pub prefix_anchor_offsets: Vec<u64> = [],
+    prefix_snapshots: Vec<LayoutPrefixSnapshot> = [],
+    prefix_lines: Vec<PositionedLine> = [],
+    prefix_rules: Vec<PageRule> = [],
+    prefix_vectors: Vec<PageVector> = [],
+    prefix_links: Vec<PdfLink> = [],
+    prefix_images: Vec<PdfImage> = [],
+    prefix_contents: Vec<TocPlacement> = [],
+    prefix_bib_lines: Vec<u64> = [],
+    prefix_anchor_pages: Vec<u64> = [],
+    prefix_anchor_y: Vec<u64> = [],
+    prefix_stretch: Vec<StretchBoundary> = [],
+    prefix_notes: Vec<PageNote> = [],
+    prefix_div_pages: Vec<u64> = [],
+    prefix_div_y: Vec<u64> = [],
+    prefix_cap_pages: Vec<u64> = [],
+    prefix_cap_y: Vec<u64> = [],
+    pub prefix_snap_hits: u64 = 0,
+    pub prefix_snap_bytes: u64 = 0,
+}
+
+priv fn prefix_cache_clear(mut cache: PreviewLayoutCache) {
+    cache.prefix_sig = ""
+    cache.prefix_tex = ""
+    cache.prefix_anchor_offsets.clear()
+    cache.prefix_snapshots.clear()
+    cache.prefix_lines.clear()
+    cache.prefix_rules.clear()
+    cache.prefix_vectors.clear()
+    cache.prefix_links.clear()
+    cache.prefix_images.clear()
+    cache.prefix_contents.clear()
+    cache.prefix_bib_lines.clear()
+    cache.prefix_anchor_pages.clear()
+    cache.prefix_anchor_y.clear()
+    cache.prefix_stretch.clear()
+    cache.prefix_notes.clear()
+    cache.prefix_div_pages.clear()
+    cache.prefix_div_y.clear()
+    cache.prefix_cap_pages.clear()
+    cache.prefix_cap_y.clear()
+}
+
+priv fn prefix_diff_pos(a: str, b: str) -> u64 {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = std.num.min(ab.len(), bb.len())
+    let i: u64 = 0
+    while i < n && ab[i] == bb[i] { i += 1 }
+    i
+}
+
+priv fn layout_prefix_sig(
+    tex: str, doc_start: u64, hyphen_sig: str, settings: Option<PageChrome>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("d:$doc_start|")
+    if doc_start > 0 { out.push_str(tex[0..doc_start]) }
+    out.push_str("|h:")
+    out.push_str(hyphen_sig)
+    if settings is .Some(ch) {
+        out.push_str("|s:1")
+        out.push_byte(if ch.times { '1' } else { '0' })
+        out.push_byte(if ch.has_geometry { '1' } else { '0' })
+        out.push_byte(if ch.opentype { '1' } else { '0' })
+        out.push_byte(if ch.fancy_active { '1' } else { '0' })
+        out.push_str("|g:${ch.geometry}|p:${ch.presets.len()}")
+        for pr in ch.presets {
+            out.push_str(",${pr.name}:${pr.end}")
+        }
+        out.push_str("|f:${ch.fonts.faces.len()}|gr:${ch.graphics.len()}")
+        for gr in ch.graphics {
+            out.push_str(",${gr.search}:${gr.page}:${gr.pagebox}:${gr.w}:${gr.h}:${gr.exact_w}:${gr.exact_h}:${gr.path}")
+        }
+        out.push_str("|ss:${ch.section_styles.len()}")
+        for ss in ch.section_styles {
+            out.push_byte(if ss.formatted { '1' } else { '0' })
+            out.push_byte(if ss.spacing { '1' } else { '0' })
+            out.push_byte(if ss.suppress_indent { '1' } else { '0' })
+            out.push_str(",${ss.format}|${ss.label}|${ss.sep}|${ss.before_code}|${ss.after_code}|${ss.left}|${ss.right}|${ss.before_space}|${ss.after_space}")
+        }
+        out.push_str("|ch:${ch.lhead}|${ch.chead}|${ch.rhead}|${ch.lfoot}|${ch.cfoot}|${ch.rfoot}|${ch.headrule_x100}|${ch.footrule_x100}")
+    } else {
+        out.push_str("|s:0")
+    }
+    out.into_str_lossy()
 }
 
 priv fn math_box_hash(raw: str, font_size: u64, is_display: bool, mod_val: u64) -> u64 {
@@ -8309,11 +8470,11 @@ pub fn layout_prepared_cached(
     let floats: Vec<BoxContext> = []
     let top_y = page_height - frame.top
     let cursor = Cursor { languages, sync: SyncLayout { enabled: sync }, page: 0, y: top_y, top_y, indent: 0, frame: frame.clone(), source_len: src_len, anchor_offsets }
+    let hsig = if cache.enabled { hyphen_bank_signature(cursor.languages) } else { "" }
     if cache.enabled {
-        let hsig = hyphen_bank_signature(cursor.languages)
         if cache.hyphen_sig != hsig {
             cache.word_cache.clear()
-            cache.hyphen_sig = hsig
+            cache.hyphen_sig = hsig.clone()
         }
         cursor.word_cache = move cache.word_cache
         cache.word_cache = []
@@ -8393,10 +8554,231 @@ pub fn layout_prepared_cached(
     let display_end: u64 = 0
     let display_lines: u64 = 0
     let bi: u64 = 0
+    let snap_doc_ok = cache.enabled && !sync && frame.columns == 1 && !frame.twoside
+        && cursor.fonts.faces.is_empty() && doc_start > 0
+    let snap_sig = if snap_doc_ok { layout_prefix_sig(tex, doc_start, hsig, settings) } else { "" }
+    let snap_step = if doc_end > doc_start { std.num.max(PREFIX_SNAP_MIN_BYTES, (doc_end - doc_start) / 40) } else { PREFIX_SNAP_MIN_BYTES }
+    let last_snap_offset: u64 = 0
+    let snap_hit = false
+    if snap_doc_ok && !cache.prefix_snapshots.is_empty() && cache.prefix_sig == snap_sig {
+        let diff_pos = prefix_diff_pos(cache.prefix_tex, tex)
+        let k = cache.prefix_snapshots.len()
+        while k > 0 {
+            k -= 1
+            let s = cache.prefix_snapshots[k]
+            if s.source_offset >= diff_pos || s.prev_gap_pos >= diff_pos || s.source_offset > doc_end { continue }
+            if s.bi == 0 || s.bi >= blocks.len() || blocks[s.bi].start != s.source_offset { continue }
+            if blocks[s.bi - 1].start + blocks[s.bi - 1].len >= diff_pos { continue }
+            if s.m_idx > math_asts.len() { continue }
+            if s.m_idx > 0 && math_asts[s.m_idx - 1].span.close_start + math_asts[s.m_idx - 1].span.close_len >= diff_pos { continue }
+            if s.m_idx < math_asts.len() && math_asts[s.m_idx].span.open_start < s.source_offset { continue }
+            if s.division_index > divisions.entries.len() || s.caption_index > divisions.captions.len() { continue }
+            if s.theorem_index > divisions.theorems.len() || s.equation_index > divisions.equations.len() { continue }
+            if s.division_index > 0 && divisions.entries[s.division_index - 1].after >= diff_pos { continue }
+            if s.caption_index > 0 && divisions.captions[s.caption_index - 1].after >= diff_pos { continue }
+            if s.lines_len > cache.prefix_lines.len() || s.rules_len > cache.prefix_rules.len()
+                || s.vectors_len > cache.prefix_vectors.len() || s.links_len > cache.prefix_links.len()
+                || s.images_len > cache.prefix_images.len() || s.contents_len > cache.prefix_contents.len()
+                || s.bib_lines_len > cache.prefix_bib_lines.len()
+                || s.anchor_pages_len > cache.prefix_anchor_pages.len()
+                || s.anchor_pages_len > cache.prefix_anchor_y.len()
+                || s.stretch_len > cache.prefix_stretch.len()
+                || s.notes_len > cache.prefix_notes.len()
+                || s.division_index > cache.prefix_div_pages.len()
+                || s.caption_index > cache.prefix_cap_pages.len() { continue }
+            if s.anchor_pages_len > cursor.anchor_offsets.len() || s.anchor_pages_len > cache.prefix_anchor_offsets.len() { continue }
+            let anchors_ok = true
+            let ai: u64 = 0
+            while ai < s.anchor_pages_len {
+                if cursor.anchor_offsets[ai] != cache.prefix_anchor_offsets[ai] { anchors_ok = false; break }
+                ai += 1
+            }
+            if !anchors_ok { continue }
+            if s.anchor_pages_len < cursor.anchor_offsets.len() && cursor.anchor_offsets[s.anchor_pages_len] < s.source_offset { continue }
+            if s.anchor_pages_len < cache.prefix_anchor_offsets.len() && cache.prefix_anchor_offsets[s.anchor_pages_len] < s.source_offset { continue }
+            if s.colors_len != colors.len() { continue }
+            // Valid snapshot found — restore every mutated field verbatim.
+            let s = s.clone()
+            lines = move cache.prefix_lines
+            cache.prefix_lines = []
+            lines.truncate(s.lines_len)
+            rules = move cache.prefix_rules
+            cache.prefix_rules = []
+            rules.truncate(s.rules_len)
+            vectors = move cache.prefix_vectors
+            cache.prefix_vectors = []
+            vectors.truncate(s.vectors_len)
+            links = move cache.prefix_links
+            cache.prefix_links = []
+            links.truncate(s.links_len)
+            images = move cache.prefix_images
+            cache.prefix_images = []
+            images.truncate(s.images_len)
+            contents = move cache.prefix_contents
+            cache.prefix_contents = []
+            contents.truncate(s.contents_len)
+            cursor.bibliography_lines = move cache.prefix_bib_lines
+            cache.prefix_bib_lines = []
+            cursor.bibliography_lines.truncate(s.bib_lines_len)
+            cursor.anchor_pages = move cache.prefix_anchor_pages
+            cache.prefix_anchor_pages = []
+            cursor.anchor_pages.truncate(s.anchor_pages_len)
+            cursor.anchor_y = move cache.prefix_anchor_y
+            cache.prefix_anchor_y = []
+            cursor.anchor_y.truncate(s.anchor_pages_len)
+            cursor.stretch = move cache.prefix_stretch
+            cache.prefix_stretch = []
+            cursor.stretch.truncate(s.stretch_len)
+            let ti: u64 = 0
+            while ti < s.tail_stretch.len() {
+                let idx = s.stretch_start + ti
+                if idx < cursor.stretch.len() { cursor.stretch[idx] = s.tail_stretch[ti] }
+                ti += 1
+            }
+            cursor.notes = move cache.prefix_notes
+            cache.prefix_notes = []
+            cursor.notes.truncate(s.notes_len)
+            let dpi: u64 = 0
+            while dpi < s.division_index {
+                divisions.entries[dpi].page = cache.prefix_div_pages[dpi]
+                divisions.entries[dpi].y = cache.prefix_div_y[dpi]
+                dpi += 1
+            }
+            let cpi: u64 = 0
+            while cpi < s.caption_index {
+                divisions.captions[cpi].page = cache.prefix_cap_pages[cpi]
+                divisions.captions[cpi].y = cache.prefix_cap_y[cpi]
+                cpi += 1
+            }
+            cursor.page = s.page
+            cursor.y = s.y
+            cursor.top_y = s.top_y
+            cursor.indent = s.indent
+            cursor.column = 0
+            cursor.leading_fraction = s.leading_fraction
+            cursor.last_baseline = s.last_baseline
+            cursor.last_line_end = s.last_line_end
+            cursor.last_position = s.last_position
+            cursor.parskip = s.parskip
+            cursor.par_shrink = s.par_shrink
+            cursor.float_end_y = s.float_end_y
+            cursor.fixed_bottom = s.fixed_bottom
+            cursor.fixed_boundary = s.fixed_boundary
+            cursor.fixed_after_heading = s.fixed_after_heading
+            cursor.fixed_baseline = s.fixed_baseline
+            cursor.stretch_start = s.stretch_start
+            cursor.shrink_used = s.shrink_used
+            cursor.note_space = 0
+            cur_style = layout_copy_style(s.cur_style)
+            flow = PageFlow { running: s.flow.running, pages: s.flow.pages.clone() }
+            usable_width = s.usable_width
+            page_usable_width = s.page_usable_width
+            parskip_pt = s.parskip_pt
+            parindent_pt = s.parindent_pt
+            para_after_heading = s.para_after_heading
+            noindent_next = s.noindent_next
+            indent_next = s.indent_next
+            last_group_was_large_heading = s.last_group_was_large_heading
+            page_start_line_count = s.page_start_line_count
+            page_start_rule_count = s.page_start_rule_count
+            footnote_no = s.footnote_no
+            chapter_no = s.chapter_no
+            chapter_end = s.chapter_end
+            part_no = s.part_no
+            heading_lines = s.heading_lines
+            heading_rank = s.heading_rank
+            heading_run = .None
+            theorem_end_lines = s.theorem_end_lines
+            theorem_end_skip = s.theorem_end_skip
+            display_end = s.display_end
+            display_lines = s.display_lines
+            skip_until = s.skip_until
+            font_resume = s.font_resume
+            pending_cmd_end = s.pending_cmd_end
+            pending_kind = s.pending_kind
+            item_opt_resume_pos = 0
+            abstract_indent = s.abstract_indent
+            abstract_width = s.abstract_width
+            abstract_parindent = s.abstract_parindent
+            bib_indent = s.bib_indent
+            bib_first = s.bib_first
+            prev_gap_pos = s.prev_gap_pos
+            bi = s.bi
+            m_idx = s.m_idx
+            division_index = s.division_index
+            caption_index = s.caption_index
+            theorem_index = s.theorem_index
+            equation_index = s.equation_index
+            last_snap_offset = s.source_offset
+            cache.prefix_snapshots.truncate(k + 1)
+            cache.prefix_snap_hits += 1
+            cache.prefix_snap_bytes += s.source_offset
+            snap_hit = true
+            break
+        }
+    }
+    if cache.enabled && !snap_hit {
+        cache.prefix_snapshots.clear()
+    }
     while bi < blocks.len() {
         sync_page_flow(mut flow, cursor.page)
         let b = blocks[bi]
         if sync { sync_boundary(mut cursor.sync, b.start, lines.len(), images.len(), rules.len()) }
+        if snap_doc_ok && !lines.is_empty() && bi > 0 && b.start >= doc_start && b.start < doc_end
+            && b.start >= last_snap_offset + snap_step && cache.prefix_snapshots.len() < PREFIX_SNAP_MAX
+            && b.start >= skip_until && b.start >= font_resume && prev_gap_pos <= b.start
+            && (item_opt_resume_pos == 0 || item_opt_resume_pos <= b.start) && geometry_changes.is_empty()
+            && inline_pieces.is_empty() && inline_math_boxes.is_empty()
+            && style_stack.is_empty() && correction_depths.is_empty()
+            && list_stack.is_empty() && theorem_stack.is_empty()
+            && parboxes.is_empty() && mini_rows.is_empty() && floats.is_empty()
+            && !mp_active && !in_heading && !in_bib && active_float_kind == 0 && !active_float_centered
+            && !has_pending_style && pending_item_prefix.is_empty() && pending_accent.is_empty()
+            && cursor.top_y != BOX_TOP && cursor.column == 0 && cursor.note_space == 0
+            && cursor.fixed_bottom == 0 && !cursor.in_contents
+            && cursor.contents_spans.is_empty() && cursor.fragment_images.is_empty()
+            && cursor.bib_label.is_empty() && heading_lines < lines.len()
+            && flow.pages.len() <= 128 && cursor.stretch.len() >= cursor.stretch_start
+            && (cursor.stretch.len() - cursor.stretch_start) <= 64 {
+            while m_idx < math_asts.len() && math_asts[m_idx].span.close_start + math_asts[m_idx].span.close_len <= b.start {
+                m_idx += 1
+            }
+            let tail: Vec<StretchBoundary> = []
+            let si = cursor.stretch_start
+            while si < cursor.stretch.len() {
+                tail.push(cursor.stretch[si].clone())
+                si += 1
+            }
+            cache.prefix_snapshots.push(LayoutPrefixSnapshot {
+                source_offset: b.start, prev_gap_pos, bi, m_idx,
+                division_index, caption_index, theorem_index, equation_index,
+                lines_len: lines.len(), rules_len: rules.len(), vectors_len: vectors.len(),
+                links_len: links.len(), images_len: images.len(), contents_len: contents.len(),
+                bib_lines_len: cursor.bibliography_lines.len(),
+                anchor_pages_len: cursor.anchor_pages.len(),
+                stretch_len: cursor.stretch.len(), stretch_start: cursor.stretch_start,
+                shrink_used: cursor.shrink_used, tail_stretch: tail,
+                notes_len: cursor.notes.len(),
+                page: cursor.page, y: cursor.y, top_y: cursor.top_y, indent: cursor.indent,
+                leading_fraction: cursor.leading_fraction,
+                last_baseline: cursor.last_baseline, last_line_end: cursor.last_line_end,
+                last_position: cursor.last_position, parskip: cursor.parskip, par_shrink: cursor.par_shrink,
+                float_end_y: cursor.float_end_y, fixed_bottom: cursor.fixed_bottom,
+                fixed_boundary: cursor.fixed_boundary, fixed_after_heading: cursor.fixed_after_heading,
+                fixed_baseline: cursor.fixed_baseline,
+                cur_style: layout_copy_style(cur_style),
+                flow: PageFlow { running: flow.running, pages: flow.pages.clone() },
+                usable_width, page_usable_width, parskip_pt, parindent_pt,
+                para_after_heading, noindent_next, indent_next, last_group_was_large_heading,
+                page_start_line_count, page_start_rule_count,
+                footnote_no, chapter_no, chapter_end, part_no,
+                heading_lines, heading_rank, theorem_end_lines, theorem_end_skip,
+                display_end, display_lines, skip_until, font_resume, pending_cmd_end, pending_kind,
+                abstract_indent, abstract_width, abstract_parindent, bib_indent, bib_first,
+                colors_len: colors.len(),
+            })
+            last_snap_offset = b.start
+        }
         if !cursor.anchor_offsets.is_empty() && inline_pieces.is_empty() {
             layout_record_anchors(mut cursor, b.start)
         }
@@ -9229,6 +9611,7 @@ pub fn layout_prepared_cached(
                     add_vertical_gap(mut cursor, parskip_pt)
                 }
             } else if cmd == "\\raggedbottom" || cmd == "\\flushbottom" {
+                snap_doc_ok = false
                 cursor.frame.flush_bottom = cmd == "\\flushbottom"
             } else if cmd == "\\pagenumbering" {
                 let (ok, name, after) = cli_read_braced(tex, end)
@@ -9345,6 +9728,7 @@ pub fn layout_prepared_cached(
                     para_after_heading = true
                 }
             } else if cmd == "\\bloodtocentry" || cmd == "\\bloodfloatentry" {
+                snap_doc_ok = false
                 let (ok_id, id, after_id) = cli_read_braced(tex, end)
                 let (ok_text, _, after_text) = cli_read_braced(tex, after_id)
                 if ok_id && ok_text {
@@ -9429,6 +9813,7 @@ pub fn layout_prepared_cached(
                     prev_gap_pos = at
                 }
             } else if cmd == "\\savegeometry" {
+                snap_doc_ok = false
                 let (ok, name, after) = cli_read_braced(tex, end)
                 if ok {
                     saved_geometry.push(GeometrySave { name, frame: frame.clone() })
@@ -9437,6 +9822,7 @@ pub fn layout_prepared_cached(
                 }
             } else if cmd == "\\clearpage" || cmd == "\\newpage" || cmd == "\\newgeometry"
                     || cmd == "\\restoregeometry" || cmd == "\\loadgeometry" {
+                if cmd != "\\clearpage" && cmd != "\\newpage" { snap_doc_ok = false }
                 let indent = if cur_style.align == 0 && !mp_active && list_stack.is_empty()
                     && active_float_kind == 0 && !in_heading && (indent_next || (!noindent_next && !para_after_heading)) {
                     parindent_pt
@@ -9563,6 +9949,7 @@ pub fn layout_prepared_cached(
                     prev_gap_pos = skip_until
                 }
             } else if cmd == "\\showhyphens" || cmd == "\\hyphenation" || cmd == "\\babelhyphenation" {
+                snap_doc_ok = false
                 let (explicit, lang, next) = cli_read_opt_bracket(tex, end)
                 let (ok, words, after) = cli_read_braced(tex, next)
                 if ok {
@@ -9592,6 +9979,7 @@ pub fn layout_prepared_cached(
                 let g_x100 = if cmd == "\\quad" { cur_style.font_size * 100 } else { cur_style.font_size * 200 }
                 layout_push_glue_piece(mut inline_pieces, g_x100, cur_style)
             } else if cmd == "\\definecolor" || cmd == "\\colorlet" || cmd == "\\providecolor" {
+                snap_doc_ok = false
                 skip_until = color_read_definition(mut colors, tex, cmd[1..cmd.len()], end, doc_end)
                 cursor.colors = colors.clone()
                 prev_gap_pos = skip_until
@@ -10313,6 +10701,38 @@ pub fn layout_prepared_cached(
     }
     layout_record_anchors(mut cursor, src_len)
     if sync { sync_boundary(mut cursor.sync, src_len, lines.len(), images.len(), rules.len()) }
+    if cache.enabled {
+        if snap_doc_ok && geometry_changes.is_empty() && !cache.prefix_snapshots.is_empty() {
+            cache.prefix_sig = snap_sig
+            cache.prefix_tex = tex.clone()
+            cache.prefix_anchor_offsets = cursor.anchor_offsets.clone()
+            cache.prefix_lines = lines.clone()
+            cache.prefix_rules = rules.clone()
+            cache.prefix_vectors = vectors.clone()
+            cache.prefix_links = links.clone()
+            cache.prefix_images = images.clone()
+            cache.prefix_contents = contents.clone()
+            cache.prefix_bib_lines = cursor.bibliography_lines.clone()
+            cache.prefix_anchor_pages = cursor.anchor_pages.clone()
+            cache.prefix_anchor_y = cursor.anchor_y.clone()
+            cache.prefix_stretch = cursor.stretch.clone()
+            cache.prefix_notes = cursor.notes.clone()
+            cache.prefix_div_pages.clear()
+            cache.prefix_div_y.clear()
+            for div in divisions.entries {
+                cache.prefix_div_pages.push(div.page)
+                cache.prefix_div_y.push(div.y)
+            }
+            cache.prefix_cap_pages.clear()
+            cache.prefix_cap_y.clear()
+            for cap in divisions.captions {
+                cache.prefix_cap_pages.push(cap.page)
+                cache.prefix_cap_y.push(cap.y)
+            }
+        } else {
+            prefix_cache_clear(mut cache)
+        }
+    }
     layout_apply_stretch(mut cursor, mut lines, mut rules, mut vectors, mut images, mut links, mut contents, mut divisions)
     layout_flush_page_footnotes(cursor, initial_frame, geometry_changes, mut lines, mut rules)
     let page_count = cursor.page + 1
