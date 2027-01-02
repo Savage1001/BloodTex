@@ -309,8 +309,87 @@ priv struct TocSpan {
     end: u64,
 }
 
+priv const WORD_CACHE_SLOTS: u64 = 2039
+priv const MATH_BOX_CACHE_SLOTS: u64 = 1021
+priv const MATH_BOX_MAX_RAW_LEN: u64 = 1024
+priv const MATH_BOX_MAX_ATOMS: u64 = 256
+
+pub struct CachedMathPiece {
+    body: MathBox,
+    logical: str,
+    gap_x100: u64,
+    math_penalty: u64,
+    rel_source_end: u64,
+}
+
+pub struct MathBoxCacheEntry {
+    raw: str = "",
+    font_size: u64 = 0,
+    is_display: bool = false,
+    pieces: Vec<CachedMathPiece> = [],
+}
+
+pub struct PreviewLayoutCache {
+    pub enabled: bool = false,
+    pub hyphen_sig: str = "",
+    pub word_cache: Vec<WordBreaks> = [],
+    pub math_preamble_sig: str = "",
+    pub math_ast_cache: MathAstCache = MathAstCache {},
+    pub math_box_slots: Vec<MathBoxCacheEntry> = [],
+    pub word_hits: u64 = 0,
+    pub word_misses: u64 = 0,
+    pub math_box_hits: u64 = 0,
+    pub math_box_misses: u64 = 0,
+}
+
+priv fn math_box_hash(raw: str, font_size: u64, is_display: bool, mod_val: u64) -> u64 {
+    let key: u64 = ((font_size % mod_val) * 31 + (if is_display { 17 } else { 0 }) + (raw.len() % mod_val)) % mod_val
+    for i in 0..raw.len() {
+        key = (key * 131 + raw.byte(i).to_u64()) % mod_val
+    }
+    key
+}
+
+pub fn hyphen_bank_signature(bank: HyphenBank) -> str {
+    let default_settings = HyphenSettings {}
+    if bank.dictionaries.is_empty() && bank.exceptions.is_empty()
+        && bank.primary == default_settings && bank.notices.is_empty() {
+        return "default"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("p:${bank.primary.dictionary},${bank.primary.left},${bank.primary.right},")
+    out.push_byte(if bank.primary.uppercase { '1' } else { '0' })
+    out.push_byte(if bank.primary.explicit { '1' } else { '0' })
+    out.push_byte(if bank.primary.enabled { '1' } else { '0' })
+    out.push_str("|d:${bank.dictionaries.len()}")
+    for d in bank.dictionaries {
+        out.push_byte(',')
+        out.push_str(d.tag)
+    }
+    out.push_str("|e:${bank.exceptions.len()}")
+    for e in bank.exceptions {
+        out.push_str(",${e.dictionary}:")
+        out.push_str(e.word)
+        out.push_byte(':')
+        for pt in e.points {
+            out.push_str("$pt.")
+        }
+    }
+    if !bank.notices.is_empty() {
+        out.push_str("|n:")
+        out.push_str(bank.notices)
+    }
+    out.into_str_lossy()
+}
+
 priv struct Cursor {
     word_cache: Vec<WordBreaks> = [],
+    word_hits: u64 = 0,
+    word_misses: u64 = 0,
+    cache_math_boxes: bool = false,
+    math_box_cache: Vec<MathBoxCacheEntry> = [],
+    math_box_hits: u64 = 0,
+    math_box_misses: u64 = 0,
     colors: Vec<NamedColor> = [],
     fragment_images: Vec<PdfImage> = [],
     fonts: FontMetrics = FontMetrics {},
@@ -3865,7 +3944,7 @@ priv fn layout_table_cell(
 }
 
 priv fn layout_table_measure(
-    cursor: Cursor, mut table: TableSource, st: StyleState, divisions: Divisions, first_caption: u64,
+    mut cursor: Cursor, mut table: TableSource, st: StyleState, divisions: Divisions, first_caption: u64,
 ) -> TableInk {
     let base = cursor.frame.base_size
     let strut = table_strut(st.font_size, base)
@@ -3874,7 +3953,12 @@ priv fn layout_table_measure(
         times: st.times, languages: cursor.languages.clone(), page: 0, y: BOX_TOP, top_y: BOX_TOP, indent: 0,
         frame: PageFrame { standard: true, base_size: st.font_size, baseline_x100: strut,
             odd_left: 0, even_left: 0, top: 0, bottom: 0 },
+        cache_math_boxes: cursor.cache_math_boxes,
     }
+    local.word_cache = move cursor.word_cache
+    cursor.word_cache = []
+    local.math_box_cache = move cursor.math_box_cache
+    cursor.math_box_cache = []
     let result = TableInk {}
     let number = ""
     let next_caption = first_caption
@@ -3949,6 +4033,14 @@ priv fn layout_table_measure(
         if row.caption { result.rows[i].below += base * 100 }
         result.rows[i].height = shift_coord(result.rows[i].above + result.rows[i].below + result.rows[i].leading, row.extra)
     }
+    cursor.word_cache = move local.word_cache
+    local.word_cache = []
+    cursor.math_box_cache = move local.math_box_cache
+    local.math_box_cache = []
+    cursor.word_hits += local.word_hits
+    cursor.word_misses += local.word_misses
+    cursor.math_box_hits += local.math_box_hits
+    cursor.math_box_misses += local.math_box_misses
     result
 }
 
@@ -4163,7 +4255,7 @@ priv fn layout_render_tabular(
     let width = if usable_width > cursor.indent { usable_width - cursor.indent } else { usable_width }
     let table = table_source(tex, em, width, table_align, cursor.frame.base_size, 598)
     if table.rows.is_empty() || table.format.columns.is_empty() { return }
-    let ink = layout_table_measure(cursor, mut table, style, divisions, caption_index)
+    let ink = layout_table_measure(mut cursor, mut table, style, divisions, caption_index)
     let gap: u64 = if table.format.longtable { 12 } else if cursor.top_y == BOX_TOP { 1 } else { 0 }
     let bottom = cursor.body_limit()
     let full = if cursor.top_y > bottom { (cursor.top_y - bottom) * 100 } else { 0 }
@@ -4514,26 +4606,42 @@ priv struct WordBreaks {
     points: Vec<u64> = [],
 }
 
-// A small direct-mapped cache for the built-in English patterns. Custom
+// A bounded direct-mapped cache for the built-in English patterns. Custom
 // dictionaries and mutable exceptions always take the uncached path.
-priv fn prose_breaks(bank: HyphenBank, settings: HyphenSettings, word: str, mut cache: Vec<WordBreaks>) -> Vec<u64> {
+priv fn prose_breaks_counted(
+    bank: HyphenBank, settings: HyphenSettings, word: str,
+    mut cache: Vec<WordBreaks>, mut hits: u64, mut misses: u64,
+) -> Vec<u64> {
     if settings.dictionary != 0 || !bank.exceptions.is_empty() || word.len() > 63 || word.is_empty() {
+        misses += 1
         return hyphen_word(bank, settings, word)
     }
-    let key: u64 = word.len()
-    for i in 0..word.len() { key = (key * 31 + word.byte(i).to_u64()) % 512 }
+    let key: u64 = word.len() % WORD_CACHE_SLOTS
+    for i in 0..word.len() { key = (key * 131 + word.byte(i).to_u64()) % WORD_CACHE_SLOTS }
     if cache.is_empty() {
-        for i in 0..512 { cache.push(WordBreaks {}) }
+        cache.reserve(WORD_CACHE_SLOTS)
+        for _ in 0..WORD_CACHE_SLOTS { cache.push(WordBreaks {}) }
     }
     if cache[key].word == word && cache[key].settings == settings {
+        hits += 1
         return cache[key].points.clone()
     }
+    misses += 1
     let result = hyphen_word(bank, settings, word)
     cache[key] = WordBreaks { word: word.clone(), settings, points: result.clone() }
     result
 }
 
 priv fn layout_push_prose_word_piece(mut pieces: Vec<InlinePiece>, text: str, st: StyleState, bank: HyphenBank, mut cache: Vec<WordBreaks>) {
+    let h: u64 = 0
+    let m: u64 = 0
+    layout_push_prose_word_piece_counted(mut pieces, text, st, bank, mut cache, mut h, mut m)
+}
+
+priv fn layout_push_prose_word_piece_counted(
+    mut pieces: Vec<InlinePiece>, text: str, st: StyleState, bank: HyphenBank,
+    mut cache: Vec<WordBreaks>, mut hits: u64, mut misses: u64,
+) {
     if text.contains("-") && st.family != 2 && st.hyphen.explicit {
         let start: u64 = 0
         for k in 0..text.len() {
@@ -4562,7 +4670,7 @@ priv fn layout_push_prose_word_piece(mut pieces: Vec<InlinePiece>, text: str, st
         if c >= 128 || layout_is_ascii_alpha(c) || (c >= '0' && c <= '9') || c == '-' { break }
         end -= 1
     }
-    let points = prose_breaks(bank, st.hyphen, text[first..end].clone(), mut cache)
+    let points = prose_breaks_counted(bank, st.hyphen, text[first..end].clone(), mut cache, mut hits, mut misses)
     if first > 0 {
         for pt in mut points { pt += first }
     }
@@ -4621,8 +4729,49 @@ priv fn layout_push_fill_piece(mut pieces: Vec<InlinePiece>, st: StyleState) {
 priv fn layout_inline_formula(
     tex: str, ast: MathAst, st: StyleState, mut pieces: Vec<InlinePiece>, mut boxes: Vec<MathBox>,
 ) {
+    let empty: Vec<MathBoxCacheEntry> = []
+    let h: u64 = 0
+    let m: u64 = 0
+    layout_inline_formula_cached(tex, ast, st, mut pieces, mut boxes, mut empty, false, mut h, mut m)
+}
+
+priv fn layout_inline_formula_cached(
+    tex: str, ast: MathAst, st: StyleState, mut pieces: Vec<InlinePiece>, mut boxes: Vec<MathBox>,
+    mut cache_slots: Vec<MathBoxCacheEntry>, cache_on: bool, mut hits: u64, mut misses: u64,
+) {
+    let raw_end = ast.span.close_start + ast.span.close_len
+    let raw_len = if raw_end >= ast.span.open_start { raw_end - ast.span.open_start } else { 0 }
+    let cacheable = cache_on && raw_len > 0 && raw_len <= MATH_BOX_MAX_RAW_LEN
+    let key: u64 = 0
+    let raw = ""
+    if cacheable {
+        raw = tex[ast.span.open_start..raw_end]
+        key = math_box_hash(raw, st.font_size, false, MATH_BOX_CACHE_SLOTS)
+        if cache_slots.is_empty() {
+            cache_slots.reserve(MATH_BOX_CACHE_SLOTS)
+            for _ in 0..MATH_BOX_CACHE_SLOTS { cache_slots.push(MathBoxCacheEntry {}) }
+        }
+        let entry = cache_slots[key]
+        if !entry.pieces.is_empty() && !entry.is_display && entry.font_size == st.font_size && entry.raw == raw {
+            hits += 1
+            for cp in entry.pieces {
+                if cp.gap_x100 > 0 {
+                    layout_push_glue_piece(mut pieces, cp.gap_x100, st)
+                    pieces[pieces.len() - 1].math_penalty = cp.math_penalty
+                }
+                boxes.push(cp.body.clone())
+                layout_push_math_piece(mut pieces, boxes.len(), st, cp.logical.clone())
+                pieces[pieces.len() - 1].source_end = ast.span.open_start + cp.rel_source_end
+            }
+            return
+        }
+    }
+    if cache_on { misses += 1 }
     let runs = math_sequence(tex, ast, 0, ast.nodes[ast.root], st.font_size, 1)
     let start: u64 = 0
+    let built: Vec<CachedMathPiece> = []
+    let total_atoms: u64 = 0
+    let record_ok = cacheable
     for i in 0..runs.len() {
         let current = runs[i]
         let last = i + 1 == runs.len()
@@ -4642,18 +4791,46 @@ priv fn layout_inline_formula(
                 layout_render_math_node(tex, ast, runs[j].child, mut logical)
             }
         }
+        let gap_x100: u64 = 0
+        let penalty: u64 = 0
         if start > 0 {
-            layout_push_glue_piece(mut pieces, runs[start].gap.to_u64(), st)
+            gap_x100 = runs[start].gap.to_u64()
+            penalty = if runs[start - 1].class == M_REL { 500 } else { 700 }
+            layout_push_glue_piece(mut pieces, gap_x100, st)
             let g = pieces.len() - 1
             // Keep TeX's relative preference for breaks after relations.
-            pieces[g].math_penalty = if runs[start - 1].class == M_REL { 500 } else { 700 }
+            pieces[g].math_penalty = penalty
+        }
+        let log_str = logical.into_str_lossy()
+        let child = ast.nodes[current.child]
+        let src_end = if last { ast.span.close_start + ast.span.close_len }
+            else { child.start + child.len }
+        if record_ok {
+            total_atoms += body.atoms.len()
+            if total_atoms <= MATH_BOX_MAX_ATOMS && src_end >= ast.span.open_start {
+                built.push(CachedMathPiece {
+                    body: body.clone(),
+                    logical: log_str.clone(),
+                    gap_x100,
+                    math_penalty: penalty,
+                    rel_source_end: src_end - ast.span.open_start,
+                })
+            } else {
+                record_ok = false
+            }
         }
         boxes.push(body)
-        layout_push_math_piece(mut pieces, boxes.len(), st, logical.into_str_lossy())
-        let child = ast.nodes[current.child]
-        pieces[pieces.len() - 1].source_end = if last { ast.span.close_start + ast.span.close_len }
-            else { child.start + child.len }
+        layout_push_math_piece(mut pieces, boxes.len(), st, log_str)
+        pieces[pieces.len() - 1].source_end = src_end
         start = i + 1
+    }
+    if record_ok && !built.is_empty() {
+        cache_slots[key] = MathBoxCacheEntry {
+            raw: raw.clone(),
+            font_size: st.font_size,
+            is_display: false,
+            pieces: built,
+        }
     }
 }
 
@@ -5878,7 +6055,7 @@ priv fn layout_push_raw_text_inline(
         let b = src[i]
         if uni_is_ascii_ws(b) {
             if !word.is_empty() {
-                layout_push_prose_word_piece(mut pieces, std.text.from_utf8_lossy(word.view_of()), st, cursor.languages, mut cursor.word_cache)
+                layout_push_prose_word_piece_counted(mut pieces, std.text.from_utf8_lossy(word.view_of()), st, cursor.languages, mut cursor.word_cache, mut cursor.word_hits, mut cursor.word_misses)
                 if (cursor.sync.enabled || !cursor.anchor_offsets.is_empty()) && src.len() == cursor.source_len && !pieces.is_empty() {
                     pieces[pieces.len() - 1].source_end = i
                 }
@@ -5921,7 +6098,7 @@ priv fn layout_push_raw_text_inline(
             }
         } else if smart_typo && b == '~' {
             if !word.is_empty() {
-                layout_push_prose_word_piece(mut pieces, std.text.from_utf8_lossy(word.view_of()), st, cursor.languages, mut cursor.word_cache)
+                layout_push_prose_word_piece_counted(mut pieces, std.text.from_utf8_lossy(word.view_of()), st, cursor.languages, mut cursor.word_cache, mut cursor.word_hits, mut cursor.word_misses)
                 if cursor.sync.enabled && src.len() == cursor.source_len && !pieces.is_empty() {
                     pieces[pieces.len() - 1].source_end = i
                 }
@@ -5964,7 +6141,7 @@ priv fn layout_push_raw_text_inline(
         }
     }
     if !word.is_empty() {
-        layout_push_prose_word_piece(mut pieces, word.into_str_lossy(), st, cursor.languages, mut cursor.word_cache)
+        layout_push_prose_word_piece_counted(mut pieces, word.into_str_lossy(), st, cursor.languages, mut cursor.word_cache, mut cursor.word_hits, mut cursor.word_misses)
         if (cursor.sync.enabled || !cursor.anchor_offsets.is_empty()) && src.len() == cursor.source_len && !pieces.is_empty() {
             pieces[pieces.len() - 1].source_end = end
         }
@@ -6005,7 +6182,7 @@ priv fn layout_push_markup_inline(
             }
             let ast = formulas[index]
             let before = pieces.len()
-            layout_inline_formula(text, ast, st, mut pieces, mut inline_math_boxes)
+            layout_inline_formula_cached(text, ast, st, mut pieces, mut inline_math_boxes, mut cursor.math_box_cache, cursor.cache_math_boxes, mut cursor.math_box_hits, mut cursor.math_box_misses)
             // A parsed fragment uses local offsets. The surrounding command
             // supplies the document positions used for references.
             for k in before..pieces.len() { pieces[k].source_end = 0 }
@@ -6960,7 +7137,45 @@ priv fn layout_display_math(
         let env = ast.nodes[ast.children[root.child_start]]
         rows = math_grid(tex, ast, env, size, 0, width)
     } else {
-        rows.push(MathRow { body: layout_math_to_box(tex, ast, ast.root, size, 0) })
+        let raw_end = ast.span.close_start + ast.span.close_len
+        let raw_len = if raw_end >= ast.span.open_start { raw_end - ast.span.open_start } else { 0 }
+        let cacheable = cursor.cache_math_boxes && raw_len > 0 && raw_len <= MATH_BOX_MAX_RAW_LEN
+        let key: u64 = 0
+        let raw = ""
+        let hit = false
+        if cacheable {
+            raw = tex[ast.span.open_start..raw_end]
+            key = math_box_hash(raw, size, true, MATH_BOX_CACHE_SLOTS)
+            if cursor.math_box_cache.is_empty() {
+                cursor.math_box_cache.reserve(MATH_BOX_CACHE_SLOTS)
+                for _ in 0..MATH_BOX_CACHE_SLOTS { cursor.math_box_cache.push(MathBoxCacheEntry {}) }
+            }
+            let entry = cursor.math_box_cache[key]
+            if !entry.pieces.is_empty() && entry.is_display && entry.font_size == size && entry.raw == raw {
+                cursor.math_box_hits += 1
+                rows.push(MathRow { body: entry.pieces[0].body.clone() })
+                hit = true
+            }
+        }
+        if !hit {
+            if cursor.cache_math_boxes { cursor.math_box_misses += 1 }
+            let body = layout_math_to_box(tex, ast, ast.root, size, 0)
+            if cacheable && body.atoms.len() <= MATH_BOX_MAX_ATOMS {
+                cursor.math_box_cache[key] = MathBoxCacheEntry {
+                    raw: raw.clone(),
+                    font_size: size,
+                    is_display: true,
+                    pieces: [CachedMathPiece {
+                        body: body.clone(),
+                        logical: "",
+                        gap_x100: 0,
+                        math_penalty: 0,
+                        rel_source_end: 0,
+                    }],
+                }
+            }
+            rows.push(MathRow { body })
+        }
     }
     if rows.is_empty() { return false }
     let requested_qed = tex[ast.span.body_start..ast.span.body_end].contains("\\qedhere")
@@ -8017,6 +8232,15 @@ pub fn layout_prepared(
     tex: str, blocks: Vec<Block>, envs: Vec<EnvMatch>, math_asts: Vec<MathAst>,
     settings: Option<PageChrome>, move anchor_offsets: Vec<u64>, move languages: HyphenBank, sync: bool,
 ) -> DocumentLayout {
+    let unused_cache = PreviewLayoutCache {}
+    layout_prepared_cached(tex, blocks, envs, math_asts, settings, move anchor_offsets, move languages, sync, mut unused_cache)
+}
+
+pub fn layout_prepared_cached(
+    tex: str, blocks: Vec<Block>, envs: Vec<EnvMatch>, math_asts: Vec<MathAst>,
+    settings: Option<PageChrome>, move anchor_offsets: Vec<u64>, move languages: HyphenBank, sync: bool,
+    mut cache: PreviewLayoutCache,
+) -> DocumentLayout {
     let src = std.bytes.of_str(tex)
     let src_len = src.len()
     let lines = Vec.new<PositionedLine>()
@@ -8085,6 +8309,18 @@ pub fn layout_prepared(
     let floats: Vec<BoxContext> = []
     let top_y = page_height - frame.top
     let cursor = Cursor { languages, sync: SyncLayout { enabled: sync }, page: 0, y: top_y, top_y, indent: 0, frame: frame.clone(), source_len: src_len, anchor_offsets }
+    if cache.enabled {
+        let hsig = hyphen_bank_signature(cursor.languages)
+        if cache.hyphen_sig != hsig {
+            cache.word_cache.clear()
+            cache.hyphen_sig = hsig
+        }
+        cursor.word_cache = move cache.word_cache
+        cache.word_cache = []
+        cursor.math_box_cache = move cache.math_box_slots
+        cache.math_box_slots = []
+        cursor.cache_math_boxes = true
+    }
 
     let colors = layout_default_colors()
     let doc_title = ""
@@ -8258,7 +8494,7 @@ pub fn layout_prepared(
                                     let code = heading_style.after_code
                                     let at = layout_section_after_rule(mut cursor, mut rules, colors, closing_style, code, width)
                                     if at < code.len() {
-                                        layout_push_markup_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, code[at..code.len()], closing_style, usable_width, 0)
+                                        layout_push_markup_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, code[at..code.len()].clone(), closing_style, usable_width, 0)
                                         layout_flush_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, align, usable_width)
                                     }
                                 }
@@ -8783,7 +9019,7 @@ pub fn layout_prepared(
                 para_after_heading = !math_after_paragraph(tex, cli_skip_ws_comments(tex, display_end))
                 noindent_next = false
             } else {
-                layout_inline_formula(tex, ast, cur_style, mut inline_pieces, mut inline_math_boxes)
+                layout_inline_formula_cached(tex, ast, cur_style, mut inline_pieces, mut inline_math_boxes, mut cursor.math_box_cache, cursor.cache_math_boxes, mut cursor.math_box_hits, mut cursor.math_box_misses)
             }
             let sp_blk = math_span_to_block(ast.span)
             skip_until = sp_blk.start + sp_blk.len
@@ -8912,7 +9148,7 @@ pub fn layout_prepared(
                     let code = heading_style.before_code
                     let at = layout_section_declarations(mut cur_style, colors, code, base_size)
                     if at < code.len() {
-                        layout_push_markup_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, code[at..code.len()], cur_style, usable_width, 0)
+                        layout_push_markup_inline(mut cursor, mut lines, mut rules, mut vectors, mut links, mut inline_pieces, mut inline_math_boxes, code[at..code.len()].clone(), cur_style, usable_width, 0)
                     }
                 }
                 if div.rank == 6 { layout_push_glue_piece(mut inline_pieces, parindent_pt * 100, cur_style) }
@@ -10115,6 +10351,16 @@ pub fn layout_prepared(
         }
     }
     font_finish_runs(cursor.fonts, colors, mut lines)
+    if cache.enabled {
+        cache.word_cache = move cursor.word_cache
+        cursor.word_cache = []
+        cache.math_box_slots = move cursor.math_box_cache
+        cursor.math_box_cache = []
+        cache.word_hits = cursor.word_hits
+        cache.word_misses = cursor.word_misses
+        cache.math_box_hits = cursor.math_box_hits
+        cache.math_box_misses = cursor.math_box_misses
+    }
     let pdf_options = pdf_settings(tex, divisions.chapters, divisions.toc_depth)
     let outlines = navigation_outlines(divisions, pdf_options)
     DocumentLayout {
