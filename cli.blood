@@ -3993,6 +3993,7 @@ priv fn compile_source_with_dir_and_aux(
     } else { [] }
     let lp_ok = doc.frame.columns == 1 && !doc.twoside && doc.geometry_changes.is_empty()
         && doc.frame.text_width > doc.frame.indent + 20 && doc.frame.base_size >= 6
+        && fonts.metrics.faces.is_empty()
     let lp_odd_left = doc.frame.odd_left
     let lp_text_width = doc.frame.text_width
     let lp_indent = doc.frame.indent
@@ -5859,16 +5860,16 @@ test "preview line patch helpers guard plain text, diffs, envs and width" {
     assert lp_is_plain_text("Hello, world.123")
     assert lp_is_plain_text("Hello, world.")
     assert lp_is_plain_text("well-known don't Note: a; b?!a/b+c=d")
-    assert !lp_is_plain_text("why? ok")
-    assert !lp_is_plain_text("hi! ok")
+    assert lp_is_plain_text("why? ok")
+    assert lp_is_plain_text("hi! ok")
     assert !lp_is_plain_text("pages 1--2")
     assert !lp_is_plain_text("''quoted''")
-    assert !lp_is_plain_text("Hello. World")
+    assert lp_is_plain_text("Hello. World")
     assert !lp_is_plain_text(" leading space")
     assert !lp_is_plain_text("trailing space ")
     assert !lp_is_plain_text("two  spaces")
-    assert !lp_is_plain_text("file")
-    assert !lp_is_plain_text("off")
+    assert lp_is_plain_text("file")
+    assert lp_is_plain_text("off")
     assert !lp_is_plain_text("a(b)")
     assert lp_source_has_open_env("\\begin{document}\n\\begin{itemize}\n\nitem\n", 33)
     assert !lp_source_has_open_env("\\begin{document}\n\\begin{itemize}\n\\end{itemize}\n\nbody\n", 48)
@@ -5946,15 +5947,18 @@ priv fn lp_is_safe_byte(c: u8) -> bool {
         || c == '/' || c == '+' || c == '='
 }
 
+// Invariant: uni_text_mapping (unicode.blood) does not substitute CM OT1
+// fi/fl/ff/ffi/ffl ligatures, and font_sentence_space (fontruns.blood) returns
+// early when fonts.faces is empty (enforced by lp_ok). If CM OT1 ligatures or
+// CM font_sentence_space are ever added, update lp_has_ligature and
+// lp_is_plain_text in the same commit.
 priv fn lp_has_ligature(s: str) -> bool {
     let n = s.len()
     let i: u64 = 0
     while i + 1 < n {
         let a = s.byte(i)
         let b = s.byte(i + 1)
-        if (a == 'f' && (b == 'i' || b == 'l' || b == 'f'))
-            || (a == '-' && b == '-')
-            || (a == '\'' && b == '\'') { return true }
+        if (a == '-' && b == '-') || (a == '\'' && b == '\'') { return true }
         i += 1
     }
     false
@@ -5965,14 +5969,12 @@ priv fn lp_is_plain_text(s: str) -> bool {
     if n == 0 || n > 160 { return false }
     if s.byte(0) == ' ' || s.byte(n - 1) == ' ' { return false }
     let prev_space = false
-    let prev_punct = false
     let i: u64 = 0
     while i < n {
         let c = s.byte(i)
         if !lp_is_safe_byte(c) { return false }
-        if c == ' ' && (prev_space || prev_punct) { return false }
+        if c == ' ' && prev_space { return false }
         prev_space = c == ' '
-        prev_punct = c == '.' || c == '?' || c == '!'
         i += 1
     }
     !lp_has_ligature(s)
