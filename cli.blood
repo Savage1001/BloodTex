@@ -65,6 +65,11 @@ priv struct CompileResult {
     lof_content: str,
     lot_content: str,
     aux_content: str,
+    lp_ok: bool = false,
+    lp_odd_left: u64 = 0,
+    lp_text_width: u64 = 0,
+    lp_indent: u64 = 0,
+    lp_base_size: u64 = 0,
 }
 
 priv struct CompileSummary {
@@ -2278,11 +2283,52 @@ priv struct PreviewInput {
     text: str,
 }
 
+priv struct PreviewGraphic {
+    search: u64,
+    page: u64,
+    pagebox: str,
+    path: str,
+    dirs: Vec<str>,
+    extensions: Vec<str>,
+    resolved: str,
+    size: GraphicSize,
+    image: PdfImage,
+}
+
+priv struct PreviewLinePatch {
+    valid: bool = false,
+    prev_pdf_stale: bool = false,
+    frame_ok: bool = false,
+    odd_left: u64 = 0,
+    text_width: u64 = 0,
+    indent: u64 = 0,
+    base_size: u64 = 0,
+    font_size: u64 = 0,
+    line_x: u64 = 0,
+    max_w_x100: u64 = 0,
+    prev_source: str = "",
+    prev_pdf: Vec<u8> = [],
+    prev_pdf_len: u64 = 0,
+    prev_xref: u64 = 0,
+    prev_xref_min: u64 = 0,
+    prev_xref_max: u64 = 0,
+    prev_has_shifted: bool = false,
+    line_start: u64 = 0,
+    line_end: u64 = 0,
+    str_start: u64 = 0,
+    str_end: u64 = 0,
+    len_pos: u64 = 0,
+    stream_len: u64 = 0,
+    content_obj_id: u64 = 0,
+}
+
 priv struct CliInputSearch {
     immutable: bool = false,
     next_input: u64 = 0,
     cached_bytes: u64 = 0,
     cache: Vec<PreviewInput> = [],
+    graphics_cache: Vec<PreviewGraphic> = [],
+    line_patch: PreviewLinePatch = PreviewLinePatch {},
     has_only: bool,
     only_list: Vec<str>,
     stack: Vec<str>,
@@ -3729,6 +3775,7 @@ priv fn compile_source_with_dir_and_aux(
     draft: bool,
     mut inputs: Vec<str>,
     sync_mode: i64, trace: SourceTrace, combined: str, move catalog: FontCatalog,
+    mut preview_search: CliInputSearch,
 ) -> CompileResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let clean_tex = uni_normalize_line_endings(uni_strip_bom(tex))
     let validation_tex = cli_mask_direct_catcode_braces(clean_tex)
@@ -3837,8 +3884,11 @@ priv fn compile_source_with_dir_and_aux(
     pkg_state.chrome.fonts = fonts.metrics.clone()
     let assets = if has_img && !pkg_get_flag(pkg_state.reg, "graphicx@demo")
             && !cli_is_graphics_demo(final_tex) {
-        cli_load_graphics(input_path, final_tex, base_dir, blocks, mut pkg_state.graphic_searches, mut pkg_state.chrome.graphics, mut inputs)?
-    } else { Vec.new<PdfImage>() }
+        cli_load_graphics(input_path, final_tex, base_dir, blocks, mut pkg_state.graphic_searches, mut pkg_state.chrome.graphics, mut inputs, mut preview_search)?
+    } else {
+        if preview_search.immutable { preview_search.graphics_cache.clear() }
+        Vec.new<PdfImage>()
+    }
     pkg_state.chrome.times = times_text
     let anchors = pkg_state.anchors
     let (doc, changed) = cli_layout_anchors(final_tex, blocks, final_envs, formulas, pkg_state.chrome, mut anchors, sync_mode != 0)
@@ -3941,6 +3991,12 @@ priv fn compile_source_with_dir_and_aux(
     let sync_bytes = if sync_mode != 0 {
         sync_data(doc, trace, refs, fonts.metrics, sync_mode > 0)
     } else { [] }
+    let lp_ok = doc.frame.columns == 1 && !doc.twoside && doc.geometry_changes.is_empty()
+        && doc.frame.text_width > doc.frame.indent + 20 && doc.frame.base_size >= 6
+    let lp_odd_left = doc.frame.odd_left
+    let lp_text_width = doc.frame.text_width
+    let lp_indent = doc.frame.indent
+    let lp_base_size = doc.frame.base_size
     CompileResult {
         sync_bytes,
         typeset_log: doc.typeset_log,
@@ -3951,12 +4007,18 @@ priv fn compile_source_with_dir_and_aux(
         lof_content: files.lof,
         lot_content: files.lot,
         aux_content: files.aux,
+        lp_ok,
+        lp_odd_left,
+        lp_text_width,
+        lp_indent,
+        lp_base_size,
     }
 }
 
 priv fn compile_source_with_dir(input_path: str, tex: str, base_dir: str) -> CompileResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let inputs: Vec<str> = []
-    compile_source_with_dir_and_aux(input_path, cli_protect_inline_verbs(tex), base_dir, [], false, mut inputs, 0, SourceTrace {}, "", FontCatalog {})?
+    let unused_search = CliInputSearch { has_only: false, only_list: [], stack: [] }
+    compile_source_with_dir_and_aux(input_path, cli_protect_inline_verbs(tex), base_dir, [], false, mut inputs, 0, SourceTrace {}, "", FontCatalog {}, mut unused_search)?
 }
 
 /// Run the pure scan -> parse -> render compilation pipeline with source-aware parse diagnostics.
@@ -4347,9 +4409,24 @@ priv fn cli_decode_graphic(
     assets.push(img)
 }
 
+priv fn lp_str_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn lp_clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
 priv fn cli_load_graphics(
     input_path: str, tex: str, base_dir: str, blocks: Vec<Block>,
     mut searches: Vec<CliGraphicSearch>, mut sizes: Vec<GraphicSize>, mut inputs: Vec<str>,
+    mut preview_search: CliInputSearch,
 ) -> Vec<PdfImage> needs { std.sys.Fs, std.tasks.Tasks } fails { CliError } {
     let assets: Vec<PdfImage> = []
     let requests: Vec<CliGraphicRequest> = []
@@ -4373,9 +4450,35 @@ priv fn cli_load_graphics(
         requests.push(CliGraphicRequest { offset: token.start, path, page, pagebox, search })
     }
 
+    // In immutable preview mode, reuse decoded graphics across keystrokes when
+    // the exact ordered request sequence and search dirs/extensions match.
+    if preview_search.immutable && !requests.is_empty() && requests.len() == preview_search.graphics_cache.len() {
+        let all_match = for i in 0..requests.len() {
+            let r = requests[i]
+            let c = preview_search.graphics_cache[i]
+            if r.search >= searches.len() || r.search != c.search || r.page != c.page
+                    || r.pagebox != c.pagebox || r.path != c.path
+                    || !lp_str_vec_eq(searches[r.search].dirs, c.dirs)
+                    || !lp_str_vec_eq(searches[r.search].extensions, c.extensions) {
+                break false
+            }
+        } else { true }
+        if all_match {
+            for i in 0..preview_search.graphics_cache.len() {
+                let c = preview_search.graphics_cache[i]
+                cli_record(mut inputs, c.resolved.clone())
+                sizes.push(c.size.clone())
+                assets.push(c.image.clone())
+            }
+            return assets
+        }
+    }
+
     // Limit the additional raw data held while a batch is in flight. Only
     // reads overlap. Decode, diagnostics, recorder and PDF slots stay ordered.
     let start: u64 = 0
+    let before_sizes = sizes.len()
+    let before_inputs = inputs.len()
     while start < requests.len() {
         let count = std.num.min(requests.len() - start, 48)
         if count < 8 {
@@ -4393,6 +4496,32 @@ priv fn cli_load_graphics(
             }
         }
         start += count
+    }
+    if preview_search.immutable {
+        preview_search.graphics_cache.clear()
+        if !requests.is_empty() && requests.len() <= 512
+                && sizes.len() == before_sizes + requests.len()
+                && inputs.len() == before_inputs + requests.len() {
+            let total: u64 = 0
+            for i in 0..assets.len() { total += assets[i].data.len() + assets[i].alpha.len() }
+            if total <= 64 * 1024 * 1024 {
+                for i in 0..requests.len() {
+                    let r = requests[i]
+                    if r.search >= searches.len() {
+                        preview_search.graphics_cache.clear()
+                        break
+                    }
+                    preview_search.graphics_cache.push(PreviewGraphic {
+                        search: r.search, page: r.page, pagebox: r.pagebox.clone(), path: r.path.clone(),
+                        dirs: lp_clone_str_vec(searches[r.search].dirs),
+                        extensions: lp_clone_str_vec(searches[r.search].extensions),
+                        resolved: inputs[before_inputs + i].clone(),
+                        size: sizes[before_sizes + i].clone(),
+                        image: assets[i].clone(),
+                    })
+                }
+            }
+        }
     }
     assets
 }
@@ -4589,7 +4718,7 @@ priv fn compile_file_with_source(opts: CliArgs, preview: Option<str>, mut search
     }
     let result = try {
         compile_source_with_dir_and_aux(input_path, bib_tex, base_dir, prior_aux_labels, opts.draft,
-            mut inputs, sync_mode, trace, inc_tex, move catalog)?
+            mut inputs, sync_mode, trace, inc_tex, move catalog, mut search)?
     } catch {
         CliError { kind, message, source } => fail cli_remap_error(trace, input_path, inc_tex, kind, message, source),
     }
@@ -4635,6 +4764,19 @@ priv fn compile_file_with_source(opts: CliArgs, preview: Option<str>, mut search
         }
     }
     if stream_pdf {
+        if preview is .Some(raw_src) && search.immutable {
+            search.line_patch = PreviewLinePatch {
+                valid: false,
+                frame_ok: result.lp_ok,
+                odd_left: result.lp_odd_left,
+                text_width: result.lp_text_width,
+                indent: result.lp_indent,
+                base_size: result.lp_base_size,
+                prev_source: raw_src.clone(),
+                prev_pdf: result.pdf.clone(),
+                prev_pdf_len: pdf_bytes,
+            }
+        }
         try {
             if preview is .Some(_) { std.sys.Stdio.write_out("$pdf_bytes\n")? }
             std.sys.Stdio.write_out(result.pdf)?
@@ -5713,6 +5855,53 @@ test "cli handles UTF-8 boundaries, escaped bibliography, empty inputs and huge 
     assert valid
 }
 
+test "preview line patch helpers guard plain text, diffs, envs and width" {
+    assert lp_is_plain_text("Hello, world.123")
+    assert lp_is_plain_text("Hello, world.")
+    assert !lp_is_plain_text("Hello. World")
+    assert !lp_is_plain_text(" leading space")
+    assert !lp_is_plain_text("two  spaces")
+    assert !lp_is_plain_text("file")
+    assert !lp_is_plain_text("off")
+    assert !lp_is_plain_text("a(b)")
+    assert lp_source_has_open_env("\\begin{document}\n\\begin{itemize}\n\nitem\n", 33)
+    assert !lp_source_has_open_env("\\begin{document}\n\\begin{itemize}\n\\end{itemize}\n\nbody\n", 48)
+    assert lp_source_has_open_env("\\begin{document}\n\\begin{quote}\n% \\end{quote}\n\nbody\n", 46)
+    assert lp_source_has_open_env("\\begin{document}\n\\end{quote}\n\nbody\n", 30)
+    assert lp_source_has_open_env("\\begin{document}\n\\% \\begin{quote}\n\nbody\n", 35)
+    assert !lp_source_has_open_env("\\begin{document}\n\\\\\n\\begin{quote}\n\\end{quote}\n\nbody\n", 47)
+    let prev = "\\begin{document}\n\nHello world.\n\n\\end{document}\n"
+    let cur = "\\begin{document}\n\nHello there.\n\n\\end{document}\n"
+    assert lp_single_line_diff(prev, cur) is .Some((18, 30, 30))
+    assert lp_single_line_diff(prev, "\\begin{document}\n\nHello world.\nLine 2.\n\n\\end{document}\n") is .None
+    assert lp_line_width_x100("WWWW", 10) > lp_line_width_x100("iiii", 10)
+    // Round-trip a synthetic PDF fragment through lp_patch_pdf_bytes and lp_scan_xref_for_shift
+    let full = "1 0 obj\n<<>>\nendobj\n5 0 obj\n<< /Length         11 >>\nstream\n(Hello) Tj\n\nendstream\nendobj\n6 0 obj\n<<>>\nendobj\nxref\n0 7\n0000000000 65535 f \n0000000000 00000 n \n0000000000 00000 n \n0000000000 00000 n \n0000000000 00000 n \n0000000020 00000 n \n0000000089 00000 n \ntrailer\n<< /Size 7 >>\nstartxref\n109\n%%EOF\n"
+    let bytes = std.bytes.of_str(full)
+    let ss = lp_find_bytes(bytes.view_of(), std.bytes.of_str("Hello").view_of(), 0)
+    let lp = lp_find_bytes(bytes.view_of(), std.bytes.of_str("<< /Length ").view_of(), 0)
+    let obj6 = lp_find_bytes(bytes.view_of(), std.bytes.of_str("6 0 obj").view_of(), 0)
+    let xref_p = lp_find_bytes(bytes.view_of(), std.bytes.of_str("xref\n0 7").view_of(), 0)
+    assert ss is .Some(61) && lp is .Some(28) && obj6 is .Some(89) && xref_p is .Some(109)
+    assert lp_scan_xref_for_shift(bytes.view_of(), 5) is .Some((3, 109, 89, 89, true))
+    assert lp_can_shift_xref(109, 89, 89, true, 3)
+    assert !lp_can_shift_xref(109, 89, 89, true, -10)
+    assert !lp_can_shift_xref(109, 0, 9999999999, true, 1)
+    let patched = lp_patch_pdf_bytes(bytes.view_of(), 61, 66, "Hi there", 39, 14, 5)
+    assert patched is .Some(p)
+        && lp_find_bytes(p.view_of(), std.bytes.of_str("(Hi there) Tj\n").view_of(), 0) is .Some(_)
+        && lp_find_bytes(p.view_of(), std.bytes.of_str("<< /Length         14 >>").view_of(), 0) is .Some(_)
+        && lp_find_bytes(p.view_of(), std.bytes.of_str("0000000092 00000 n ").view_of(), 0) is .Some(_)
+        && lp_find_bytes(p.view_of(), std.bytes.of_str("startxref\n112\n%%EOF").view_of(), 0) is .Some(_)
+    // Verify lp_locate_in_pdf requires /CMR10 on object 3 and /F1 3 0 R on the page dict
+    let good_pdf = "%PDF-1.4\n3 0 obj\n<< /Type /Font /BaseFont /CMR10 /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [] >>\nendobj\n5 0 obj\n<< /Length         42 >>\nstream\nBT\n/F1 10 Tf\n1 0 0 1 72 700 Tm\n(Hello) Tj\n\nendstream\nendobj\n6 0 obj\n<< /Type /Page /Resources << /Font << /F1 3 0 R >> >> >>\nendobj\n"
+    assert lp_locate_in_pdf(std.bytes.of_str(good_pdf).view_of(), "Hello") is .Some(_)
+    let bad_f1_pdf = "%PDF-1.4\n3 0 obj\n<< /Type /Font /BaseFont /Times-Roman /Encoding /WinAnsiEncoding >>\nendobj\n4 0 obj\n<< /Type /Font /BaseFont /CMR10 /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [] >>\nendobj\n5 0 obj\n<< /Length         42 >>\nstream\nBT\n/F1 10 Tf\n1 0 0 1 72 700 Tm\n(Hello) Tj\n\nendstream\nendobj\n6 0 obj\n<< /Type /Page /Resources << /Font << /F1 3 0 R >> >> >>\nendobj\n"
+    assert lp_locate_in_pdf(std.bytes.of_str(bad_f1_pdf).view_of(), "Hello") is .None
+    let bad_size_pdf = "%PDF-1.4\n3 0 obj\n<< /Type /Font /BaseFont /CMR10 /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [] >>\nendobj\n5 0 obj\n<< /Length         42 >>\nstream\nBT\n/F1 12 Tf\n1 0 0 1 72 700 Tm\n(Hello) Tj\n\nendstream\nendobj\n6 0 obj\n<< /Type /Page /Resources << /Font << /F1 3 0 R >> >> >>\nendobj\n"
+    assert lp_locate_in_pdf(std.bytes.of_str(bad_size_pdf).view_of(), "Hello") is .None
+}
+
 priv fn read_preview_frame() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let bytes = std.bytes.Bytes.new()
     while bytes.len() < 8 {
@@ -5737,11 +5926,543 @@ priv fn read_preview_frame() -> Option<str> needs { std.sys.Stdio } fails { std.
     .Some(text[8..text.len()].clone())
 }
 
+priv fn lp_is_safe_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '.' || c == ','
+}
+
+priv fn lp_has_ligature(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        let a = s.byte(i)
+        let b = s.byte(i + 1)
+        if a == 'f' && (b == 'i' || b == 'l' || b == 'f') { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn lp_is_plain_text(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 160 { return false }
+    if s.byte(0) == ' ' || s.byte(n - 1) == ' ' { return false }
+    let prev_space = false
+    let prev_punct = false
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if !lp_is_safe_byte(c) { return false }
+        if c == ' ' && (prev_space || prev_punct) { return false }
+        prev_space = c == ' '
+        prev_punct = c == '.' || c == '?' || c == '!'
+        i += 1
+    }
+    !lp_has_ligature(s)
+}
+
+priv fn lp_line_width_x100(s: str, font_size: u64) -> u64 {
+    let face = cm_face(FONT_BODY, font_size)
+    let total_em1000: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        total_em1000 += cm_advance(face, s.byte(i).to_u64())
+        i += 1
+    }
+    (total_em1000 * font_size + 5) / 10
+}
+
+priv fn lp_source_has_open_env(src: str, pos: u64) -> bool {
+    // Only allow patching top-level body paragraphs with no enclosing
+    // narrowed/aligned/list/table/float environments before `pos`.
+    let depth: i64 = 0
+    let i: u64 = 0
+    while i < pos {
+        let c = src.byte(i)
+        if c == '%' {
+            while i < pos && src.byte(i) != '\n' { i += 1 }
+            if i < pos { i += 1 }
+            continue
+        }
+        if c == '\\' {
+            if i + 7 <= pos && src[i..i + 7] == "\\begin{" {
+                let end = i + 7
+                while end < pos && src.byte(end) != '}' { end += 1 }
+                if end < pos {
+                    let name = src[i + 7..end]
+                    if name != "document" { depth += 1 }
+                    i = end + 1
+                    continue
+                }
+            } else if i + 5 <= pos && src[i..i + 5] == "\\end{" {
+                let end = i + 5
+                while end < pos && src.byte(end) != '}' { end += 1 }
+                if end < pos {
+                    let name = src[i + 5..end]
+                    if name != "document" {
+                        depth -= 1
+                        if depth < 0 { return true }
+                    }
+                    i = end + 1
+                    continue
+                }
+            }
+            // Skip escaped byte (handles `\%` and `\\` before `%`).
+            if i + 1 < pos { i += 2 } else { i += 1 }
+            continue
+        }
+        i += 1
+    }
+    depth != 0
+}
+
+priv fn lp_parse_prev_tm_x_and_font(pdf: [u8], stream_start: u64, first: u64) -> Option<(u64, u64)> {
+    // Require exact `1 0 0 1 <x> <y> Tm\n` immediately before `(<line>) Tj\n`.
+    if first < stream_start + 12 || pdf[first - 1] != '\n' || pdf[first - 2] != 'm' || pdf[first - 3] != 'T' {
+        return .None
+    }
+    let line_end = first - 1
+    let line_start = line_end
+    while line_start > stream_start && pdf[line_start - 1] != '\n' { line_start -= 1 }
+    let prefix = std.bytes.of_str("1 0 0 1 ")
+    if line_start + prefix.len() >= line_end { return .None }
+    if lp_find_bytes(pdf, prefix.view_of(), line_start) is .Some(p) {
+        if p != line_start { return .None }
+    } else { return .None }
+    let x_start = line_start + 8
+    let x_end = x_start
+    while x_end < line_end && pdf[x_end] >= '0' && pdf[x_end] <= '9' { x_end += 1 }
+    if x_end >= line_end || pdf[x_end] != ' ' { return .None }
+    let line_x = lp_parse_u64_ascii(pdf, x_start, x_end)?
+    // Walk backward in this stream for the active `/F<slot> <size> Tf\n` command.
+    let tf_tag = std.bytes.of_str(" Tf\n")
+    let cur = stream_start
+    let last_tf: u64 = 0
+    let found_tf = false
+    while lp_find_bytes(pdf, tf_tag.view_of(), cur) is .Some(tp) {
+        if tp >= first { break }
+        last_tf = tp
+        found_tf = true
+        cur = tp + 1
+    }
+    if !found_tf { return .None }
+    let tf_start = last_tf
+    while tf_start > stream_start && pdf[tf_start - 1] != '\n' { tf_start -= 1 }
+    let f1_tag = std.bytes.of_str("/F1 ")
+    if tf_start + 4 >= last_tf { return .None }
+    if lp_find_bytes(pdf, f1_tag.view_of(), tf_start) is .Some(fp) {
+        if fp != tf_start { return .None }
+    } else { return .None }
+    let font_size = lp_parse_u64_ascii(pdf, tf_start + 4, last_tf)?
+    .Some((line_x, font_size))
+}
+
+// Find byte offset of `needle` inside `hay` starting at `from`.
+priv fn lp_find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0 || from + nn > hn { return .None }
+    let first = needle[0]
+    let i = from
+    let limit = hn - nn
+    while i <= limit {
+        if hay[i] == first {
+            let ok = true
+            let j: u64 = 1
+            while j < nn {
+                if hay[i + j] != needle[j] {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+// Locate the single changed standalone paragraph line between `prev` and `cur`.
+priv fn lp_single_line_diff(prev: str, cur: str) -> Option<(u64, u64, u64)> {
+    let pn = prev.len()
+    let cn = cur.len()
+    if pn == 0 || cn == 0 || pn > 4 * 1024 * 1024 || cn > 4 * 1024 * 1024 { return .None }
+    let min_n = if pn < cn { pn } else { cn }
+    let pref: u64 = 0
+    while pref < min_n && prev.byte(pref) == cur.byte(pref) { pref += 1 }
+    if pref == pn && pref == cn { return .None }
+    let suf: u64 = 0
+    while suf < min_n - pref && prev.byte(pn - 1 - suf) == cur.byte(cn - 1 - suf) { suf += 1 }
+    // Expand outward to enclosing line boundaries.
+    let ls = pref
+    while ls > 0 && prev.byte(ls - 1) != '\n' { ls -= 1 }
+    let ple = pn - suf
+    while ple < pn && prev.byte(ple) != '\n' { ple += 1 }
+    let cle = cn - suf
+    while cle < cn && cur.byte(cle) != '\n' { cle += 1 }
+    // Require standalone single-line paragraph surrounded by blank lines.
+    if ls < 2 || prev.byte(ls - 1) != '\n' || prev.byte(ls - 2) != '\n' { return .None }
+    if ple + 2 > pn || prev.byte(ple) != '\n' || prev.byte(ple + 1) != '\n' { return .None }
+    if cle + 2 > cn || cur.byte(cle) != '\n' || cur.byte(cle + 1) != '\n' { return .None }
+    let old_line = prev[ls..ple]
+    let new_line = cur[ls..cle]
+    if !lp_is_plain_text(old_line) || !lp_is_plain_text(new_line) { return .None }
+    .Some((ls, ple, cle))
+}
+
+priv fn lp_parse_u64_ascii(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end { return .None }
+    let v: u64 = 0
+    let i = start
+    while i < end {
+        let c = bytes[i]
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_u64()
+        i += 1
+    }
+    .Some(v)
+}
+
+priv fn lp_has_obj_substr(pdf: [u8], obj_header: str, needle_a: str, needle_b: str) -> bool {
+    let hdr = std.bytes.of_str(obj_header)
+    let start = match lp_find_bytes(pdf, hdr.view_of(), 0) {
+        .Some(p) => p + hdr.len(),
+        .None => return false,
+    }
+    let end_tag = std.bytes.of_str("\nendobj\n")
+    let end = match lp_find_bytes(pdf, end_tag.view_of(), start) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let slice = pdf[start..end]
+    if !needle_a.is_empty() && lp_find_bytes(slice, std.bytes.of_str(needle_a).view_of(), 0) is .None {
+        return false
+    }
+    if !needle_b.is_empty() && lp_find_bytes(slice, std.bytes.of_str(needle_b).view_of(), 0) is .None {
+        return false
+    }
+    true
+}
+
+priv fn lp_locate_in_pdf(pdf: [u8], line_text: str) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
+    // Only trust standard BloodTex /CMR10 font on object 3 with full ASCII 32..126 widths.
+    if !lp_has_obj_substr(pdf, "\n3 0 obj\n", "/BaseFont /CMR10 /Encoding", "/FirstChar 32 /LastChar 126 /Widths") {
+        return .None
+    }
+    let needle = std.bytes.Bytes.new()
+    needle.push_byte('(')
+    needle.push_str(line_text)
+    needle.push_str(") Tj\n")
+    let first = lp_find_bytes(pdf, needle.view_of(), 0)?
+    // Must be unique across the whole PDF.
+    if lp_find_bytes(pdf, needle.view_of(), first + 1) is .Some(_) { return .None }
+    // Ensure not justified or tracked (no Tw/Tc right before or after).
+    if first >= 4 && (pdf[first - 3] == 'T' && (pdf[first - 2] == 'w' || pdf[first - 2] == 'c') && pdf[first - 1] == '\n') {
+        return .None
+    }
+    let after = first + needle.len()
+    if after + 4 <= pdf.len() && pdf[after] == '0' && pdf[after + 1] == ' ' && pdf[after + 2] == 'T' {
+        return .None
+    }
+    // Walk backwards to find `<< /Length ` header of the enclosing content stream.
+    let hdr_tag = std.bytes.of_str("<< /Length ")
+    let scan_from = if first > 65536 { first - 65536 } else { 0 }
+    let hdr_pos: u64 = 0
+    let found_hdr = false
+    let cur = scan_from
+    while lp_find_bytes(pdf, hdr_tag.view_of(), cur) is .Some(pos) {
+        if pos >= first { break }
+        hdr_pos = pos
+        found_hdr = true
+        cur = pos + 1
+    }
+    if !found_hdr { return .None }
+    let len_pos = hdr_pos + 11
+    let stream_marker = std.bytes.of_str(" >>\nstream\n")
+    if lp_find_bytes(pdf, stream_marker.view_of(), len_pos + 10) is .Some(sm) {
+        if sm != len_pos + 10 { return .None }
+    } else { return .None }
+    let stream_start = len_pos + 21
+    let end_tag = std.bytes.of_str("\nendstream\nendobj\n")
+    let stream_end = lp_find_bytes(pdf, end_tag.view_of(), stream_start)?
+    if first < stream_start || first + needle.len() > stream_end { return .None }
+    let (line_x, font_size) = lp_parse_prev_tm_x_and_font(pdf, stream_start, first)?
+    if font_size != 10 && font_size != 11 { return .None }
+    let stream_len = stream_end - stream_start
+    // Parse object id from `<id> 0 obj\n` immediately before hdr_pos.
+    if hdr_pos < 8 { return .None }
+    let obj_tag = std.bytes.of_str(" 0 obj\n")
+    let id_end = hdr_pos - 7
+    if lp_find_bytes(pdf, obj_tag.view_of(), id_end) is .Some(p) {
+        if p != id_end { return .None }
+    } else { return .None }
+    let id_start = id_end
+    while id_start > 0 && pdf[id_start - 1] >= '0' && pdf[id_start - 1] <= '9' { id_start -= 1 }
+    let obj_id = lp_parse_u64_ascii(pdf, id_start, id_end)?
+    if obj_id < 5 || (obj_id - 5) % 2 != 0 { return .None }
+    // Verify the owning page dictionary maps `/F1` to object `3 0 R`.
+    let page_hdr = "\n${cli_u64_text(obj_id + 1)} 0 obj\n"
+    if !lp_has_obj_substr(pdf, page_hdr, "/Resources << /Font << /F1 3 0 R", "") {
+        return .None
+    }
+    let str_start = first + 1
+    let str_end = str_start + line_text.len()
+    .Some((str_start, str_end, len_pos, stream_len, obj_id, line_x, font_size))
+}
+
+priv fn lp_scan_xref_for_shift(view: [u8], content_obj_id: u64) -> Option<(u64, u64, u64, u64, bool)> {
+    let total = view.len()
+    let sx_search = if total > 128 { total - 128 } else { 0 }
+    let sx_tag = std.bytes.of_str("startxref\n")
+    let sx_pos = lp_find_bytes(view, sx_tag.view_of(), sx_search)? + 10
+    let sx_end = lp_find_bytes(view, std.bytes.of_str("\n%%EOF").view_of(), sx_pos)?
+    let old_xref = lp_parse_u64_ascii(view, sx_pos, sx_end)?
+    let sx_slot_len = sx_end - sx_pos
+    if cli_u64_text(old_xref).len() != sx_slot_len { return .None }
+    let xref_tag = std.bytes.of_str("xref\n0 ")
+    if lp_find_bytes(view, xref_tag.view_of(), old_xref) is .Some(p) {
+        if p != old_xref { return .None }
+    } else { return .None }
+    let count_start = old_xref + 7
+    let count_end = lp_find_bytes(view, std.bytes.of_str("\n").view_of(), count_start)?
+    let obj_count = lp_parse_u64_ascii(view, count_start, count_end)?
+    let entries_start = count_end + 1
+    if entries_start + obj_count * 20 > total { return .None }
+    let obj = content_obj_id + 1
+    let min_off: u64 = 0
+    let max_off: u64 = 0
+    let has_shifted = false
+    while obj < obj_count {
+        let off_pos = entries_start + obj * 20
+        let old_off = lp_parse_u64_ascii(view, off_pos, off_pos + 10)?
+        if !has_shifted {
+            min_off = old_off
+            max_off = old_off
+            has_shifted = true
+        } else {
+            if old_off < min_off { min_off = old_off }
+            if old_off > max_off { max_off = old_off }
+        }
+        obj += 1
+    }
+    .Some((sx_slot_len, old_xref, min_off, max_off, has_shifted))
+}
+
+priv fn lp_can_shift_xref(old_xref: u64, min_off: u64, max_off: u64, has_shifted: bool, delta: i64) -> bool {
+    let new_xref_i = old_xref.to_i64() + delta
+    if new_xref_i < 0 { return false }
+    let new_xref = new_xref_i.to_u64()
+    if cli_u64_text(new_xref).len() != cli_u64_text(old_xref).len() { return false }
+    if has_shifted {
+        let min_i = min_off.to_i64() + delta
+        let max_i = max_off.to_i64() + delta
+        if min_i < 0 || max_i < 0 || max_i >= 10000000000 { return false }
+    }
+    true
+}
+
+priv fn lp_patch_pdf_bytes(
+    prev: [u8], str_start: u64, str_end: u64, new_line: str,
+    len_pos: u64, new_stream_len: u64, content_obj_id: u64,
+) -> Option<Vec<u8>> {
+    let old_len = str_end - str_start
+    let new_len = new_line.len()
+    let delta: i64 = new_len.to_i64() - old_len.to_i64()
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(prev[0..str_start])
+    out.push_str(new_line)
+    out.push_bytes(prev[str_end..prev.len()])
+    // Clear and rewrite the 10-char fixed /Length slot.
+    let i: u64 = 0
+    while i < 10 { out.set(len_pos + i, ' '); i += 1 }
+    patch_pdf_length_10(mut out, len_pos, new_stream_len)
+    // Shift xref entries for obj_id > content_obj_id and update startxref.
+    let snap = out.view_of().to_vec()
+    let view = snap.view_of()
+    let total = view.len()
+    let sx_search = if total > 128 { total - 128 } else { 0 }
+    let sx_tag = std.bytes.of_str("startxref\n")
+    let sx_pos = lp_find_bytes(view, sx_tag.view_of(), sx_search)? + 10
+    let sx_end = lp_find_bytes(view, std.bytes.of_str("\n%%EOF").view_of(), sx_pos)?
+    let old_xref = lp_parse_u64_ascii(view, sx_pos, sx_end)?
+    let new_xref_i = old_xref.to_i64() + delta
+    if new_xref_i < 0 { return .None }
+    let new_xref = new_xref_i.to_u64()
+    let xref_tag = std.bytes.of_str("xref\n0 ")
+    if lp_find_bytes(view, xref_tag.view_of(), new_xref) is .Some(p) {
+        if p != new_xref { return .None }
+    } else { return .None }
+    let count_start = new_xref + 7
+    let count_end = lp_find_bytes(view, std.bytes.of_str("\n").view_of(), count_start)?
+    let obj_count = lp_parse_u64_ascii(view, count_start, count_end)?
+    let entries_start = count_end + 1
+    let obj = content_obj_id + 1
+    while obj < obj_count {
+        let off_pos = entries_start + obj * 20
+        if off_pos + 10 > total { return .None }
+        let old_off = lp_parse_u64_ascii(view, off_pos, off_pos + 10)?
+        let new_off_i = old_off.to_i64() + delta
+        if new_off_i < 0 || new_off_i >= 10000000000 { return .None }
+        let new_off = new_off_i.to_u64()
+        let v = new_off
+        let p = off_pos + 10
+        while p > off_pos {
+            p -= 1
+            out.set(p, '0' + (v % 10).to_u8())
+            v /= 10
+        }
+        obj += 1
+    }
+    // Rebuild trailer tail if startxref digit count changed.
+    let new_sx_str = cli_u64_text(new_xref)
+    if new_sx_str.len() == sx_end - sx_pos {
+        let k: u64 = 0
+        while k < new_sx_str.len() { out.set(sx_pos + k, new_sx_str.byte(k)); k += 1 }
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    let rebuilt = std.bytes.Bytes.new()
+    rebuilt.push_bytes(out.view_of()[0..sx_pos])
+    rebuilt.push_str(new_sx_str)
+    rebuilt.push_bytes(out.view_of()[sx_end..out.len()])
+    .Some(std.bytes.Bytes.into_vec(move rebuilt))
+}
+
+priv fn lp_try_fast_emit(mut search: CliInputSearch, new_source: str, delta_mode: bool) -> bool needs { std.sys.Stdio } {
+    if !search.immutable || !search.line_patch.frame_ok
+            || search.line_patch.prev_source.is_empty() || search.line_patch.prev_pdf.is_empty() {
+        return false
+    }
+    let (ls, ple, cle) = match lp_single_line_diff(search.line_patch.prev_source, new_source) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let same_line = search.line_patch.valid
+        && search.line_patch.line_start == ls && search.line_patch.line_end == ple
+    // In delta mode, `prev_pdf` is stale after the first delta frame; force a
+    // full compile if the user moves to a different paragraph line.
+    if search.line_patch.prev_pdf_stale && !same_line {
+        return false
+    }
+    let old_line = search.line_patch.prev_source[ls..ple]
+    let new_line = new_source[ls..cle]
+    let (str_start, str_end, len_pos, stream_len, obj_id, line_x, font_size, max_w_x100) = if same_line {
+        (search.line_patch.str_start, search.line_patch.str_end,
+         search.line_patch.len_pos, search.line_patch.stream_len, search.line_patch.content_obj_id,
+         search.line_patch.line_x, search.line_patch.font_size, search.line_patch.max_w_x100)
+    } else {
+        if lp_source_has_open_env(search.line_patch.prev_source, ls) { return false }
+        let (ss, se, lp, sl, oid, lx, fsz) = match lp_locate_in_pdf(search.line_patch.prev_pdf.view_of(), old_line) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let body_left = search.line_patch.odd_left
+        let ind = search.line_patch.indent
+        if lx != body_left && lx != body_left + ind { return false }
+        if fsz != search.line_patch.base_size { return false }
+        let right = body_left + search.line_patch.text_width
+        if right <= lx + 20 { return false }
+        let mw = (right - lx) * 100
+        (ss, se, lp, sl, oid, lx, fsz, mw)
+    }
+    // Reject before wrapping or triggering TeX word-spacing shrink (Tw).
+    let old_w = lp_line_width_x100(old_line, font_size)
+    let new_w = lp_line_width_x100(new_line, font_size)
+    if old_w + 200 > max_w_x100 || new_w + 200 > max_w_x100 { return false }
+    let delta: i64 = new_line.len().to_i64() - old_line.len().to_i64()
+    let new_stream_len_i = stream_len.to_i64() + delta
+    if new_stream_len_i <= 0 { return false }
+    let new_stream_len = new_stream_len_i.to_u64()
+    let new_total_i = search.line_patch.prev_pdf_len.to_i64() + delta
+    if new_total_i <= 0 { return false }
+    let new_total = new_total_i.to_u64()
+    let new_str_end = (str_end.to_i64() + delta).to_u64()
+    if delta_mode {
+        let (old_xref, min_off, max_off, has_shifted) = if search.line_patch.prev_pdf_stale {
+            (search.line_patch.prev_xref, search.line_patch.prev_xref_min,
+             search.line_patch.prev_xref_max, search.line_patch.prev_has_shifted)
+        } else {
+            match lp_scan_xref_for_shift(search.line_patch.prev_pdf.view_of(), obj_id) {
+                .Some((_, ox, mn, mx, hs)) => (ox, mn, mx, hs),
+                .None => return false,
+            }
+        }
+        if !lp_can_shift_xref(old_xref, min_off, max_off, has_shifted, delta) {
+            return false
+        }
+        let emitted = try {
+            std.sys.Stdio.write_out("D$new_total $str_start ${str_end - str_start} ${new_line.len()} $len_pos $new_stream_len $obj_id $delta\n")?
+            std.sys.Stdio.write_out(std.bytes.of_str(new_line))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !emitted { return false }
+        search.line_patch.valid = true
+        search.line_patch.prev_pdf_stale = true
+        search.line_patch.line_x = line_x
+        search.line_patch.font_size = font_size
+        search.line_patch.max_w_x100 = max_w_x100
+        search.line_patch.prev_source = new_source.clone()
+        search.line_patch.prev_pdf_len = new_total
+        search.line_patch.prev_xref = (old_xref.to_i64() + delta).to_u64()
+        search.line_patch.prev_xref_min = if has_shifted { (min_off.to_i64() + delta).to_u64() } else { 0 }
+        search.line_patch.prev_xref_max = if has_shifted { (max_off.to_i64() + delta).to_u64() } else { 0 }
+        search.line_patch.prev_has_shifted = has_shifted
+        search.line_patch.line_start = ls
+        search.line_patch.line_end = cle
+        search.line_patch.str_start = str_start
+        search.line_patch.str_end = new_str_end
+        search.line_patch.len_pos = len_pos
+        search.line_patch.stream_len = new_stream_len
+        search.line_patch.content_obj_id = obj_id
+        return true
+    }
+    let patched = match lp_patch_pdf_bytes(search.line_patch.prev_pdf.view_of(), str_start, str_end, new_line, len_pos, new_stream_len, obj_id) {
+        .Some(b) => b,
+        .None => return false,
+    }
+    let plen = patched.len()
+    let emitted = try {
+        std.sys.Stdio.write_out("$plen\n")?
+        std.sys.Stdio.write_out(patched)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !emitted { return false }
+    search.line_patch = PreviewLinePatch {
+        valid: true,
+        prev_pdf_stale: false,
+        frame_ok: search.line_patch.frame_ok,
+        odd_left: search.line_patch.odd_left,
+        text_width: search.line_patch.text_width,
+        indent: search.line_patch.indent,
+        base_size: search.line_patch.base_size,
+        line_x,
+        font_size,
+        max_w_x100,
+        prev_source: new_source.clone(),
+        prev_pdf: patched,
+        prev_pdf_len: plen,
+        line_start: ls,
+        line_end: cle,
+        str_start,
+        str_end: new_str_end,
+        len_pos,
+        stream_len: new_stream_len,
+        content_obj_id: obj_id,
+    }
+    true
+}
+
 pub fn run_preview_worker() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     try {
         let immutable = std.sys.Env.var_non_empty("REFRACT_IMMUTABLE_INPUTS") is .Some("1")
+        let delta_mode = std.sys.Env.var_non_empty("REFRACT_PDF_DELTA") is .Some("1")
         let search = CliInputSearch { has_only: false, only_list: [], stack: [], immutable }
-        while read_preview_frame()? is .Some(text) {
+        while read_preview_frame()? is .Some(raw_text) {
+            let text = uni_normalize_line_endings(raw_text)
+            if lp_try_fast_emit(mut search, text.clone(), delta_mode) { continue }
             let options = parse_args(std.os.args())?
             if options.draft || options.recorder || !(options.synctex is .Some(0)) { return 1 }
             let _ = compile_file_with_source(options, .Some(text), mut search)?
