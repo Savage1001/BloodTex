@@ -524,12 +524,13 @@ pub fn hyphen_bank_signature(bank: HyphenBank) -> str {
     out.push_byte(if bank.primary.enabled { '1' } else { '0' })
     out.push_str("|d:${bank.dictionaries.len()}")
     for d in bank.dictionaries {
-        out.push_byte(',')
+        out.push_str(",${d.tag.len()}:")
         out.push_str(d.tag)
+        out.push_str(":${d.nodes.len()}:${d.weights.len()}")
     }
     out.push_str("|e:${bank.exceptions.len()}")
     for e in bank.exceptions {
-        out.push_str(",${e.dictionary}:")
+        out.push_str(",${e.dictionary}:${e.word.len()}:")
         out.push_str(e.word)
         out.push_byte(':')
         for pt in e.points {
@@ -8743,6 +8744,12 @@ pub fn layout_prepared_cached(
             while m_idx < math_asts.len() && math_asts[m_idx].span.close_start + math_asts[m_idx].span.close_len <= b.start {
                 m_idx += 1
             }
+            while division_index < divisions.entries.len() && divisions.entries[division_index].start < b.start {
+                division_index += 1
+            }
+            while caption_index < divisions.captions.len() && divisions.captions[caption_index].start < b.start {
+                caption_index += 1
+            }
             let tail: Vec<StretchBoundary> = []
             let si = cursor.stretch_start
             while si < cursor.stretch.len() {
@@ -10703,31 +10710,82 @@ pub fn layout_prepared_cached(
     if sync { sync_boundary(mut cursor.sync, src_len, lines.len(), images.len(), rules.len()) }
     if cache.enabled {
         if snap_doc_ok && geometry_changes.is_empty() && !cache.prefix_snapshots.is_empty() {
+            let max_lines: u64 = 0
+            let max_rules: u64 = 0
+            let max_vectors: u64 = 0
+            let max_links: u64 = 0
+            let max_images: u64 = 0
+            let max_contents: u64 = 0
+            let max_bib_lines: u64 = 0
+            let max_anchor_pages: u64 = 0
+            let max_stretch: u64 = 0
+            let max_notes: u64 = 0
+            let max_div: u64 = 0
+            let max_cap: u64 = 0
+            for snap in cache.prefix_snapshots {
+                if snap.lines_len > max_lines { max_lines = snap.lines_len }
+                if snap.rules_len > max_rules { max_rules = snap.rules_len }
+                if snap.vectors_len > max_vectors { max_vectors = snap.vectors_len }
+                if snap.links_len > max_links { max_links = snap.links_len }
+                if snap.images_len > max_images { max_images = snap.images_len }
+                if snap.contents_len > max_contents { max_contents = snap.contents_len }
+                if snap.bib_lines_len > max_bib_lines { max_bib_lines = snap.bib_lines_len }
+                if snap.anchor_pages_len > max_anchor_pages { max_anchor_pages = snap.anchor_pages_len }
+                if snap.stretch_len > max_stretch { max_stretch = snap.stretch_len }
+                if snap.notes_len > max_notes { max_notes = snap.notes_len }
+                if snap.division_index > max_div { max_div = snap.division_index }
+                if snap.caption_index > max_cap { max_cap = snap.caption_index }
+            }
             cache.prefix_sig = snap_sig
             cache.prefix_tex = tex.clone()
             cache.prefix_anchor_offsets = cursor.anchor_offsets.clone()
-            cache.prefix_lines = lines.clone()
-            cache.prefix_rules = rules.clone()
-            cache.prefix_vectors = vectors.clone()
-            cache.prefix_links = links.clone()
-            cache.prefix_images = images.clone()
-            cache.prefix_contents = contents.clone()
-            cache.prefix_bib_lines = cursor.bibliography_lines.clone()
-            cache.prefix_anchor_pages = cursor.anchor_pages.clone()
-            cache.prefix_anchor_y = cursor.anchor_y.clone()
-            cache.prefix_stretch = cursor.stretch.clone()
-            cache.prefix_notes = cursor.notes.clone()
+            cache.prefix_lines.clear()
+            let wn = std.num.min(max_lines, lines.len())
+            for wi in 0..wn { cache.prefix_lines.push(lines[wi].clone()) }
+            cache.prefix_rules.clear()
+            wn = std.num.min(max_rules, rules.len())
+            for wi in 0..wn { cache.prefix_rules.push(rules[wi].clone()) }
+            cache.prefix_vectors.clear()
+            wn = std.num.min(max_vectors, vectors.len())
+            for wi in 0..wn { cache.prefix_vectors.push(vectors[wi].clone()) }
+            cache.prefix_links.clear()
+            wn = std.num.min(max_links, links.len())
+            for wi in 0..wn { cache.prefix_links.push(links[wi].clone()) }
+            cache.prefix_images.clear()
+            wn = std.num.min(max_images, images.len())
+            for wi in 0..wn { cache.prefix_images.push(images[wi].clone()) }
+            cache.prefix_contents.clear()
+            wn = std.num.min(max_contents, contents.len())
+            for wi in 0..wn { cache.prefix_contents.push(contents[wi].clone()) }
+            cache.prefix_bib_lines.clear()
+            wn = std.num.min(max_bib_lines, cursor.bibliography_lines.len())
+            for wi in 0..wn { cache.prefix_bib_lines.push(cursor.bibliography_lines[wi]) }
+            cache.prefix_anchor_pages.clear()
+            cache.prefix_anchor_y.clear()
+            wn = std.num.min(max_anchor_pages, std.num.min(cursor.anchor_pages.len(), cursor.anchor_y.len()))
+            for wi in 0..wn {
+                cache.prefix_anchor_pages.push(cursor.anchor_pages[wi])
+                cache.prefix_anchor_y.push(cursor.anchor_y[wi])
+            }
+            cache.prefix_stretch.clear()
+            wn = std.num.min(max_stretch, cursor.stretch.len())
+            for wi in 0..wn { cache.prefix_stretch.push(cursor.stretch[wi].clone()) }
+            cache.prefix_notes.clear()
+            wn = std.num.min(max_notes, cursor.notes.len())
+            for wi in 0..wn { cache.prefix_notes.push(cursor.notes[wi].clone()) }
             cache.prefix_div_pages.clear()
             cache.prefix_div_y.clear()
-            for div in divisions.entries {
-                cache.prefix_div_pages.push(div.page)
-                cache.prefix_div_y.push(div.y)
+            wn = std.num.min(max_div, divisions.entries.len())
+            for wi in 0..wn {
+                cache.prefix_div_pages.push(divisions.entries[wi].page)
+                cache.prefix_div_y.push(divisions.entries[wi].y)
             }
             cache.prefix_cap_pages.clear()
             cache.prefix_cap_y.clear()
-            for cap in divisions.captions {
-                cache.prefix_cap_pages.push(cap.page)
-                cache.prefix_cap_y.push(cap.y)
+            wn = std.num.min(max_cap, divisions.captions.len())
+            for wi in 0..wn {
+                cache.prefix_cap_pages.push(divisions.captions[wi].page)
+                cache.prefix_cap_y.push(divisions.captions[wi].y)
             }
         } else {
             prefix_cache_clear(mut cache)
@@ -11602,4 +11660,34 @@ test "layout guards UTF-8 width suffix and extreme numeric lengths" {
     assert !ok_int
     assert layout_parse_minipage_width("9999999999999999\\textwidth", 400) == 400
     assert layout_parse_float_x100("99999999999999999999") == 100000000
+}
+
+test "hyphen_bank_signature distinguishes same-tag dictionaries and lengths" {
+    let d1 = HyphenDictionary {
+        tag: "en",
+        nodes: [HyphenNode { letter: 0 }],
+        weights: [1],
+    }
+    let d2 = HyphenDictionary {
+        tag: "en",
+        nodes: [HyphenNode { letter: 0 }, HyphenNode { letter: 1 }],
+        weights: [1],
+    }
+    let d3 = HyphenDictionary {
+        tag: "en",
+        nodes: [HyphenNode { letter: 0 }],
+        weights: [1, 2],
+    }
+    let b1 = HyphenBank { dictionaries: [d1] }
+    let b2 = HyphenBank { dictionaries: [d2] }
+    let b3 = HyphenBank { dictionaries: [d3] }
+    let s1 = hyphen_bank_signature(b1)
+    let s2 = hyphen_bank_signature(b2)
+    let s3 = hyphen_bank_signature(b3)
+    assert s1 != s2
+    assert s1 != s3
+    assert s2 != s3
+    let e1 = HyphenBank { exceptions: [HyphenException { dictionary: 0, word: "a:b", points: [1] }] }
+    let e2 = HyphenBank { exceptions: [HyphenException { dictionary: 0, word: "a", points: [1] }] }
+    assert hyphen_bank_signature(e1) != hyphen_bank_signature(e2)
 }

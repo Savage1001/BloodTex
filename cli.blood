@@ -2384,8 +2384,6 @@ priv struct CliInputSearch {
     layout_cache: PreviewLayoutCache = PreviewLayoutCache {},
     aux_cached: bool = false,
     aux_path: str = "",
-    aux_status: u64 = 0,
-    aux_raw: str = "",
     aux_labels: Vec<CliLabelValue> = [],
     line_patch: PreviewLinePatch = PreviewLinePatch {},
     has_only: bool,
@@ -3238,8 +3236,11 @@ priv fn process_packages_with_aux_cached(
         }
     }
     let input_envs = if input_changed {
-        let res = cli_env_match_cached(mut env_cache, eff_tex)
-        if res.is_empty() && !exp_envs.is_empty() { exp_envs } else { res }
+        try {
+            cli_env_match_cached_checked(mut env_cache, eff_tex)?
+        } catch {
+            EnvError { .. } => exp_envs,
+        }
     } else {
         exp_envs
     }
@@ -3249,8 +3250,11 @@ priv fn process_packages_with_aux_cached(
         modified = true
     }
     let chrome_envs = if exp_changed {
-        let res = cli_env_match_cached(mut env_cache, eff_tex)
-        if res.is_empty() && !input_envs.is_empty() { input_envs } else { res }
+        try {
+            cli_env_match_cached_checked(mut env_cache, eff_tex)?
+        } catch {
+            EnvError { .. } => input_envs,
+        }
     } else {
         input_envs
     }
@@ -4948,16 +4952,19 @@ priv fn compile_file_with_source_inner(opts: CliArgs, preview: Option<str>, mut 
     let aux_path = cli_replace_pdf_ext(output_path, ".aux")
     let (aux_st, aux_raw, prior_aux_labels) = if search.immutable && preview is .Some(_) {
         if search.aux_cached && search.aux_path == aux_path {
-            (search.aux_status, search.aux_raw.clone(), search.aux_labels.clone())
+            let ok_st: u64 = 0
+            (ok_st, "", search.aux_labels.clone())
         } else {
             let (st, raw) = cli_read_input_file(aux_path)
             let labels: Vec<CliLabelValue> = if st == 0 { cli_parse_aux_labels(raw) } else { [] }
-            if raw.len() <= 4 * 1024 * 1024 {
+            if st == 0 && raw.len() <= 4 * 1024 * 1024 {
                 search.aux_cached = true
                 search.aux_path = aux_path.clone()
-                search.aux_status = st
-                search.aux_raw = raw.clone()
                 search.aux_labels = labels.clone()
+            } else {
+                search.aux_cached = false
+                search.aux_path = ""
+                search.aux_labels.clear()
             }
             (st, raw, labels)
         }
@@ -6153,9 +6160,10 @@ test "preview line patch helpers guard plain text, diffs, envs and width" {
     // Trailing space is trimmed for PDF matching while preserving source line_end.
     assert lp_single_line_diff("\\begin{document}\n\nHello\n\n\\end{document}\n", "\\begin{document}\n\nHello \n\n\\end{document}\n") is .Some((18, 23, 24, 23, 23))
     assert lp_single_line_diff("\\begin{document}\n\nHello \n\n\\end{document}\n", "\\begin{document}\n\nHello w\n\n\\end{document}\n") is .Some((18, 24, 25, 23, 25))
-    // Lines immediately after \maketitle\n or \begin{document}\n are accepted.
+    // Lines immediately after standalone \maketitle\n or \begin{document}\n are accepted.
     assert lp_single_line_diff("\\begin{document}\nHello\n\n\\end{document}\n", "\\begin{document}\nHelloa\n\n\\end{document}\n") is .Some((17, 22, 23, 22, 23))
-    assert lp_single_line_diff("\\title{T}\\maketitle\nHello\n\n\\end{document}\n", "\\title{T}\\maketitle\nHelloa\n\n\\end{document}\n") is .Some((20, 25, 26, 25, 26))
+    assert lp_single_line_diff("\\title{T}\n\\maketitle\nHello\n\n\\end{document}\n", "\\title{T}\n\\maketitle\nHelloa\n\n\\end{document}\n") is .Some((21, 26, 27, 26, 27))
+    assert lp_single_line_diff("\\title{T}\\maketitle\nHello\n\n\\end{document}\n", "\\title{T}\\maketitle\nHelloa\n\n\\end{document}\n") is .None
     assert lp_single_line_diff("\\\\maketitle\nHello\n\n\\end{document}\n", "\\\\maketitle\nHelloa\n\n\\end{document}\n") is .None
     assert lp_line_width_x100("WWWW", 10) > lp_line_width_x100("iiii", 10)
     // Round-trip a synthetic PDF fragment through lp_patch_pdf_bytes and lp_scan_xref_for_shift
@@ -6193,6 +6201,31 @@ test "reverse byte search, env cache, and cm font cache lookup behave safely" {
     assert lp_rfind_bytes(hay.view_of(), tag.view_of(), 0) is .None
     assert lp_rfind_bytes(hay.view_of(), std.bytes.of_str("").view_of(), 10) is .None
     assert lp_rfind_bytes(hay.view_of(), std.bytes.of_str("missing").view_of(), hay.len()) is .None
+    let overlap = std.bytes.of_str("abcde")
+    let cde = std.bytes.of_str("cde")
+    assert lp_rfind_bytes(overlap.view_of(), cde.view_of(), 4) is .None
+    assert lp_rfind_bytes(overlap.view_of(), cde.view_of(), 5) is .Some(2)
+    assert lp_rfind_bytes(overlap.view_of(), cde.view_of(), 2) is .None
+
+    // Verify UTF-8 multi-byte characters near ls-12/ls-18 and comment/text prefixes before \maketitle or \begin{document}.
+    let utf8_mk = "ééééé\\maketitle\nHello\n\n"
+    assert !lp_is_standalone_start(utf8_mk, utf8_mk.len() - 7)
+    let utf8_bd = "é\\begin{document}\nHello\n\n"
+    assert !lp_is_standalone_start(utf8_bd, utf8_bd.len() - 7)
+    let utf8_pre_mk = "é\\maketitle\nHello\n\n"
+    assert !lp_is_standalone_start(utf8_pre_mk, utf8_pre_mk.len() - 7)
+    let cmt_mk = "% \\maketitle\nHello\n\n"
+    assert !lp_is_standalone_start(cmt_mk, 14)
+    let cmt_bd = "  % \\begin{document}\nHello\n\n"
+    assert !lp_is_standalone_start(cmt_bd, 21)
+    let esc_mk = "\\\\maketitle\nHello\n\n"
+    assert !lp_is_standalone_start(esc_mk, 12)
+    let esc_bd = "\\\\begin{document}\nHello\n\n"
+    assert !lp_is_standalone_start(esc_bd, 18)
+    let ok_mk = "  \\maketitle\nHello\n\n"
+    assert lp_is_standalone_start(ok_mk, 13)
+    let ok_bd = "\t\\begin{document}\nHello\n\n"
+    assert lp_is_standalone_start(ok_bd, 18)
 
     let cache = CliEnvCache {}
     let good = "\\begin{document}\nHello\n\\end{document}\n"
@@ -6203,6 +6236,15 @@ test "reverse byte search, env cache, and cm font cache lookup behave safely" {
     let bad = "\\begin{document}\n\\begin{quote}\n\\end{document}\n"
     assert cli_env_match_cached(mut cache, bad).is_empty()
     assert cache.has && cache.text == good
+
+    // Legitimately empty match must not be conflated with EnvError fallback.
+    let empty_tex = "No environments here."
+    let empty_res = try { cli_env_match_cached_checked(mut cache, empty_tex)? } catch { EnvError { .. } => first.clone() }
+    assert empty_res.is_empty()
+    assert cache.has && cache.text == empty_tex
+    let err_res = try { cli_env_match_cached_checked(mut cache, bad)? } catch { EnvError { .. } => first.clone() }
+    assert err_res.len() == first.len()
+    assert cache.has && cache.text == empty_tex
 
     let fonts: Vec<PdfType1Font> = [
         PdfType1Font {
@@ -6406,17 +6448,32 @@ priv fn lp_find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
     .None
 }
 
+priv fn lp_bytes_eq_str(bytes: [u8], start: u64, end: u64, lit: str) -> bool {
+    let n = lit.len()
+    if end < start || end - start != n { return false }
+    let i: u64 = 0
+    while i < n {
+        if bytes[start + i] != lit.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
 priv fn lp_is_standalone_start(src: str, ls: u64) -> bool {
-    if ls >= 2 && src.byte(ls - 1) == '\n' && src.byte(ls - 2) == '\n' {
+    let bytes = std.bytes.of_str(src)
+    let view = bytes.view_of()
+    if ls >= 2 && view[ls - 1] == '\n' && view[ls - 2] == '\n' {
         return true
     }
-    if ls >= 11 && src[ls - 11..ls] == "\\maketitle\n" {
-        return ls < 12 || src.byte(ls - 12) != '\\'
+    if ls == 0 || view[ls - 1] != '\n' {
+        return false
     }
-    if ls >= 17 && src[ls - 17..ls] == "\\begin{document}\n" {
-        return ls < 18 || src.byte(ls - 18) != '\\'
-    }
-    false
+    let pls = ls - 1
+    while pls > 0 && view[pls - 1] != '\n' { pls -= 1 }
+    let p = pls
+    while p < ls - 1 && (view[p] == ' ' || view[p] == '\t') { p += 1 }
+    lp_bytes_eq_str(view, p, ls - 1, "\\maketitle")
+        || lp_bytes_eq_str(view, p, ls - 1, "\\begin{document}")
 }
 
 // Locate the single changed standalone paragraph line between `prev` and `cur`.
@@ -6491,9 +6548,9 @@ priv fn lp_has_obj_substr(pdf: [u8], obj_header: str, needle_a: str, needle_b: s
 priv fn lp_rfind_bytes(hay: [u8], needle: [u8], before: u64) -> Option<u64> {
     let hn = hay.len()
     let nn = needle.len()
-    if nn == 0 || before == 0 || hn < nn { return .None }
+    if nn == 0 || before < nn || hn < nn { return .None }
     let max_start = hn - nn
-    let i = if before - 1 < max_start { before - 1 } else { max_start }
+    let i = if before - nn < max_start { before - nn } else { max_start }
     let first = needle[0]
     loop {
         if hay[i] == first {
