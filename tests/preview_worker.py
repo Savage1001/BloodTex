@@ -49,3 +49,43 @@ with tempfile.TemporaryDirectory() as tmp:
         if p.poll() is None:
             p.kill()
             p.wait()
+
+# Persistent CM font cache must preserve byte-identical PDFs when toggling Greek math
+# (per-document greek flag on cached fonts) and when BLOODTEX_CM_FONT_DIR is set.
+def _send_and_read(proc, source: bytes) -> bytes:
+    proc.stdin.write(f'{len(source):08d}'.encode('ascii') + source)
+    proc.stdin.flush()
+    size = int(proc.stdout.readline())
+    return proc.stdout.read(size)
+
+def _compile_sequence(work: Path, extra_env: dict, sources: list[bytes]) -> list[bytes]:
+    run_env = dict(os.environ, REFRACT_PDF_STDOUT='1', REFRACT_PREVIEW_WORKER='1', REFRACT_IMMUTABLE_INPUTS='1')
+    run_env.update(extra_env)
+    proc = subprocess.Popen([exe, 'main.tex', '-synctex=0', '-o', 'main.pdf'],
+                            cwd=work, env=run_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        out = [_send_and_read(proc, src) for src in sources]
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0
+        return out
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+with tempfile.TemporaryDirectory() as tmp:
+    work = Path(tmp)
+    with_greek = b'\\documentclass{article}\n\\begin{document}\nGreek $\\Gamma + \\Delta = 1$.\n\\end{document}\n'
+    without_greek = b'\\documentclass{article}\n\\begin{document}\nPlain $x + y = 1$.\n\\end{document}\n'
+    fresh_greek = _compile_sequence(work, {}, [with_greek])[0]
+    fresh_plain = _compile_sequence(work, {}, [without_greek])[0]
+    cached_seq = _compile_sequence(work, {}, [with_greek, without_greek, with_greek])
+    assert cached_seq[0] == fresh_greek
+    assert cached_seq[1] == fresh_plain
+    assert cached_seq[2] == fresh_greek
+    empty_override = work / 'empty-cm'
+    empty_override.mkdir()
+    override_seq = _compile_sequence(work, {'BLOODTEX_CM_FONT_DIR': str(empty_override)}, [with_greek, without_greek])
+    assert override_seq[0] == fresh_greek
+    assert override_seq[1] == fresh_plain
+print("Greek math toggle and BLOODTEX_CM_FONT_DIR override produce byte-identical PDFs.")

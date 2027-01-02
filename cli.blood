@@ -576,11 +576,15 @@ priv struct CliReferenceSource {
     linked: bool,
 }
 
-priv fn cli_reference_source(tex: str) -> CliReferenceSource {
-    let envs = try { env_match(tex)? } catch { EnvError { .. } => [], }
+priv fn cli_reference_source_with_envs(tex: str, envs: Vec<EnvMatch>) -> CliReferenceSource {
     let divisions = scan_divisions(tex, envs)
     let citations = scan_citations(tex, envs)
-    CliReferenceSource { envs, divisions, citations, linked: uses_package(tex, "hyperref") }
+    CliReferenceSource { envs: envs.clone(), divisions, citations, linked: uses_package(tex, "hyperref") }
+}
+
+priv fn cli_reference_source(tex: str) -> CliReferenceSource {
+    let envs = try { env_match(tex)? } catch { EnvError { .. } => [], }
+    cli_reference_source_with_envs(tex, envs)
 }
 
 priv struct CliPkgState {
@@ -872,9 +876,9 @@ pub fn cli_read_verb(tex: str, start: u64) -> (bool, str, u64) {
     (false, "", start)
 }
 
-priv fn cli_protect_inline_verbs(tex: str) -> str {
+priv fn cli_protect_inline_verbs_cached(tex: str, mut env_cache: CliEnvCache) -> str {
     if !tex.contains("\\verb") { return tex.clone() }
-    let envs = try { env_match(tex)? } catch { EnvError { .. } => [], }
+    let envs = cli_env_match_cached(mut env_cache, tex)
     let raw_index: u64 = 0
     let out = std.bytes.Bytes.with_capacity(tex.len())
     let begin: u64 = 0
@@ -904,6 +908,11 @@ priv fn cli_protect_inline_verbs(tex: str) -> str {
     if begin == 0 { return tex.clone() }
     out.push_str(tex[begin..tex.len()])
     out.into_str_lossy()
+}
+
+priv fn cli_protect_inline_verbs(tex: str) -> str {
+    let cache = CliEnvCache {}
+    cli_protect_inline_verbs_cached(tex, mut cache)
 }
 
 priv fn cli_change_case(text: str, upper: bool) -> str {
@@ -1231,10 +1240,15 @@ priv fn cli_expand_bibliography(base_dir: str, tex: str) -> str needs { std.sys.
 }
 
 priv fn cli_expand_bibliography_record(base_dir: str, tex: str, mut files: Vec<str>) -> str needs { std.sys.Fs } {
+    let cache = CliEnvCache {}
+    cli_expand_bibliography_record_cached(base_dir, tex, mut files, mut cache)
+}
+
+priv fn cli_expand_bibliography_record_cached(base_dir: str, tex: str, mut files: Vec<str>, mut env_cache: CliEnvCache) -> str needs { std.sys.Fs } {
     if !tex.contains("\\bibliography") && !tex.contains("\\bibliographystyle") {
         return tex.clone()
     }
-    let envs = try { env_match(tex)? } catch { EnvError { .. } => [], }
+    let envs = cli_env_match_cached(mut env_cache, tex)
     let raw_index: u64 = 0
     let out = std.bytes.Bytes.new()
     let n = tex.len()
@@ -1764,12 +1778,13 @@ priv fn cli_reference_warnings(tex: str) -> str {
 }
 
 priv fn cli_reference_warnings_with_aux(tex: str, aux_labels: Vec<CliLabelValue>) -> str {
+    let cache = CliEnvCache {}
+    cli_reference_warnings_with_aux_cached(tex, aux_labels, mut cache)
+}
+
+priv fn cli_reference_warnings_with_aux_cached(tex: str, aux_labels: Vec<CliLabelValue>, mut env_cache: CliEnvCache) -> str {
     if !tex.contains("ref") && !tex.contains("\\label") && !tex.contains("cite") { return "" }
-    let envs = try {
-        env_match(tex)?
-    } catch {
-        EnvError { .. } => [],
-    }
+    let envs = cli_env_match_cached(mut env_cache, tex)
     let citations = scan_citations(tex, envs)
     let labels = cli_collect_label_keys(tex, envs)
     for av in aux_labels {
@@ -2295,10 +2310,44 @@ priv struct PreviewGraphic {
     image: PdfImage,
 }
 
+priv struct CliEnvCache {
+    has: bool = false,
+    text: str = "",
+    envs: Vec<EnvMatch> = [],
+}
+
+priv fn cli_env_match_cached(mut cache: CliEnvCache, tex: str) -> Vec<EnvMatch> {
+    if cache.has && cache.text == tex {
+        return cache.envs.clone()
+    }
+    try {
+        let envs = env_match(tex)?
+        cache.has = true
+        cache.text = tex.clone()
+        cache.envs = envs.clone()
+        envs
+    } catch {
+        EnvError { .. } => [],
+    }
+}
+
+priv fn cli_env_match_cached_checked(mut cache: CliEnvCache, tex: str) -> Vec<EnvMatch> fails { EnvError } {
+    if cache.has && cache.text == tex {
+        return cache.envs.clone()
+    }
+    let envs = env_match(tex)?
+    cache.has = true
+    cache.text = tex.clone()
+    cache.envs = envs.clone()
+    envs
+}
+
 priv struct PreviewLinePatch {
     valid: bool = false,
     prev_pdf_stale: bool = false,
     frame_ok: bool = false,
+    cmr10_obj3_checked: bool = false,
+    cmr10_obj3_ok: bool = false,
     odd_left: u64 = 0,
     text_width: u64 = 0,
     indent: u64 = 0,
@@ -2324,10 +2373,18 @@ priv struct PreviewLinePatch {
 
 priv struct CliInputSearch {
     immutable: bool = false,
+    cache_fonts: bool = false,
+    profile: bool = false,
     next_input: u64 = 0,
     cached_bytes: u64 = 0,
     cache: Vec<PreviewInput> = [],
     graphics_cache: Vec<PreviewGraphic> = [],
+    cm_font_cache: Vec<PdfType1Font> = [],
+    aux_cached: bool = false,
+    aux_path: str = "",
+    aux_status: u64 = 0,
+    aux_raw: str = "",
+    aux_labels: Vec<CliLabelValue> = [],
     line_patch: PreviewLinePatch = PreviewLinePatch {},
     has_only: bool,
     only_list: Vec<str>,
@@ -2978,6 +3035,18 @@ priv fn process_packages_with_aux(
     envs: Vec<EnvMatch>,
     aux_labels: Vec<CliLabelValue>, mut refs: SyncExpansion,
 ) -> CliPkgState needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
+    let cache = CliEnvCache {}
+    process_packages_with_aux_cached(input_path, base_dir, tex, envs, aux_labels, mut refs, mut cache)?
+}
+
+priv fn process_packages_with_aux_cached(
+    input_path: str,
+    base_dir: str,
+    tex: str,
+    envs: Vec<EnvMatch>,
+    aux_labels: Vec<CliLabelValue>, mut refs: SyncExpansion,
+    mut env_cache: CliEnvCache,
+) -> CliPkgState needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let reg = pkg_registry_with_dir(base_dir)
     if cli_absolute_path(base_dir) {
         reg.search_dirs = [base_dir.clone()]
@@ -2992,12 +3061,13 @@ priv fn process_packages_with_aux(
         if inputs != tex && cli_has_macro_definitions(inputs) {
             cli_process_main_definitions(input_path, mut reg, inputs)?
         }
-        let input_envs = if inputs == tex { envs } else { try { env_match(inputs)? } catch { EnvError { .. } => [], } }
+        let input_envs = if inputs == tex { envs } else { cli_env_match_cached(mut env_cache, inputs) }
         let (invoked, _) = cli_expand_pkg_invocations(input_path, reg, inputs, input_envs)?
         let expanded = cli_expand_checked(input_path, invoked)?
         let input_modified = expanded != tex
         let anchors: Vec<CliLabelValue> = []
-        let reference_source = cli_reference_source(expanded)
+        let ref_envs = if expanded == inputs { input_envs } else { cli_env_match_cached(mut env_cache, expanded) }
+        let reference_source = cli_reference_source_with_envs(expanded, ref_envs)
         let referenced = cli_expand_references_record(expanded, reference_source, aux_labels, [], mut anchors, mut refs)
         let reference_modified = referenced != expanded
         return CliPkgState {
@@ -3152,11 +3222,7 @@ priv fn process_packages_with_aux(
         }
     }
     let exp_envs = if modified {
-        try {
-            env_match(eff_tex)?
-        } catch {
-            EnvError { .. } => [],
-        }
+        cli_env_match_cached(mut env_cache, eff_tex)
     } else {
         envs
     }
@@ -3170,11 +3236,8 @@ priv fn process_packages_with_aux(
         }
     }
     let input_envs = if input_changed {
-        try {
-            env_match(eff_tex)?
-        } catch {
-            EnvError { .. } => exp_envs,
-        }
+        let res = cli_env_match_cached(mut env_cache, eff_tex)
+        if res.is_empty() && !exp_envs.is_empty() { exp_envs } else { res }
     } else {
         exp_envs
     }
@@ -3184,11 +3247,8 @@ priv fn process_packages_with_aux(
         modified = true
     }
     let chrome_envs = if exp_changed {
-        try {
-            env_match(eff_tex)?
-        } catch {
-            EnvError { .. } => input_envs,
-        }
+        let res = cli_env_match_cached(mut env_cache, eff_tex)
+        if res.is_empty() && !input_envs.is_empty() { input_envs } else { res }
     } else {
         input_envs
     }
@@ -3206,7 +3266,7 @@ priv fn process_packages_with_aux(
         eff_tex = chrome_tex
         modified = true
     }
-    let bib_expanded = cli_expand_bibliography(base_dir, eff_tex)
+    let bib_expanded = cli_expand_bibliography_record_cached(base_dir, eff_tex, mut [], mut env_cache)
     if bib_expanded != eff_tex {
         eff_tex = bib_expanded
         modified = true
@@ -3230,10 +3290,11 @@ priv fn process_packages_with_aux(
     let draft_images = pkg_get_flag(reg, "graphicx@draft")
         || (pkg_get_flag(reg, "draft") && !pkg_get_flag(reg, "graphicx@final"))
     if draft_images || eff_tex.contains("\\graphicspath") || eff_tex.contains("\\DeclareGraphicsExtensions") || eff_tex.contains("\\setkeys") {
-        let prepared = cli_bind_graphics(base_dir, eff_tex, draft_images, mut graphic_searches, mut refs)
+        let prepared = cli_bind_graphics(base_dir, eff_tex, draft_images, mut graphic_searches, mut refs, mut env_cache)
         if prepared != eff_tex { eff_tex = prepared; modified = true }
     }
-    let reference_source = cli_reference_source(eff_tex)
+    let ref_envs = cli_env_match_cached(mut env_cache, eff_tex)
+    let reference_source = cli_reference_source_with_envs(eff_tex, ref_envs)
     let referenced_tex = cli_expand_references_record(eff_tex, reference_source, aux_labels, [], mut anchors, mut refs)
     if referenced_tex != eff_tex { modified = true }
     CliPkgState {
@@ -3418,11 +3479,19 @@ priv fn cli_load_cm_font_from_dirs(dirs: Vec<str>, font_id: u64, name: str, file
     .None
 }
 
-priv fn cli_load_extra_cm_fonts(doc: DocumentLayout) -> Vec<PdfType1Font> needs { std.sys.Fs, std.sys.Env } {
+priv fn cli_cached_cm_font(cache: Vec<PdfType1Font>, id: u64) -> Option<PdfType1Font> {
+    let i: u64 = 0
+    while i < cache.len() {
+        if cache[i].font_id == id { return .Some(cache[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+priv fn cli_load_extra_cm_fonts(doc: DocumentLayout, mut search: CliInputSearch) -> Vec<PdfType1Font> needs { std.sys.Fs, std.sys.Env } {
     let out = Vec.new<PdfType1Font>()
-    let dirs = cli_cm_font_dirs()
-    let archive = portable_map()
     let override_dir = std.sys.Env.var_non_empty("BLOODTEX_CM_FONT_DIR")
+    let has_override = override_dir is .Some(_)
     let used = Vec.filled<bool>(CM_FACE_COUNT, false)
     let greek = Vec.filled<bool>(CM_TEXT_FACE_COUNT, false)
     for line in doc.lines {
@@ -3431,8 +3500,35 @@ priv fn cli_load_extra_cm_fonts(doc: DocumentLayout) -> Vec<PdfType1Font> needs 
             used[line.font_id] = line.native_code > 0 || !pdf_line_has_non_ascii(line.text)
         }
     }
+    let need_load = false
     for id in 0..used.len() {
         if !used[id] { continue }
+        if has_override || cli_cached_cm_font(search.cm_font_cache, id) is .None {
+            need_load = true
+            break
+        }
+    }
+    if !need_load {
+        for id in 0..used.len() {
+            if !used[id] { continue }
+            if cli_cached_cm_font(search.cm_font_cache, id) is .Some(font) {
+                font.greek = if id < greek.len() { greek[id] } else { false }
+                out.push(font)
+            }
+        }
+        return out
+    }
+    let dirs = cli_cm_font_dirs()
+    let archive = portable_map()
+    for id in 0..used.len() {
+        if !used[id] { continue }
+        if !has_override {
+            if cli_cached_cm_font(search.cm_font_cache, id) is .Some(cached) {
+                cached.greek = if id < greek.len() { greek[id] } else { false }
+                out.push(cached)
+                continue
+            }
+        }
         let (name, file, desc) = cm_face_info(id)
         if !file.is_empty() {
             let loaded: Option<PdfType1Font> = .None
@@ -3443,6 +3539,11 @@ priv fn cli_load_extra_cm_fonts(doc: DocumentLayout) -> Vec<PdfType1Font> needs 
             if loaded is .None { loaded = portable_font(archive, id, name, cli_filename(file), desc) }
             if loaded is .None { loaded = cli_load_cm_font_from_dirs(dirs, id, name, file, desc) }
             if loaded is .Some(font) {
+                if !has_override && search.cache_fonts && search.cm_font_cache.len() < CM_FACE_COUNT {
+                    let stored = font.clone()
+                    stored.greek = false
+                    search.cm_font_cache.push(stored)
+                }
                 if id < greek.len() { font.greek = greek[id] }
                 out.push(font)
             }
@@ -3452,17 +3553,46 @@ priv fn cli_load_extra_cm_fonts(doc: DocumentLayout) -> Vec<PdfType1Font> needs 
     out
 }
 
-priv fn cli_write_pdf_with_optional_font(doc: DocumentLayout) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } {
-    let type1_fonts = cli_load_extra_cm_fonts(doc)
+priv struct CliProfile {
+    enabled: bool = false,
+    env_ns: u64 = 0,
+    pkg_ns: u64 = 0,
+    parse_ns: u64 = 0,
+    math_ns: u64 = 0,
+    layout_ns: u64 = 0,
+    fonts_ns: u64 = 0,
+    pdf_ns: u64 = 0,
+    aux_ns: u64 = 0,
+    total_ns: u64 = 0,
+}
+
+priv fn prof_now(enabled: bool) -> u64 needs { std.sys.Clock } {
+    if enabled { std.sys.Clock.now() } else { 0 }
+}
+
+priv fn prof_delta(enabled: bool, start: u64) -> u64 needs { std.sys.Clock } {
+    if enabled {
+        let now = std.sys.Clock.now()
+        if now >= start { now - start } else { 0 }
+    } else { 0 }
+}
+
+priv fn cli_write_pdf_with_optional_font(doc: DocumentLayout, mut search: CliInputSearch, mut prof: CliProfile) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let t0 = prof_now(prof.enabled)
+    let type1_fonts = cli_load_extra_cm_fonts(doc, mut search)
     let codes = pdf_collect_font_codes(doc, type1_fonts)
     let font = if codes.is_empty() { PdfUnicodeFont { data: [], map: [] } } else { cli_load_unicode_font(codes) }
-    if type1_fonts.len() > 0 {
+    prof.fonts_ns += prof_delta(prof.enabled, t0)
+    let t1 = prof_now(prof.enabled)
+    let out = if type1_fonts.len() > 0 {
         bloodtex.write_pdf_with_type1_fonts(doc, font, type1_fonts)
     } else if font.data.len() > 0 {
         bloodtex.write_pdf_with_font(doc, font)
     } else {
         bloodtex.write_pdf(doc)
     }
+    prof.pdf_ns += prof_delta(prof.enabled, t1)
+    out
 }
 
 // A direct brace in a character constant is not a grouping token.
@@ -3776,13 +3906,40 @@ priv fn compile_source_with_dir_and_aux(
     mut inputs: Vec<str>,
     sync_mode: i64, trace: SourceTrace, combined: str, move catalog: FontCatalog,
     mut preview_search: CliInputSearch,
+    mut prof: CliProfile,
 ) -> CompileResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
-    let clean_tex = uni_normalize_line_endings(uni_strip_bom(tex))
+    let env_cache = CliEnvCache {}
+    compile_source_with_dir_and_aux_inner(
+        input_path, tex, base_dir, prior_aux_labels, draft, mut inputs,
+        sync_mode, trace, combined, move catalog, mut preview_search,
+        false, mut env_cache, mut prof,
+    )?
+}
+
+priv fn compile_source_with_dir_and_aux_inner(
+    input_path: str,
+    tex: str,
+    base_dir: str,
+    prior_aux_labels: Vec<CliLabelValue>,
+    draft: bool,
+    mut inputs: Vec<str>,
+    sync_mode: i64, trace: SourceTrace, combined: str, move catalog: FontCatalog,
+    mut preview_search: CliInputSearch,
+    already_normalized: bool,
+    mut env_cache: CliEnvCache,
+    mut prof: CliProfile,
+) -> CompileResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
+    let clean_tex = if already_normalized {
+        if uni_strip_bom_offset(std.bytes.of_str(tex).view_of()) > 0 { uni_strip_bom(tex) } else { tex.clone() }
+    } else {
+        uni_normalize_line_endings(uni_strip_bom(tex))
+    }
     let validation_tex = cli_mask_direct_catcode_braces(clean_tex)
 
     // Validate environment nesting and verbatim boundaries on clean source first.
+    let t_env = prof_now(prof.enabled)
     let envs = try {
-        env_match(validation_tex)?
+        cli_env_match_cached_checked(mut env_cache, validation_tex)?
     } catch {
         EnvError { kind, line, column, expected_start, expected_len, found_start, found_len } => {
             let err = EnvError { kind, line, column, expected_start, expected_len, found_start, found_len }
@@ -3790,19 +3947,23 @@ priv fn compile_source_with_dir_and_aux(
             fail cli_diagnostic_error(CLI_ERR_ENV, clean_tex, diag)
         },
     }
+    prof.env_ns += prof_delta(prof.enabled, t_env)
 
     // Load packages, evaluate \ifFLAG conditionals, and expand package macros/environments.
+    let t_pkg = prof_now(prof.enabled)
     let refs = SyncExpansion { enabled: sync_mode != 0, input: if sync_mode != 0 { combined.clone() } else { "" } }
-    let pkg_state = process_packages_with_aux(input_path, base_dir, clean_tex, envs, prior_aux_labels, mut refs)?
+    let pkg_state = process_packages_with_aux_cached(input_path, base_dir, clean_tex, envs, prior_aux_labels, mut refs, mut env_cache)?
+    prof.pkg_ns += prof_delta(prof.enabled, t_pkg)
     for pkg in pkg_state.reg.packages {
         if pkg.origin != PKG_ORIGIN_BUILTIN && !pkg.source_path.is_empty() {
             cli_record(mut inputs, pkg.source_path)
         }
     }
     let final_tex = pkg_state.tex
+    let t_env2 = prof_now(prof.enabled)
     let final_envs = if pkg_state.modified {
         try {
-            env_match(final_tex)?
+            cli_env_match_cached_checked(mut env_cache, final_tex)?
         } catch {
             EnvError { kind, line, column, expected_start, expected_len, found_start, found_len } => {
                 let err = EnvError { kind, line, column, expected_start, expected_len, found_start, found_len }
@@ -3813,8 +3974,10 @@ priv fn compile_source_with_dir_and_aux(
     } else {
         envs
     }
+    prof.env_ns += prof_delta(prof.enabled, t_env2)
     let parse_target = mask_verbatim_bodies(final_tex, final_envs)
 
+    let t_parse = prof_now(prof.enabled)
     let parsed = try {
         bloodtex.parse_with_count(parse_target)?
     } catch {
@@ -3826,6 +3989,7 @@ priv fn compile_source_with_dir_and_aux(
             fail cli_diagnostic_error(CLI_ERR_PARSE, final_tex, diag)
         },
     }
+    prof.parse_ns += prof_delta(prof.enabled, t_parse)
     let token_count = parsed.token_count
     let blocks = parsed.blocks
     let requests: Vec<FontRequest> = if pkg_is_loaded(pkg_state.reg, "fontspec") {
@@ -3854,6 +4018,7 @@ priv fn compile_source_with_dir_and_aux(
     }
 
     // Math needs individual text tokens only inside formulas.
+    let t_math = prof_now(prof.enabled)
     let formulas = try {
         math_parse(final_tex)?
     } catch {
@@ -3868,6 +4033,7 @@ priv fn compile_source_with_dir_and_aux(
             fail cli_diagnostic_error(CLI_ERR_MATH, final_tex, diag)
         },
     }
+    prof.math_ns += prof_delta(prof.enabled, t_math)
     let block_count = blocks.len()
     let has_img = final_tex.contains("\\includegraphics")
     let pdf_title = pdf_plain_text(cli_metadata_value(clean_tex, "title"))
@@ -3891,7 +4057,9 @@ priv fn compile_source_with_dir_and_aux(
     }
     pkg_state.chrome.times = times_text
     let anchors = pkg_state.anchors
+    let t_layout = prof_now(prof.enabled)
     let (doc, changed) = cli_layout_anchors(final_tex, blocks, final_envs, formulas, pkg_state.chrome, mut anchors, sync_mode != 0)
+    prof.layout_ns += prof_delta(prof.enabled, t_layout)
     // Reflow only documents that print or link to changed page numbers.
     // The source is already expanded. Package loading and file I/O occur once.
     let sensitive = pkg_state.before_references.contains("\\pageref")
@@ -3903,7 +4071,7 @@ priv fn compile_source_with_dir_and_aux(
         let revised = cli_expand_references_record(pkg_state.before_references, pkg_state.reference_source, prior_aux_labels, anchors, mut next, mut refs)
         if revised == final_tex { break }
         let revised_envs = try {
-            env_match(revised)?
+            cli_env_match_cached_checked(mut env_cache, revised)?
         } catch {
             EnvError { .. } => fail CliError { kind: CLI_ERR_ENV, message: "$input_path: error: invalid environment after reference expansion" },
         }
@@ -3981,7 +4149,7 @@ priv fn compile_source_with_dir_and_aux(
         }
     }
     if !draft && (times_text || !fonts.paths.is_empty()) { cli_finish_font_fallback(mut doc) }
-    let pdf: Vec<u8> = if draft { [] } else { cli_write_pdf_with_optional_font(doc) }
+    let pdf: Vec<u8> = if draft { [] } else { cli_write_pdf_with_optional_font(doc, mut preview_search, mut prof) }
     if !draft && pdf.len() == 0 {
         fail CliError {
             kind: CLI_ERR_IO,
@@ -4019,7 +4187,8 @@ priv fn compile_source_with_dir_and_aux(
 priv fn compile_source_with_dir(input_path: str, tex: str, base_dir: str) -> CompileResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let inputs: Vec<str> = []
     let unused_search = CliInputSearch { has_only: false, only_list: [], stack: [] }
-    compile_source_with_dir_and_aux(input_path, cli_protect_inline_verbs(tex), base_dir, [], false, mut inputs, 0, SourceTrace {}, "", FontCatalog {}, mut unused_search)?
+    let prof = CliProfile {}
+    compile_source_with_dir_and_aux(input_path, cli_protect_inline_verbs(tex), base_dir, [], false, mut inputs, 0, SourceTrace {}, "", FontCatalog {}, mut unused_search, mut prof)?
 }
 
 /// Run the pure scan -> parse -> render compilation pipeline with source-aware parse diagnostics.
@@ -4256,8 +4425,9 @@ priv struct CliGraphicScope {
 
 priv fn cli_bind_graphics(
     base_dir: str, tex: str, draft: bool, mut searches: Vec<CliGraphicSearch>, mut refs: SyncExpansion,
+    mut env_cache: CliEnvCache,
 ) -> str {
-    let raw = try { env_match(tex)? } catch { EnvError { .. } => [], }
+    let raw = cli_env_match_cached(mut env_cache, tex)
     let tokens = scan(mask_verbatim_bodies(tex, raw))
     let stack: Vec<CliGraphicScope> = []
     let scope = CliGraphicScope {}
@@ -4659,7 +4829,7 @@ priv fn cli_fls(inputs: Vec<str>, args: CliAuxWriteArgs, read_aux: bool, sync_pa
     buf.into_str_lossy()
 }
 
-priv fn cli_jobname(tex: str, output_path: str) -> str {
+priv fn cli_jobname(tex: str, output_path: str, mut env_cache: CliEnvCache) -> str {
     if !tex.contains("\\jobname") { return tex.clone() }
     let job = cli_job_stem(output_path)
     let escaped = std.bytes.Bytes.new()
@@ -4669,7 +4839,7 @@ priv fn cli_jobname(tex: str, output_path: str) -> str {
         escaped.push_byte(b)
     }
     let safe = escaped.into_str_lossy()
-    let envs = try { env_match(tex)? } catch { EnvError { .. } => [], }
+    let envs = cli_env_match_cached(mut env_cache, tex)
     let out = std.bytes.Bytes.new()
     let last: u64 = 0
     for token in scan(tex) {
@@ -4690,6 +4860,13 @@ priv fn compile_file(opts: CliArgs) -> CompileSummary needs { std.sys.Stdio, std
 }
 
 priv fn compile_file_with_source(opts: CliArgs, preview: Option<str>, mut search: CliInputSearch) -> CompileSummary needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
+    compile_file_with_source_inner(opts, preview, mut search, false)?
+}
+
+priv fn compile_file_with_source_inner(opts: CliArgs, preview: Option<str>, mut search: CliInputSearch, already_normalized: bool) -> CompileSummary needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
+    let prof_on = if preview is .Some(_) { search.profile } else { std.sys.Env.var_non_empty("BLOODTEX_PROFILE") is .Some("1") }
+    let prof = CliProfile { enabled: prof_on }
+    let t_total = prof_now(prof.enabled)
     let input_path = opts.input_path.clone()
     let output_path = opts.output_path
     if !has_tex_extension(input_path) {
@@ -4697,29 +4874,52 @@ priv fn compile_file_with_source(opts: CliArgs, preview: Option<str>, mut search
         if !found { input_path.push(".tex") }
     }
     let input = if preview is .Some(text) { text } else { read_input_text(input_path)? }
-    let tex = uni_normalize_line_endings(input)
+    let tex = if already_normalized { input } else { uni_normalize_line_endings(input) }
     let base_dir = parent_dir_of(input_path)
     let inputs: Vec<str> = [input_path.clone()]
     let trace = SourceTrace {}
     let catalog = FontCatalog {}
+    let env_cache = CliEnvCache {}
     let inc_tex = if cli_has_inputs(tex) {
-        let raw_envs = try { env_match(tex)? } catch { EnvError { .. } => [], }
+        let raw_envs = cli_env_match_cached(mut env_cache, tex)
         cli_expand_with_search(input_path, base_dir, tex, raw_envs, mut inputs, mut trace, mut catalog, mut search)?
     } else { tex.clone() }
-    let protected = cli_protect_inline_verbs(inc_tex)
-    let expanded = if protected.contains("\\jobname") { cli_jobname(protected, output_path) } else { protected }
-    let bib_tex = cli_expand_bibliography_record(base_dir, expanded, mut inputs)
+    let protected = cli_protect_inline_verbs_cached(inc_tex, mut env_cache)
+    let expanded = if protected.contains("\\jobname") { cli_jobname(protected, output_path, mut env_cache) } else { protected }
+    let bib_tex = cli_expand_bibliography_record_cached(base_dir, expanded, mut inputs, mut env_cache)
+    let t_aux = prof_now(prof.enabled)
     let aux_path = cli_replace_pdf_ext(output_path, ".aux")
-    let (aux_st, aux_raw) = cli_read_input_file(aux_path)
-    let prior_aux_labels: Vec<CliLabelValue> = if aux_st == 0 { cli_parse_aux_labels(aux_raw) } else { [] }
-    let warnings = cli_reference_warnings_with_aux(bib_tex, prior_aux_labels)
+    let (aux_st, aux_raw, prior_aux_labels) = if search.immutable && preview is .Some(_) {
+        if search.aux_cached && search.aux_path == aux_path {
+            (search.aux_status, search.aux_raw.clone(), search.aux_labels.clone())
+        } else {
+            let (st, raw) = cli_read_input_file(aux_path)
+            let labels: Vec<CliLabelValue> = if st == 0 { cli_parse_aux_labels(raw) } else { [] }
+            if raw.len() <= 4 * 1024 * 1024 {
+                search.aux_cached = true
+                search.aux_path = aux_path.clone()
+                search.aux_status = st
+                search.aux_raw = raw.clone()
+                search.aux_labels = labels.clone()
+            }
+            (st, raw, labels)
+        }
+    } else {
+        let (st, raw) = cli_read_input_file(aux_path)
+        let labels: Vec<CliLabelValue> = if st == 0 { cli_parse_aux_labels(raw) } else { [] }
+        (st, raw, labels)
+    }
+    prof.aux_ns += prof_delta(prof.enabled, t_aux)
+    let t_env0 = prof_now(prof.enabled)
+    let warnings = cli_reference_warnings_with_aux_cached(bib_tex, prior_aux_labels, mut env_cache)
+    prof.env_ns += prof_delta(prof.enabled, t_env0)
     let sync_mode: i64 = if opts.synctex is .Some(mode) { mode } else if portable_synctex() { 1 } else { 0 }
     if sync_mode != 0 && trace.files.is_empty() {
         let _ = source_register(mut trace, input_path, tex)
     }
     let result = try {
-        compile_source_with_dir_and_aux(input_path, bib_tex, base_dir, prior_aux_labels, opts.draft,
-            mut inputs, sync_mode, trace, inc_tex, move catalog, mut search)?
+        compile_source_with_dir_and_aux_inner(input_path, bib_tex, base_dir, prior_aux_labels, opts.draft,
+            mut inputs, sync_mode, trace, inc_tex, move catalog, mut search, true, mut env_cache, mut prof)?
     } catch {
         CliError { kind, message, source } => fail cli_remap_error(trace, input_path, inc_tex, kind, message, source),
     }
@@ -4766,16 +4966,20 @@ priv fn compile_file_with_source(opts: CliArgs, preview: Option<str>, mut search
     }
     if stream_pdf {
         if preview is .Some(raw_src) && search.immutable {
-            search.line_patch = PreviewLinePatch {
-                valid: false,
-                frame_ok: result.lp_ok,
-                odd_left: result.lp_odd_left,
-                text_width: result.lp_text_width,
-                indent: result.lp_indent,
-                base_size: result.lp_base_size,
-                prev_source: raw_src.clone(),
-                prev_pdf: result.pdf.clone(),
-                prev_pdf_len: pdf_bytes,
+            if result.lp_ok {
+                search.line_patch = PreviewLinePatch {
+                    valid: false,
+                    frame_ok: true,
+                    odd_left: result.lp_odd_left,
+                    text_width: result.lp_text_width,
+                    indent: result.lp_indent,
+                    base_size: result.lp_base_size,
+                    prev_source: raw_src.clone(),
+                    prev_pdf: result.pdf.clone(),
+                    prev_pdf_len: pdf_bytes,
+                }
+            } else {
+                search.line_patch = PreviewLinePatch {}
             }
         }
         try {
@@ -4784,6 +4988,11 @@ priv fn compile_file_with_source(opts: CliArgs, preview: Option<str>, mut search
         } catch {
             std.sys.IoError { .. } => fail CliError { kind: CLI_ERR_IO, message: "error: could not stream PDF" },
         }
+    }
+    if prof.enabled {
+        prof.total_ns = prof_delta(prof.enabled, t_total)
+        let msg = "profile: total=${prof.total_ns / 1000}us aux=${prof.aux_ns / 1000}us env=${prof.env_ns / 1000}us pkg=${prof.pkg_ns / 1000}us parse=${prof.parse_ns / 1000}us math=${prof.math_ns / 1000}us layout=${prof.layout_ns / 1000}us fonts=${prof.fonts_ns / 1000}us pdf=${prof.pdf_ns / 1000}us\n"
+        try { std.sys.Stdio.write_err_bytes(msg)? } catch { std.sys.IoError { .. } => {}, }
     }
     CompileSummary { input_path, output_path: output_path.clone(), token_count, block_count, pdf_bytes, warnings }
 }
@@ -5916,6 +6125,41 @@ test "preview line patch helpers guard plain text, diffs, envs and width" {
     assert lp_locate_in_pdf(std.bytes.of_str(bad_size_pdf).view_of(), "Hello") is .None
 }
 
+test "reverse byte search, env cache, and cm font cache lookup behave safely" {
+    let hay = std.bytes.of_str("<< /Length 1 >> abc << /Length 2 >> xyz")
+    let tag = std.bytes.of_str("<< /Length ")
+    assert lp_rfind_bytes(hay.view_of(), tag.view_of(), hay.len()) is .Some(20)
+    assert lp_rfind_bytes(hay.view_of(), tag.view_of(), 20) is .Some(0)
+    assert lp_rfind_bytes(hay.view_of(), tag.view_of(), 0) is .None
+    assert lp_rfind_bytes(hay.view_of(), std.bytes.of_str("").view_of(), 10) is .None
+    assert lp_rfind_bytes(hay.view_of(), std.bytes.of_str("missing").view_of(), hay.len()) is .None
+
+    let cache = CliEnvCache {}
+    let good = "\\begin{document}\nHello\n\\end{document}\n"
+    let first = try { cli_env_match_cached_checked(mut cache, good)? } catch { EnvError { .. } => [] }
+    assert cache.has && cache.text == good
+    let second = cli_env_match_cached(mut cache, good)
+    assert second.len() == first.len()
+    let bad = "\\begin{document}\n\\begin{quote}\n\\end{document}\n"
+    assert cli_env_match_cached(mut cache, bad).is_empty()
+    assert cache.has && cache.text == good
+
+    let fonts: Vec<PdfType1Font> = [
+        PdfType1Font {
+            greek: false,
+            font_id: 0,
+            name: "/CMR10",
+            data: [1, 2, 3],
+            length1: 1,
+            length2: 1,
+            length3: 1,
+            descriptor: "",
+        },
+    ]
+    assert cli_cached_cm_font(fonts, 0) is .Some(f) && f.name == "/CMR10" && !f.greek
+    assert cli_cached_cm_font(fonts, 1) is .None
+}
+
 priv fn read_preview_frame() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let bytes = std.bytes.Bytes.new()
     while bytes.len() < 8 {
@@ -6184,9 +6428,42 @@ priv fn lp_has_obj_substr(pdf: [u8], obj_header: str, needle_a: str, needle_b: s
     true
 }
 
+priv fn lp_rfind_bytes(hay: [u8], needle: [u8], before: u64) -> Option<u64> {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0 || before == 0 || hn < nn { return .None }
+    let max_start = hn - nn
+    let i = if before - 1 < max_start { before - 1 } else { max_start }
+    let first = needle[0]
+    loop {
+        if hay[i] == first {
+            let ok = true
+            let j: u64 = 1
+            while j < nn {
+                if hay[i + j] != needle[j] {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok { return .Some(i) }
+        }
+        if i == 0 { return .None }
+        i -= 1
+    }
+}
+
+priv fn lp_has_cmr10_obj3(pdf: [u8]) -> bool {
+    lp_has_obj_substr(pdf, "\n3 0 obj\n", "/BaseFont /CMR10 /Encoding", "/FirstChar 32 /LastChar 126 /Widths")
+}
+
 priv fn lp_locate_in_pdf(pdf: [u8], line_text: str) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
+    lp_locate_in_pdf_checked(pdf, line_text, true)
+}
+
+priv fn lp_locate_in_pdf_checked(pdf: [u8], line_text: str, check_cmr10: bool) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
     // Only trust standard BloodTex /CMR10 font on object 3 with full ASCII 32..126 widths.
-    if !lp_has_obj_substr(pdf, "\n3 0 obj\n", "/BaseFont /CMR10 /Encoding", "/FirstChar 32 /LastChar 126 /Widths") {
+    if check_cmr10 && !lp_has_cmr10_obj3(pdf) {
         return .None
     }
     let needle = std.bytes.Bytes.new()
@@ -6206,17 +6483,7 @@ priv fn lp_locate_in_pdf(pdf: [u8], line_text: str) -> Option<(u64, u64, u64, u6
     }
     // Walk backwards to find `<< /Length ` header of the enclosing content stream.
     let hdr_tag = std.bytes.of_str("<< /Length ")
-    let scan_from = if first > 65536 { first - 65536 } else { 0 }
-    let hdr_pos: u64 = 0
-    let found_hdr = false
-    let cur = scan_from
-    while lp_find_bytes(pdf, hdr_tag.view_of(), cur) is .Some(pos) {
-        if pos >= first { break }
-        hdr_pos = pos
-        found_hdr = true
-        cur = pos + 1
-    }
-    if !found_hdr { return .None }
+    let hdr_pos = lp_rfind_bytes(pdf, hdr_tag.view_of(), first)?
     let len_pos = hdr_pos + 11
     let stream_marker = std.bytes.of_str(" >>\nstream\n")
     if lp_find_bytes(pdf, stream_marker.view_of(), len_pos + 10) is .Some(sm) {
@@ -6391,7 +6658,12 @@ priv fn lp_try_fast_emit(mut search: CliInputSearch, new_source: str, delta_mode
          search.line_patch.line_x, search.line_patch.font_size, search.line_patch.max_w_x100)
     } else {
         if lp_source_has_open_env(search.line_patch.prev_source, ls) { return false }
-        let (ss, se, lp, sl, oid, lx, fsz) = match lp_locate_in_pdf(search.line_patch.prev_pdf.view_of(), old_line) {
+        if !search.line_patch.cmr10_obj3_checked {
+            search.line_patch.cmr10_obj3_ok = lp_has_cmr10_obj3(search.line_patch.prev_pdf.view_of())
+            search.line_patch.cmr10_obj3_checked = true
+        }
+        if !search.line_patch.cmr10_obj3_ok { return false }
+        let (ss, se, lp, sl, oid, lx, fsz) = match lp_locate_in_pdf_checked(search.line_patch.prev_pdf.view_of(), old_line, false) {
             .Some(v) => v,
             .None => return false,
         }
@@ -6474,6 +6746,8 @@ priv fn lp_try_fast_emit(mut search: CliInputSearch, new_source: str, delta_mode
         valid: true,
         prev_pdf_stale: false,
         frame_ok: search.line_patch.frame_ok,
+        cmr10_obj3_checked: search.line_patch.cmr10_obj3_checked,
+        cmr10_obj3_ok: search.line_patch.cmr10_obj3_ok,
         odd_left: search.line_patch.odd_left,
         text_width: search.line_patch.text_width,
         indent: search.line_patch.indent,
@@ -6499,13 +6773,14 @@ pub fn run_preview_worker() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
     try {
         let immutable = std.sys.Env.var_non_empty("REFRACT_IMMUTABLE_INPUTS") is .Some("1")
         let delta_mode = std.sys.Env.var_non_empty("REFRACT_PDF_DELTA") is .Some("1")
-        let search = CliInputSearch { has_only: false, only_list: [], stack: [], immutable }
+        let profile = std.sys.Env.var_non_empty("BLOODTEX_PROFILE") is .Some("1")
+        let options = parse_args(std.os.args())?
+        if options.draft || options.recorder || !(options.synctex is .Some(0)) { return 1 }
+        let search = CliInputSearch { has_only: false, only_list: [], stack: [], immutable, cache_fonts: true, profile }
         while read_preview_frame()? is .Some(raw_text) {
             let text = uni_normalize_line_endings(raw_text)
             if lp_try_fast_emit(mut search, text.clone(), delta_mode) { continue }
-            let options = parse_args(std.os.args())?
-            if options.draft || options.recorder || !(options.synctex is .Some(0)) { return 1 }
-            let _ = compile_file_with_source(options, .Some(text), mut search)?
+            let _ = compile_file_with_source_inner(options.clone(), .Some(text), mut search, true)?
         }
         0
     } catch {
